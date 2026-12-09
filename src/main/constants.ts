@@ -1,8 +1,12 @@
 import path from 'node:path'
-import { outputDirectory } from './env'
 import type { Size } from 'electron'
-import { UserSettings } from '@shared/types/state'
+import { SPOTILOCAL_DEFAULT_PORT, UserSettings } from '@shared/types/state'
+import { DEFAULT_TEXT_FORMAT } from '@shared/utils'
 export const filePrefix = 'Spotilocal'
+import { app } from 'electron'
+
+export const outputDirectory =
+  process.env.PORTABLE_EXECUTABLE_DIR || path.join(app.getPath('userData'), 'Output')
 
 export const txtTrack = path.join(outputDirectory, `${filePrefix}_Track.txt`)
 export const txtURILegacy = path.join(outputDirectory, `${filePrefix}_URI.txt`)
@@ -14,13 +18,15 @@ export const jsonOutput = path.join(outputDirectory, `${filePrefix}.json`)
 export const historyJsonOutput = path.join(outputDirectory, `${filePrefix}_History.json`)
 export const historyTxtOutput = path.join(outputDirectory, `${filePrefix}_History.txt`)
 export const historyCsvOutput = path.join(outputDirectory, `${filePrefix}_History.csv`)
+export const recentTracksCachePath = path.join(app.getPath('userData'), 'recent-tracks.json')
 
 export const imgOutputLegacy = path.join(outputDirectory, `${filePrefix}.png`)
 export const imgOutputSmall = path.join(outputDirectory, `${filePrefix}_Small.png`)
 export const imgOutputMedium = path.join(outputDirectory, `${filePrefix}_Medium.png`)
 export const imgOutputLarge = path.join(outputDirectory, `${filePrefix}_Large.png`)
 
-export const SETTINGS_WINDOW_SIZE: Size = { width: 220, height: 250 }
+export const SETTINGS_WINDOW_SIZE: Size = { width: 268, height: 250 }
+export const WINDOWED_SETTINGS_WINDOW_SIZE: Size = { width: 320, height: 250 }
 
 export const transparent1px = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
@@ -29,11 +35,15 @@ export const transparent1px = Buffer.from(
 
 export const DEFAULT_USER_SETTINGS: UserSettings = {
   emptyFilesWhenPaused: true,
+  saveTextFiles: true,
+  textFormat: DEFAULT_TEXT_FORMAT,
   saveJsonFile: false,
   saveSmallImage: false,
   saveMediumImage: true,
   saveLargeImage: false,
-  enableWebWidget: false,
-  webWidgetPort: -1,
-  enableHistory: false
+  enableWebWidget: true,
+  webWidgetPort: SPOTILOCAL_DEFAULT_PORT,
+  enableHistory: false,
+  runOnStartup: false,
+  receiveBetaUpdates: false
 }

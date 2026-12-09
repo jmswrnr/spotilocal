@@ -13,17 +13,17 @@ const trackData = [
         {
           width: 64,
           height: 64,
-          url: 'https://1337-64-test-image.png'
+          url: 'https://i.scdn.co/image/1337-64-test-image'
         },
         {
           width: 300,
           height: 300,
-          url: 'https://1337-300-test-image.png'
+          url: 'https://i.scdn.co/image/1337-300-test-image'
         },
         {
           width: 640,
           height: 640,
-          url: 'https://1337-640-test-image.png'
+          url: 'https://i.scdn.co/image/1337-640-test-image'
         }
       ]
     },
@@ -44,17 +44,17 @@ const trackData = [
         {
           width: 32,
           height: 32,
-          url: 'https://1337-32-test-image.png'
+          url: 'https://i.scdn.co/image/1337-32-test-image'
         },
         {
           width: 150,
           height: 150,
-          url: 'https://1337-150-test-image.png'
+          url: 'https://i.scdn.co/image/1337-150-test-image'
         },
         {
           width: 320,
           height: 320,
-          url: 'https://1337-320-test-image.png'
+          url: 'https://i.scdn.co/image/1337-320-test-image'
         }
       ]
     },
@@ -115,29 +115,68 @@ const canvasData = {
 } as const
 
 const expectBlankTextFilesWrites = async () => {
-  expect(fs.writeFile).toBeCalledWith(path.join('/mocked-output/dir/', 'Spotilocal.txt'), '')
-  expect(fs.writeFile).toBeCalledWith(path.join('/mocked-output/dir/', 'Spotilocal_Artist.txt'), '')
-  expect(fs.writeFile).toBeCalledWith(path.join('/mocked-output/dir/', 'Spotilocal_Track.txt'), '')
-  expect(fs.writeFile).toBeCalledWith(path.join('/mocked-output/dir/', 'Spotilocal_Album.txt'), '')
+  expect(fs.writeFile).toBeCalledWith(path.join('/mocked-output/dir/Output/', 'Spotilocal.txt'), '')
+  expect(fs.writeFile).toBeCalledWith(
+    path.join('/mocked-output/dir/Output/', 'Spotilocal_Artist.txt'),
+    ''
+  )
+  expect(fs.writeFile).toBeCalledWith(
+    path.join('/mocked-output/dir/Output/', 'Spotilocal_Track.txt'),
+    ''
+  )
+  expect(fs.writeFile).toBeCalledWith(
+    path.join('/mocked-output/dir/Output/', 'Spotilocal_Album.txt'),
+    ''
+  )
 }
 
 const expected1337TrackFileWrites = async () => {
   expect(fs.writeFile).toBeCalledWith(
-    path.join('/mocked-output/dir/', 'Spotilocal.txt'),
+    path.join('/mocked-output/dir/Output/', 'Spotilocal.txt'),
     '1337 Track - 1337 Artist'
   )
-  expect(fs.writeFile).toBeCalledWith(path.join('/mocked-output/dir/', 'Spotilocal_Artist.txt'), '1337 Artist')
-  expect(fs.writeFile).toBeCalledWith(path.join('/mocked-output/dir/', 'Spotilocal_Track.txt'), '1337 Track')
-  expect(fs.writeFile).toBeCalledWith(path.join('/mocked-output/dir/', 'Spotilocal_Album.txt'), '1337 Album')
+  expect(fs.writeFile).toBeCalledWith(
+    path.join('/mocked-output/dir/Output/', 'Spotilocal_Artist.txt'),
+    '1337 Artist'
+  )
+  expect(fs.writeFile).toBeCalledWith(
+    path.join('/mocked-output/dir/Output/', 'Spotilocal_Track.txt'),
+    '1337 Track'
+  )
+  expect(fs.writeFile).toBeCalledWith(
+    path.join('/mocked-output/dir/Output/', 'Spotilocal_Album.txt'),
+    '1337 Album'
+  )
 }
 
-vi.mock('../env', () => ({
-  outputDirectory: '/mocked-output/dir/'
+vi.mock('electron', () => ({
+  app: {
+    isPackaged: false,
+    getPath: vi.fn().mockReturnValue('/mocked-output/dir/')
+  }
 }))
 
-vi.mock('../index', () => ({
-  fetchImageFromRenderer: (url: string) =>
-    new Promise((resolve) => resolve('mock-fetched-image-' + url))
+vi.mock('../spotify/fetch-image', () => ({
+  fetchImage: (url: string) => new Promise((resolve) => resolve('mock-fetched-image-' + url))
+}))
+
+vi.mock('../spotify/file-exports/atomic-write', () => ({
+  atomicWriteFile: async (
+    targetPath: string,
+    data: string | Uint8Array,
+    encoding?: BufferEncoding
+  ) => {
+    if (encoding) {
+      await fs.writeFile(targetPath, data, encoding)
+    } else {
+      await fs.writeFile(targetPath, data)
+    }
+    return true
+  },
+  atomicDeleteFile: async (targetPath: string) => {
+    await fs.unlink(targetPath)
+    return true
+  }
 }))
 
 vi.mock('../disk-storage', () => ({
@@ -149,23 +188,27 @@ vi.mock('../disk-storage', () => ({
 vi.mock('node:fs/promises', () => ({
   default: {
     writeFile: vi.fn(),
+    rename: vi.fn().mockImplementation(async () => {}),
     unlink: vi.fn().mockImplementation(async () => {})
   }
 }))
 
 vi.mock('node:fs', () => ({
   default: {
-    readFileSync: vi.fn()
-  }
+    readFileSync: vi.fn(() => {
+      const error = new Error('ENOENT: no such file or directory') as NodeJS.ErrnoException
+      error.code = 'ENOENT'
+      throw error
+    }),
+    existsSync: vi.fn().mockReturnValue(false)
+  },
+  mkdirSync: vi.fn(),
+  existsSync: vi.fn().mockReturnValue(false)
 }))
 
 vi.mock('node:os', () => ({
   EOL: '\n'
 }))
-
-const csvWriter = {
-  on: vi.fn().mockImplementation(() => csvWriter)
-}
 
 vi.mock('@electron-toolkit/utils', () => ({
   is: {
@@ -174,12 +217,14 @@ vi.mock('@electron-toolkit/utils', () => ({
 }))
 
 vi.mock('@fast-csv/format', () => ({
-  writeToPath: vi.fn().mockImplementation(() => csvWriter)
+  writeToString: vi.fn().mockResolvedValue('Track,Artists,Album,Time')
 }))
 
 export const spotiTest = test.extend({
+  // eslint-disable-next-line no-empty-pattern
   expected1337TrackFileWrites: (async ({}, use) =>
     use(expected1337TrackFileWrites)) as typeof expected1337TrackFileWrites,
+  // eslint-disable-next-line no-empty-pattern
   expectBlankTextFilesWrites: (async ({}, use) =>
     use(expectBlankTextFilesWrites)) as typeof expectBlankTextFilesWrites,
   trackData,

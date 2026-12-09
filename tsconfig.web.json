@@ -5,16 +5,17 @@
     "src/renderer/**/*",
     "src/renderer/**/*.tsx",
     "src/preload/*.d.ts",
-    "src/shared/**/*"
+    "src/shared/**/*",
+    "packages/client/src/**/*"
   ],
   "compilerOptions": {
     "composite": true,
     "jsx": "react-jsx",
     "baseUrl": ".",
     "paths": {
-      "@shared/*": [
-        "src/shared/*"
-      ]
+      "@shared/*": ["src/shared/*"],
+      "@spotilocal/client": ["packages/client/src/index.ts"],
+      "@spotilocal/client/*": ["packages/client/src/*"]
     }
   }
 }

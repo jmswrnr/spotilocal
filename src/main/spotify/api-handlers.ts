@@ -1,20 +1,36 @@
 import { produce } from 'immer'
 import { applicationStore } from '../state'
-import { Album, ApplicationState, Track } from '@shared/types/state'
+import {
+  Album,
+  ApplicationState,
+  ContextTrack,
+  Images,
+  SpotilocalContext,
+  SpotilocalDevice,
+  SpotilocalRepeatMode,
+  Track
+} from '@shared/types/state'
+import { isSafeHttpsUrl, isSafeSpotifyKey, spotifyImageToUrl } from './image-url'
+
+type UnknownRecord = Record<string, unknown>
+
+const isRecord = (value: unknown): value is UnknownRecord =>
+  Boolean(value && typeof value === 'object' && !Array.isArray(value))
 
 export type TrackDataV1 = {
   uri: string
   name: string
-  album: {
+  explicit?: boolean
+  album?: {
     uri: string
     name: string
-    images: {
+    images?: {
       width: number
       height: number
       url: string
     }[]
   }
-  artists: {
+  artists?: {
     uri: string
     name: string
   }[]
@@ -24,24 +40,27 @@ export type TrackDataV1 = {
 }
 
 type TrackDataV2 = {
-  __typename: 'Track'
+  __typename?: string
   uri: string
   name: string
-  albumOfTrack: {
+  contentRating?: {
+    label?: string
+  }
+  albumOfTrack?: {
     uri: string
     name: string
-    coverArt: {
-      sources: {
+    coverArt?: {
+      sources?: {
         url: string
         width: number
         height: number
       }[]
     }
   }
-  artists: {
-    items: {
+  artists?: {
+    items?: {
       uri: string
-      profile: {
+      profile?: {
         name: string
       }
     }[]
@@ -59,23 +78,69 @@ export type CanvasData = {
   }
 }
 
+const parseContext = (player_state: UnknownRecord): SpotilocalContext | null => {
+  const uri = typeof player_state.context_uri === 'string' ? player_state.context_uri : ''
+  if (!uri) {
+    return null
+  }
+  const meta = isRecord(player_state.context_metadata) ? player_state.context_metadata : {}
+  const name =
+    (typeof meta.context_description === 'string' && meta.context_description) ||
+    (typeof meta.title === 'string' && meta.title) ||
+    null
+  return {
+    uri,
+    name
+  }
+}
+
+const contextEqual = (a: SpotilocalContext | null, b: SpotilocalContext | null): boolean => {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.uri === b.uri && a.name === b.name
+}
+
+const parseRepeatMode = (options: UnknownRecord): SpotilocalRepeatMode => {
+  if (options.repeating_track) return 'track'
+  if (options.repeating_context) return 'context'
+  return 'off'
+}
+
 const convertTrackDataV2ToTrackDataV1 = (track: TrackDataV2): TrackDataV1 => {
+  const sources = Array.isArray(track.albumOfTrack?.coverArt?.sources)
+    ? track.albumOfTrack!.coverArt!.sources
+    : []
+  const artistItems = Array.isArray(track.artists?.items) ? track.artists!.items : []
+
   return {
     uri: track.uri,
-    name: track.name,
-    album: {
-      uri: track.albumOfTrack.uri,
-      name: track.albumOfTrack.name,
-      images: track.albumOfTrack.coverArt.sources.map((source) => ({
-        width: source.width,
-        height: source.height,
-        url: source.url
+    name: typeof track.name === 'string' ? track.name : '',
+    explicit: track.contentRating ? track.contentRating.label === 'EXPLICIT' : undefined,
+    album: track.albumOfTrack?.uri
+      ? {
+          uri: track.albumOfTrack.uri,
+          name: typeof track.albumOfTrack.name === 'string' ? track.albumOfTrack.name : '',
+          images: sources
+            .filter(
+              (source) =>
+                Boolean(source) &&
+                typeof source.url === 'string' &&
+                typeof source.width === 'number' &&
+                Number.isFinite(source.width)
+            )
+            .map((source) => ({
+              width: source.width,
+              height: source.height,
+              url: source.url
+            }))
+        }
+      : undefined,
+    artists: artistItems
+      .filter((artist) => Boolean(artist?.uri && artist?.profile?.name))
+      .map((artist) => ({
+        uri: artist.uri,
+        name: artist.profile!.name
       }))
-    },
-    artists: track.artists.items.map((artist) => ({
-      uri: artist.uri,
-      name: artist.profile.name
-    }))
   }
 }
 
@@ -83,9 +148,26 @@ export const handleSpotifyTrackDataV2 = (tracks: TrackDataV2[] | undefined) => {
   if (!tracks || !Array.isArray(tracks)) {
     return
   }
-  const trackDataV1 = tracks.map((track) => convertTrackDataV2ToTrackDataV1(track))
+  const trackDataV1 = tracks
+    .filter((track): track is TrackDataV2 => Boolean(track && typeof track.uri === 'string'))
+    .map((track) => convertTrackDataV2ToTrackDataV1(track))
   handleSpotifyTrackDataV1(trackDataV1)
 }
+
+const trackEqual = (a: Track | undefined, b: Track): boolean =>
+  Boolean(
+    a &&
+    a.uri === b.uri &&
+    a.albumUri === b.albumUri &&
+    a.name === b.name &&
+    a.explicit === b.explicit &&
+    a.linkedFromUri === b.linkedFromUri &&
+    a.artistUris.length === b.artistUris.length &&
+    a.artistUris.every((u, i) => u === b.artistUris[i])
+  )
+
+const imagesEqual = (a: Images | undefined, b: Images): boolean =>
+  Boolean(a && a.small === b.small && a.medium === b.medium && a.large === b.large)
 
 export const handleSpotifyTrackDataV1 = (tracks: TrackDataV1[] | undefined) => {
   if (!tracks || !Array.isArray(tracks)) {
@@ -94,50 +176,109 @@ export const handleSpotifyTrackDataV1 = (tracks: TrackDataV1[] | undefined) => {
   applicationStore.setState(
     produce<ApplicationState>((state) => {
       for (const track of tracks) {
-        if (track?.uri) {
+        if (
+          track &&
+          isSafeSpotifyKey(track.uri) &&
+          typeof track.name === 'string' &&
+          track.name.length > 0 &&
+          isSafeSpotifyKey(track.album?.uri) &&
+          Array.isArray(track.artists)
+        ) {
+          const validArtists = track.artists.filter(
+            (artist): artist is { uri: string; name: string } =>
+              Boolean(artist) && isSafeSpotifyKey(artist.uri) && typeof artist.name === 'string'
+          )
+          const existing = Object.hasOwn(state.trackMap, track.uri)
+            ? state.trackMap[track.uri]
+            : undefined
           const cleanTrack: Track = {
             uri: track.uri,
-            albumUri: track.album.uri,
-            artistUris: track.artists.map((artist) => artist.uri),
+            albumUri: track.album!.uri,
+            artistUris: validArtists.map((artist) => artist.uri),
             name: track.name
           }
 
-          state.trackMap[cleanTrack.uri] = cleanTrack
+          if (typeof track.explicit === 'boolean') {
+            cleanTrack.explicit = track.explicit
+          } else if (typeof existing?.explicit === 'boolean') {
+            cleanTrack.explicit = existing.explicit
+          }
 
-          for (const artist of track.artists) {
-            state.artistMap[artist.uri] = {
-              name: artist.name,
-              uri: artist.uri
+          const linkedFromUri = isSafeSpotifyKey(track.linked_from?.uri)
+            ? track.linked_from!.uri
+            : existing?.linkedFromUri
+          if (linkedFromUri) {
+            cleanTrack.linkedFromUri = linkedFromUri
+          }
+
+          if (!trackEqual(existing, cleanTrack)) {
+            state.trackMap[cleanTrack.uri] = cleanTrack
+          }
+
+          for (const artist of validArtists) {
+            const existingArtist = Object.hasOwn(state.artistMap, artist.uri)
+              ? state.artistMap[artist.uri]
+              : undefined
+            if (!existingArtist || existingArtist.name !== artist.name) {
+              state.artistMap[artist.uri] = {
+                name: artist.name,
+                uri: artist.uri
+              }
             }
           }
 
-          if (track.linked_from?.uri) {
-            cleanTrack.linkedFromUri = track.linked_from.uri
-            state.trackMap[track.linked_from.uri] = cleanTrack
+          if (linkedFromUri) {
+            const existingLinked = Object.hasOwn(state.trackMap, linkedFromUri)
+              ? state.trackMap[linkedFromUri]
+              : undefined
+            if (!trackEqual(existingLinked, cleanTrack)) {
+              state.trackMap[linkedFromUri] = cleanTrack
+            }
           }
         }
 
-        if (track?.album?.uri) {
-          const cleanAlbum: Album = {
-            uri: track.album.uri,
-            name: track.album.name
+        if (track?.album && isSafeSpotifyKey(track.album.uri)) {
+          const albumName = typeof track.album.name === 'string' ? track.album.name : ''
+          const existingAlbum = Object.hasOwn(state.albumMap, track.album.uri)
+            ? state.albumMap[track.album.uri]
+            : undefined
+          if (!existingAlbum || existingAlbum.name !== albumName) {
+            const cleanAlbum: Album = {
+              uri: track.album.uri,
+              name: albumName
+            }
+            state.albumMap[cleanAlbum.uri] = cleanAlbum
           }
 
-          state.albumMap[cleanAlbum.uri] = cleanAlbum
+          const sortedImages = Array.isArray(track.album.images)
+            ? track.album.images
+                .filter(
+                  (img) =>
+                    Boolean(img) &&
+                    typeof img.width === 'number' &&
+                    Number.isFinite(img.width) &&
+                    typeof img.url === 'string'
+                )
+                .map((img) => ({ width: img.width, url: spotifyImageToUrl(img.url) }))
+                .filter((img): img is { width: number; url: string } => Boolean(img.url))
+                .sort((a, b) => a.width - b.width)
+            : []
 
-          track.album.images?.sort((a, b) => {
-            return a.width - b.width
-          })
+          const small = sortedImages.at(0)?.url ?? null
+          const medium = sortedImages.at(1)?.url ?? null
+          const large = sortedImages.at(-1)?.url ?? null
 
-          const image_small = track.album.images.at(0)?.url
-          const image_medium = track.album.images.at(1)?.url
-          const image_large = track.album.images.at(-1)?.url
-
-          if (image_small || image_medium || image_large) {
-            state.imageUriUrlMap[track.album.uri] = {
-              image_small: image_small || image_medium || image_large,
-              image_medium: image_medium || image_large || image_small,
-              image_large: image_large || image_medium || image_small
+          if (small || medium || large) {
+            const nextImages: Images = {
+              small: small || medium || large,
+              medium: medium || large || small,
+              large: large || medium || small
+            }
+            const existingImages = Object.hasOwn(state.imageUriUrlMap, track.album.uri)
+              ? state.imageUriUrlMap[track.album.uri]
+              : undefined
+            if (!imagesEqual(existingImages, nextImages)) {
+              state.imageUriUrlMap[track.album.uri] = nextImages
             }
           }
         }
@@ -147,7 +288,13 @@ export const handleSpotifyTrackDataV1 = (tracks: TrackDataV1[] | undefined) => {
 }
 
 export const handleSpotifyCanvasData = (data: CanvasData) => {
-  if (!data || !data.uri || !data.canvas || data.canvas.type !== 'VIDEO_LOOPING_RANDOM') {
+  if (
+    !data ||
+    !isSafeSpotifyKey(data.uri) ||
+    !data.canvas ||
+    data.canvas.type !== 'VIDEO_LOOPING_RANDOM' ||
+    !isSafeHttpsUrl(data.canvas.url)
+  ) {
     return
   }
 
@@ -158,40 +305,243 @@ export const handleSpotifyCanvasData = (data: CanvasData) => {
   )
 }
 
-export const handleSpotifyPlayerState = (player_state: any) => {
-  if (!player_state) {
+const MAX_SPOTIFY_VOLUME = 65_535
+
+const hasClusterDeviceFields = (cluster: unknown): cluster is UnknownRecord =>
+  isRecord(cluster) &&
+  ('active_device_id' in cluster ||
+    'devices' in cluster ||
+    'server_timestamp_ms' in cluster ||
+    'not_playing_since_timestamp' in cluster)
+
+const parseActiveDevice = (cluster: unknown): SpotilocalDevice | null => {
+  if (!isRecord(cluster)) {
+    return null
+  }
+  const activeId = typeof cluster.active_device_id === 'string' ? cluster.active_device_id : ''
+  const devices = cluster.devices
+  if (!activeId || !isRecord(devices) || !Object.hasOwn(devices, activeId)) {
+    return null
+  }
+  const active = devices[activeId]
+  if (!isRecord(active) || typeof active.name !== 'string' || !active.name) {
+    return null
+  }
+  const capabilities = isRecord(active.capabilities) ? active.capabilities : undefined
+  const volumeDisabled = capabilities?.disable_volume === true
+  const hasVolumeSteps =
+    typeof capabilities?.volume_steps === 'number' && capabilities.volume_steps > 0
+  // Proto3 JSON may omit `volume: 0` when muted on a volume-capable device.
+  const rawVolume =
+    typeof active.volume === 'number' && Number.isFinite(active.volume)
+      ? active.volume
+      : !volumeDisabled && hasVolumeSteps
+        ? 0
+        : null
+  const supportsVolume = !volumeDisabled && rawVolume !== null
+  const volume =
+    supportsVolume && rawVolume !== null
+      ? Math.round(Math.min(1, Math.max(0, rawVolume / MAX_SPOTIFY_VOLUME)) * 10_000) / 10_000
+      : null
+  const type =
+    typeof active.device_type === 'string' && active.device_type
+      ? active.device_type.toLowerCase()
+      : 'unknown'
+  return {
+    name: active.name,
+    type,
+    volume,
+    supportsVolume
+  }
+}
+
+const deviceEqual = (a: SpotilocalDevice | null, b: SpotilocalDevice | null): boolean => {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (
+    a.name === b.name &&
+    a.type === b.type &&
+    a.volume === b.volume &&
+    a.supportsVolume === b.supportsVolume
+  )
+}
+
+const parseClusterTimestamp = (cluster: unknown): number => {
+  if (!isRecord(cluster)) {
+    return NaN
+  }
+  const rawClusterTs = cluster.timestamp ?? cluster.server_timestamp_ms
+  const parsed = parseInt(String(rawClusterTs ?? ''), 10)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : NaN
+}
+
+export const handleSpotifyClusterData = (cluster: unknown, source: 'ws' | 'http' = 'ws') => {
+  if (!hasClusterDeviceFields(cluster)) {
     return
   }
+  const state = applicationStore.getState()
+  const currentServerTs = state.serverLastUpdatedAt
+  const clusterTs = parseClusterTimestamp(cluster)
+  const hasValidClusterTs = Number.isFinite(clusterTs)
+  if (source === 'http' && currentServerTs !== undefined) {
+    if (!hasValidClusterTs || clusterTs < currentServerTs) {
+      return
+    }
+  }
+  const nextDevice = parseActiveDevice(cluster)
+  const notPlayingSince = parseInt(String(cluster.not_playing_since_timestamp ?? ''), 10)
+  const isClusterNotPlaying = Number.isFinite(notPlayingSince) && notPlayingSince > 0
+
+  const patch: Partial<ApplicationState> = {}
+  if (!deviceEqual(state.device, nextDevice)) {
+    patch.device = nextDevice
+  }
+  if (isClusterNotPlaying && state.rawIsPlaying) {
+    patch.rawIsPlaying = false
+    if (hasValidClusterTs && (currentServerTs === undefined || clusterTs >= currentServerTs)) {
+      patch.serverLastUpdatedAt = clusterTs
+    }
+  }
+  if (Object.keys(patch).length === 0) {
+    return
+  }
+  applicationStore.setState(patch)
+}
+
+const parsePlaybackSpeed = (raw: unknown, isPlaying: boolean): number => {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    return isPlaying && raw === 0 ? 1 : raw
+  }
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return isPlaying && parsed === 0 ? 1 : parsed
+    }
+  }
+  return 1
+}
+
+export const handleSpotifyPlayerState = (
+  player_state: unknown,
+  cluster?: unknown,
+  source: 'ws' | 'http' = 'ws'
+) => {
+  if (!isRecord(player_state)) {
+    if (cluster) {
+      handleSpotifyClusterData(cluster, source)
+    }
+    return
+  }
+  const incomingTimestamp = parseInt(String(player_state.timestamp ?? ''), 10)
+  const hasValidPlayerTimestamp = Number.isFinite(incomingTimestamp) && incomingTimestamp > 0
+  const clusterTimestamp = parseClusterTimestamp(cluster)
+  const effectiveTimestamp = hasValidPlayerTimestamp ? incomingTimestamp : clusterTimestamp
+  const hasValidTimestamp = Number.isFinite(effectiveTimestamp) && effectiveTimestamp > 0
+  const currentServerTs = applicationStore.getState().serverLastUpdatedAt
+  // Drop stale or timestamp-less out-of-order HTTP /connect-state/v1 responses arriving after
+  // a newer update; never drop live Dealer WebSocket pushes (Spotify Connect anchor timestamps
+  // can step slightly backwards across device switches or state reconciliations).
+  if (
+    source === 'http' &&
+    currentServerTs !== undefined &&
+    (!hasValidTimestamp || effectiveTimestamp < currentServerTs)
+  ) {
+    return
+  }
+
   applicationStore.setState(
     produce<ApplicationState>((state) => {
-      state.serverLastUpdatedAt = parseInt(player_state.timestamp) || 0
-      state.durationMs = parseInt(player_state.duration) || 0
-      state.isPlaying = !player_state.is_paused
-      state.positionMs = parseInt(player_state.position_as_of_timestamp) || 0
-      state.currentPlaybackId = player_state.playback_id
-      state.currentTrackUri = player_state.track?.uri || undefined
+      if (hasClusterDeviceFields(cluster)) {
+        const nextDevice = parseActiveDevice(cluster)
+        if (!deviceEqual(state.device, nextDevice)) {
+          state.device = nextDevice
+        }
+      }
+      if (hasValidTimestamp) {
+        state.serverLastUpdatedAt = effectiveTimestamp
+      }
+      const trackRecord = isRecord(player_state.track) ? player_state.track : undefined
+      const rawTrackUri = trackRecord?.uri
+      const nextTrackUri = isSafeSpotifyKey(rawTrackUri) ? rawTrackUri : undefined
+      // Preserve existing durationMs/positionMs on bare pause updates (`!nextTrackUri`),
+      // while treating omitted proto3 zero/empty/false defaults accurately on full track updates.
+      if ('duration' in player_state && player_state.duration != null) {
+        const parsedDuration = parseInt(String(player_state.duration), 10)
+        state.rawDurationMs = Number.isFinite(parsedDuration) ? Math.max(0, parsedDuration) : 0
+      } else if (nextTrackUri) {
+        state.rawDurationMs = 0
+      }
+      const isExplicitlyStopped =
+        player_state.is_playing === false ||
+        (player_state.is_playing === undefined && player_state.is_paused === undefined)
+      const isBuffering = player_state.is_buffering === true
+      state.rawIsPlaying = !isExplicitlyStopped && !player_state.is_paused && !isBuffering
       if (
-        player_state.track?.uri &&
-        (player_state.track?.metadata?.image_small_url?.includes('spotify:image:') ||
-          player_state.track?.metadata?.image_url?.includes('spotify:image:') ||
-          player_state.track?.metadata?.image_large_url?.includes('spotify:image:'))
+        'position_as_of_timestamp' in player_state &&
+        player_state.position_as_of_timestamp != null
       ) {
-        const image_small = player_state.track.metadata.image_small_url.replace(
-          'spotify:image:',
-          'https://i.scdn.co/image/'
-        )
-        const image_medium = player_state.track.metadata.image_url.replace(
-          'spotify:image:',
-          'https://i.scdn.co/image/'
-        )
-        const image_large = player_state.track.metadata.image_large_url.replace(
-          'spotify:image:',
-          'https://i.scdn.co/image/'
-        )
-        state.imageUriUrlMap[player_state.track.uri] = {
-          image_small: image_small || image_medium || image_large,
-          image_medium: image_medium || image_large || image_small,
-          image_large: image_large || image_medium || image_small
+        const parsedPos = parseInt(String(player_state.position_as_of_timestamp), 10)
+        state.rawPositionMs = Number.isFinite(parsedPos) ? Math.max(0, parsedPos) : 0
+      } else if (nextTrackUri) {
+        state.rawPositionMs = 0
+      }
+      state.rawPlaybackSpeed = parsePlaybackSpeed(player_state.playback_speed, state.rawIsPlaying)
+      if (isRecord(player_state.options)) {
+        state.isShuffling = Boolean(player_state.options.shuffling_context)
+        state.repeatMode = parseRepeatMode(player_state.options)
+      } else if (nextTrackUri) {
+        state.isShuffling = false
+        state.repeatMode = 'off'
+      }
+      if ('context_uri' in player_state) {
+        const nextContext = parseContext(player_state)
+        if (!contextEqual(state.context, nextContext)) {
+          state.context = nextContext
+        }
+      } else if (nextTrackUri && state.context !== null) {
+        state.context = null
+      }
+      state.currentPlaybackId =
+        typeof player_state.playback_id === 'string' ? player_state.playback_id : undefined
+      state.currentTrackUri = nextTrackUri
+      state.currentTrackProvider =
+        typeof trackRecord?.provider === 'string' ? trackRecord.provider : undefined
+      const rawMeta = trackRecord?.metadata
+      const meta = isRecord(rawMeta) ? ({ ...rawMeta } as Record<string, string>) : undefined
+      state.currentTrackMetadata = meta
+      const parsedMetaDuration = meta?.duration ? parseInt(meta.duration, 10) : NaN
+      state.currentTrackMetaDurationMs =
+        Number.isFinite(parsedMetaDuration) && parsedMetaDuration > 0
+          ? parsedMetaDuration
+          : undefined
+      state.isTransitionPreview = meta?.is_transition_preview === 'true'
+      if (Array.isArray(player_state.next_tracks)) {
+        state.queueNextTracks = player_state.next_tracks as ContextTrack[]
+      } else if (nextTrackUri) {
+        state.queueNextTracks = []
+      }
+      if (Array.isArray(player_state.prev_tracks)) {
+        state.queuePrevTracks = player_state.prev_tracks as ContextTrack[]
+      } else if (nextTrackUri) {
+        state.queuePrevTracks = []
+      }
+
+      if (state.currentTrackUri && meta) {
+        const small = spotifyImageToUrl(meta.image_small_url)
+        const medium = spotifyImageToUrl(meta.image_url)
+        const large = spotifyImageToUrl(meta.image_large_url)
+        if (small || medium || large) {
+          const images: Images = {
+            small: small || medium || large,
+            medium: medium || large || small,
+            large: large || medium || small
+          }
+          const existingImages = Object.hasOwn(state.imageUriUrlMap, state.currentTrackUri)
+            ? state.imageUriUrlMap[state.currentTrackUri]
+            : undefined
+          if (!imagesEqual(existingImages, images)) {
+            state.imageUriUrlMap[state.currentTrackUri] = images
+          }
         }
       }
     })

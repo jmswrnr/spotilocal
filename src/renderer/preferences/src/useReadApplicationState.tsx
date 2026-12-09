@@ -3,7 +3,7 @@ import { create } from 'zustand'
 
 export const useRemoteApplicationStore = create<RemoteApplicationState | null>(() => null)
 
-window.electron.ipcRenderer.on('state-update', (_event, state: RemoteApplicationState) => {
+window.electron.ipcRenderer.on('state-update', (state: RemoteApplicationState) => {
   useRemoteApplicationStore.setState(state)
 })
 

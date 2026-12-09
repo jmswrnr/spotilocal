@@ -1,7 +1,45 @@
-export type Artist = {
-  uri: string
-  name: string
-}
+export { SPOTILOCAL_DEFAULT_PORT, SPOTILOCAL_SCHEMA_VERSION } from '@spotilocal/client/types'
+
+export type {
+  SpotilocalActiveTransition,
+  SpotilocalAd,
+  SpotilocalAlbum,
+  SpotilocalArtist,
+  SpotilocalAudiobook,
+  SpotilocalChapter,
+  SpotilocalContext,
+  SpotilocalCurrent,
+  SpotilocalCurvePoint,
+  SpotilocalDeckTiming,
+  SpotilocalDevice,
+  SpotilocalEpisode,
+  SpotilocalHealthResponse,
+  SpotilocalHistoryItem,
+  SpotilocalImages,
+  SpotilocalImageSize,
+  SpotilocalPatchMessage,
+  SpotilocalQueueItem,
+  SpotilocalQueueItemType,
+  SpotilocalQueueTransition,
+  SpotilocalRepeatMode,
+  SpotilocalServerMessage,
+  SpotilocalShow,
+  SpotilocalState,
+  SpotilocalStateMessage,
+  SpotilocalTrack,
+  SpotilocalTransition,
+  SpotilocalTransitionCurveChannel,
+  SpotilocalTransitionCurves,
+  SpotilocalTransitionKind,
+  SpotilocalUnknownItem,
+  SpotilocalUpcomingTransition
+} from '@spotilocal/client/types'
+
+import type { SpotilocalArtist, SpotilocalImages, SpotilocalState } from '@spotilocal/client/types'
+
+// --- Internal capture & app-specific types ---
+
+export type Artist = SpotilocalArtist
 
 export type Track = {
   uri: string
@@ -9,10 +47,7 @@ export type Track = {
   albumUri: string
   name: string
   artistUris: string[]
-}
-
-export type ResolvedTrack = Track & {
-  canvas: string | null
+  explicit?: boolean
 }
 
 export type Album = {
@@ -20,11 +55,7 @@ export type Album = {
   name: string
 }
 
-export type Images = {
-  image_small?: string
-  image_medium?: string
-  image_large?: string
-}
+export type Images = SpotilocalImages
 
 export type CanvasFile = {
   fileId: string
@@ -33,16 +64,26 @@ export type CanvasFile = {
   url: string
 }
 
-export type ResolvedAlbum = Album & Partial<Images>
+// Raw Spotify-internal ContextTrack as captured from player_state
+// next_tracks / prev_tracks / track.
+export type ContextTrack = {
+  uri: string
+  uid?: string
+  provider?: string
+  metadata?: Record<string, string>
+}
 
 export type TrackHistoryEntry = {
   trackUri: string
   timestamp: number
 }
 
+export type SettingsWindowMode = 'popover' | 'windowed'
+
 export type UserSettings = {
-  dev_showSpotifyPlayer?: boolean
   emptyFilesWhenPaused: boolean
+  saveTextFiles: boolean
+  textFormat: string
   saveJsonFile: boolean
   saveSmallImage: boolean
   saveMediumImage: boolean
@@ -50,32 +91,53 @@ export type UserSettings = {
   enableWebWidget: boolean
   webWidgetPort: number
   enableHistory: boolean
+  runOnStartup: boolean
+  receiveBetaUpdates: boolean
+  dev_showSpotifyPlayer?: boolean
+  dev_windowedMode?: boolean
 }
 
-export interface UserExposedState {
-  isPlaying: boolean
-  positionMs: number
-  durationMs: number
-  lastUpdatedAt?: number
-  currentTrack?: ResolvedTrack
-  currentAlbum?: ResolvedAlbum
-  currentArtists?: Artist[]
-}
+export type UserExposedState = SpotilocalState
 
 export interface RemoteApplicationState extends UserExposedState {
   isDevMode: boolean
+  settingsWindowMode: SettingsWindowMode
   webWidgetPortError: boolean
   isUpdateAvailable: boolean | null
+  // Exact GitHub release page URL for notify-only updates (macOS / Windows portable).
+  updateReleaseUrl: string | null
+  // True once a self-update has been downloaded and is staged to install
+  // (Windows NSIS only). Drives the "Restart to update" affordance.
+  isUpdateDownloaded: boolean
   isLoggedIn: boolean | null
+  // True on packaged installed builds (Windows NSIS & macOS .app) where login-item startup is supported.
+  canRunOnStartup: boolean
+  // True when any Spotilocal_History.* file currently exists on disk.
+  hasHistoryFiles: boolean
   userSettings: UserSettings
 }
 
 export interface ApplicationState extends RemoteApplicationState {
   currentTrackUri?: string
+  currentTrackProvider?: string
+  currentTrackMetadata?: Record<string, string>
+  /** Uncropped track duration from `player_state.track.metadata.duration`, when provided. */
+  currentTrackMetaDurationMs?: number
+  /** True when Spotify tags the active playback as a Mix-editor transition preview. */
+  isTransitionPreview: boolean
+  /** Raw captured Spotify playback values before any transition hold is applied. */
+  rawIsPlaying: boolean
+  rawPositionMs: number
+  rawDurationMs: number
+  rawPlaybackSpeed: number
+  /** Track URI for which `current` was most recently resolved (handles `linked_from` aliases). */
+  resolvedForTrackUri?: string
+  /** True once at least one player_state has arrived and `currentTrackUri` (if any) is resolved or timed out. */
+  isStateHealthy: boolean
   trackMap: Record<string, Track | undefined>
   albumMap: Record<string, Album | undefined>
   artistMap: Record<string, Artist | undefined>
-  // imageUriUrlMap maps album.uri to imagedata
+  // imageUriUrlMap maps album.uri / track.uri / episode.uri to normalized image URLs
   imageUriUrlMap: Record<string, Images>
   // canvasMap maps track.uri to canvas file data
   canvasMap: Record<string, CanvasFile | undefined>
@@ -84,4 +146,8 @@ export interface ApplicationState extends RemoteApplicationState {
   playbackHistory: TrackHistoryEntry[]
   systemClockOffset: number
   serverLastUpdatedAt?: number
+  // Raw upcoming queue entries from the last player_state. Kept so the
+  // exposed `queue` and upcoming transitions can be resolved without a network round-trip.
+  queueNextTracks?: ContextTrack[]
+  queuePrevTracks?: ContextTrack[]
 }

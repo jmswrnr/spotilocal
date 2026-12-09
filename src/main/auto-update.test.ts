@@ -1,0 +1,361 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { EventEmitter } from 'node:events'
+
+const mockCheckForGithubUpdate = vi.fn()
+const mockQuitAndInstall = vi.fn()
+const mockCheckForUpdates = vi.fn()
+const mockDownloadUpdate = vi.fn()
+const electronAutoUpdaterEmitter = new EventEmitter()
+
+class FakeAppUpdater extends EventEmitter {
+  autoDownload = false
+  autoInstallOnAppQuit = false
+  disableWebInstaller = false
+  allowPrerelease = false
+  allowDowngrade = true
+  private _channel: string | null = null
+  logger: unknown = null
+
+  get channel() {
+    return this._channel
+  }
+  set channel(val: string | null) {
+    this._channel = val
+    // Mirror real AppUpdater.js:44 behavior where setting channel resets allowDowngrade to true.
+    this.allowDowngrade = true
+  }
+
+  checkForUpdates = mockCheckForUpdates
+  downloadUpdate = mockDownloadUpdate
+  quitAndInstall = mockQuitAndInstall
+}
+
+let fakeAutoUpdater: FakeAppUpdater
+let mockIsPackaged = true
+
+vi.mock('electron', () => ({
+  app: {
+    get isPackaged() {
+      return mockIsPackaged
+    },
+    getPath: vi.fn().mockReturnValue('/mocked-output/dir/')
+  },
+  autoUpdater: electronAutoUpdaterEmitter
+}))
+
+vi.mock('electron-updater', () => ({
+  default: {
+    get autoUpdater() {
+      return fakeAutoUpdater
+    }
+  }
+}))
+
+vi.mock('./update-check', () => ({
+  checkForGithubUpdate: (...args: unknown[]) => mockCheckForGithubUpdate(...args)
+}))
+
+vi.mock('./disk-storage', () => ({
+  settingsDiskStore: { store: {} }
+}))
+
+vi.mock('./logger', () => ({
+  logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+}))
+
+vi.mock('node:fs', () => ({
+  default: {
+    readFileSync: vi.fn(() => {
+      throw new Error('ENOENT')
+    }),
+    existsSync: vi.fn().mockReturnValue(false)
+  }
+}))
+
+vi.mock('@electron-toolkit/utils', () => ({
+  is: { dev: false }
+}))
+
+const originalPlatform = process.platform
+const originalPortableDir = process.env.PORTABLE_EXECUTABLE_DIR
+
+const setPlatform = (platform: NodeJS.Platform) => {
+  Object.defineProperty(process, 'platform', { value: platform, configurable: true })
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  vi.resetModules()
+  vi.stubGlobal('__VERSION__', '1.0.0')
+  fakeAutoUpdater = new FakeAppUpdater()
+  mockIsPackaged = true
+  delete process.env.PORTABLE_EXECUTABLE_DIR
+  mockCheckForUpdates.mockResolvedValue({ downloadPromise: Promise.resolve() })
+  mockDownloadUpdate.mockResolvedValue([])
+  mockCheckForGithubUpdate.mockResolvedValue({
+    ok: true,
+    isUpdateAvailable: false,
+    latestVersion: null,
+    releaseUrl: null
+  })
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  setPlatform(originalPlatform)
+  if (originalPortableDir === undefined) {
+    delete process.env.PORTABLE_EXECUTABLE_DIR
+  } else {
+    process.env.PORTABLE_EXECUTABLE_DIR = originalPortableDir
+  }
+})
+
+describe('auto-update orchestration', () => {
+  it('enables NSIS self-updater on packaged win32, sets disableWebInstaller, channel, and allowDowngrade=false', async () => {
+    setPlatform('win32')
+    const { initAutoUpdate, isSelfUpdateReady, quitAndInstallUpdate } =
+      await import('./auto-update')
+    const { applicationStore } = await import('./state')
+
+    const onBeforeQuit = vi.fn()
+    initAutoUpdate({ onBeforeQuitForUpdate: onBeforeQuit })
+
+    expect(fakeAutoUpdater.disableWebInstaller).toBe(true)
+    expect(fakeAutoUpdater.autoDownload).toBe(false)
+    expect(fakeAutoUpdater.autoInstallOnAppQuit).toBe(false)
+    expect(fakeAutoUpdater.channel).toBe('latest')
+    expect(fakeAutoUpdater.allowDowngrade).toBe(false)
+    expect(mockCheckForUpdates).toHaveBeenCalledTimes(1)
+
+    // Download completes -> arms autoInstallOnAppQuit and sets isSelfUpdateReady()
+    fakeAutoUpdater.emit('update-available', { version: '2.0.0' })
+    expect(applicationStore.getState().isUpdateAvailable).toBe(true)
+    expect(applicationStore.getState().isUpdateDownloaded).toBe(false)
+
+    fakeAutoUpdater.emit('update-downloaded', { version: '2.0.0' })
+    expect(isSelfUpdateReady()).toBe(true)
+    expect(fakeAutoUpdater.autoInstallOnAppQuit).toBe(true)
+
+    quitAndInstallUpdate()
+    expect(onBeforeQuit).toHaveBeenCalledTimes(1)
+    expect(mockQuitAndInstall).toHaveBeenCalledWith(false, true)
+  })
+
+  it('disarms autoInstallOnAppQuit when opting out of Beta channel and clears stale isUpdateDownloaded on newer update/error', async () => {
+    setPlatform('win32')
+    const { initAutoUpdate } = await import('./auto-update')
+    const { applicationStore } = await import('./state')
+
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, receiveBetaUpdates: true }
+    }))
+    initAutoUpdate()
+
+    expect(fakeAutoUpdater.channel).toBe('beta')
+    expect(fakeAutoUpdater.allowPrerelease).toBe(true)
+    expect(fakeAutoUpdater.allowDowngrade).toBe(false)
+
+    // Beta downloaded -> autoInstallOnAppQuit armed
+    fakeAutoUpdater.emit('update-available', { version: '2.1.0-beta.1' })
+    fakeAutoUpdater.emit('update-downloaded', { version: '2.1.0-beta.1' })
+    expect(fakeAutoUpdater.autoInstallOnAppQuit).toBe(true)
+    expect(applicationStore.getState().isUpdateDownloaded).toBe(true)
+    expect(applicationStore.getState().isUpdateAvailable).toBe(true)
+
+    // User opts OUT of Beta channel -> immediately disarms autoInstallOnAppQuit and clears beta banner
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, receiveBetaUpdates: false }
+    }))
+    expect(fakeAutoUpdater.channel).toBe('latest')
+    expect(fakeAutoUpdater.allowPrerelease).toBe(false)
+    expect(fakeAutoUpdater.allowDowngrade).toBe(false)
+    expect(fakeAutoUpdater.autoInstallOnAppQuit).toBe(false)
+    expect(applicationStore.getState().isUpdateDownloaded).toBe(false)
+    expect(applicationStore.getState().isUpdateAvailable).toBe(false)
+    expect(applicationStore.getState().updateReleaseUrl).toBeNull()
+
+    // Even if a stale beta update-available or download finishes late, it must NOT arm banner or autoInstallOnAppQuit
+    fakeAutoUpdater.emit('update-available', { version: '2.1.0-beta.2' })
+    expect(applicationStore.getState().isUpdateAvailable).toBe(false)
+    expect(applicationStore.getState().updateReleaseUrl).toBeNull()
+    fakeAutoUpdater.emit('update-downloaded', { version: '2.1.0-beta.2' })
+    expect(fakeAutoUpdater.autoInstallOnAppQuit).toBe(false)
+    expect(applicationStore.getState().isUpdateDownloaded).toBe(false)
+
+    // Newer stable update starting clears previous staged state
+    fakeAutoUpdater.emit('update-downloaded', { version: '2.0.0' })
+    expect(applicationStore.getState().isUpdateDownloaded).toBe(true)
+    fakeAutoUpdater.emit('update-available', { version: '2.0.1' })
+    expect(applicationStore.getState().isUpdateDownloaded).toBe(false)
+    expect(fakeAutoUpdater.autoInstallOnAppQuit).toBe(false)
+
+    // Already-staged 2.0.1 survives a transient offline check error when NOT downloading
+    fakeAutoUpdater.emit('update-downloaded', { version: '2.0.1' })
+    expect(applicationStore.getState().isUpdateDownloaded).toBe(true)
+    fakeAutoUpdater.emit('error', new Error('periodic check offline'))
+    expect(applicationStore.getState().isUpdateDownloaded).toBe(true)
+    expect(fakeAutoUpdater.autoInstallOnAppQuit).toBe(true)
+  })
+
+  it('queues recheck on beta toggle during in-flight check, cancels disallowed download, and disarms on download error', async () => {
+    setPlatform('win32')
+    let resolveFirstCheck!: (v: unknown) => void
+    const cancelSpy = vi.fn()
+    let rejectDownload!: (e: Error) => void
+
+    mockCheckForUpdates
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirstCheck = resolve
+          })
+      )
+      .mockResolvedValueOnce({
+        isUpdateAvailable: true,
+        updateInfo: { version: '2.1.0-beta.1' },
+        cancellationToken: { cancel: cancelSpy }
+      })
+      .mockResolvedValueOnce({
+        isUpdateAvailable: false,
+        updateInfo: { version: '2.0.0' }
+      })
+
+    mockDownloadUpdate.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectDownload = reject
+        })
+    )
+
+    const { initAutoUpdate } = await import('./auto-update')
+    const { applicationStore } = await import('./state')
+    initAutoUpdate()
+    // Second initAutoUpdate call must be a no-op (idempotent)
+    initAutoUpdate()
+    expect(mockCheckForUpdates).toHaveBeenCalledTimes(1)
+
+    // Toggle Beta ON while first check is still in flight -> queues follow-up check
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, receiveBetaUpdates: true }
+    }))
+    expect(mockCheckForUpdates).toHaveBeenCalledTimes(1)
+
+    resolveFirstCheck({ isUpdateAvailable: false })
+    await vi.waitFor(() => {
+      expect(mockCheckForUpdates).toHaveBeenCalledTimes(2)
+      expect(mockDownloadUpdate).toHaveBeenCalledTimes(1)
+    })
+
+    // Opt out of Beta while beta download is in flight -> cancels token and rechecks
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, receiveBetaUpdates: false }
+    }))
+    expect(cancelSpy).toHaveBeenCalledTimes(1)
+    rejectDownload(new Error('cancelled'))
+    await vi.waitFor(() => {
+      expect(mockCheckForUpdates).toHaveBeenCalledTimes(3)
+    })
+    // Third check returned isUpdateAvailable: false with updateInfo.version set -> must NOT call downloadUpdate
+    expect(mockDownloadUpdate).toHaveBeenCalledTimes(1)
+  })
+
+  it('catches rejected downloadPromise from checkForUpdates without unhandled rejection', async () => {
+    setPlatform('win32')
+    mockCheckForUpdates.mockImplementationOnce(async () => ({
+      downloadPromise: Promise.reject(new Error('network drop'))
+    }))
+    const { initAutoUpdate } = await import('./auto-update')
+    initAutoUpdate()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(mockCheckForUpdates).toHaveBeenCalledTimes(1)
+  })
+
+  it('uses notify-only GitHub check on macOS/Portable, preserves banner on transient failure, and ignores stale toggle responses', async () => {
+    setPlatform('darwin')
+    const { initAutoUpdate, isSelfUpdateReady } = await import('./auto-update')
+    const { applicationStore } = await import('./state')
+
+    mockCheckForGithubUpdate.mockResolvedValueOnce({
+      ok: true,
+      isUpdateAvailable: true,
+      latestVersion: '2.0.0',
+      releaseUrl: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.0.0'
+    })
+
+    initAutoUpdate()
+    await vi.waitFor(() => {
+      expect(applicationStore.getState().isUpdateAvailable).toBe(true)
+    })
+    expect(isSelfUpdateReady()).toBe(false)
+    expect(mockCheckForUpdates).not.toHaveBeenCalled()
+
+    // Rapid toggle race: slow beta request resolves AFTER fast stable error/ok response
+    let resolveSlow!: (v: unknown) => void
+    mockCheckForGithubUpdate
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSlow = resolve
+          })
+      )
+      .mockResolvedValueOnce({
+        ok: false,
+        isUpdateAvailable: false,
+        latestVersion: null,
+        releaseUrl: null
+      })
+
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, receiveBetaUpdates: true }
+    }))
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, receiveBetaUpdates: false }
+    }))
+
+    // Transient failure (ok: false) must preserve the existing update banner
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(applicationStore.getState().isUpdateAvailable).toBe(true)
+
+    // Stale first response resolving late must be ignored
+    resolveSlow({
+      ok: true,
+      isUpdateAvailable: false,
+      latestVersion: null,
+      releaseUrl: null
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(applicationStore.getState().isUpdateAvailable).toBe(true)
+  })
+
+  it('stays on beta channel automatically when running a prerelease build even with receiveBetaUpdates=false', async () => {
+    setPlatform('win32')
+    vi.stubGlobal('__VERSION__', '2.0.0-beta.0')
+    try {
+      mockCheckForUpdates.mockResolvedValueOnce({
+        isUpdateAvailable: true,
+        updateInfo: { version: '2.0.0-beta.1' }
+      })
+      const { initAutoUpdate } = await import('./auto-update')
+      const { applicationStore } = await import('./state')
+
+      expect(applicationStore.getState().userSettings.receiveBetaUpdates).toBe(false)
+
+      initAutoUpdate()
+      expect(fakeAutoUpdater.allowPrerelease).toBe(true)
+      expect(fakeAutoUpdater.channel).toBe('beta')
+
+      // Next beta release is accepted and downloaded
+      await vi.waitFor(() => {
+        expect(mockDownloadUpdate).toHaveBeenCalledTimes(1)
+      })
+      fakeAutoUpdater.emit('update-available', { version: '2.0.0-beta.1' })
+      expect(applicationStore.getState().isUpdateAvailable).toBe(true)
+
+      // Non-beta prereleases (e.g. alpha) are still rejected
+      fakeAutoUpdater.emit('update-available', { version: '2.0.0-alpha.9' })
+      expect(applicationStore.getState().isUpdateAvailable).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})

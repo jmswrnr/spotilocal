@@ -45,9 +45,9 @@ test('Handle Spotify player state update', async () => {
   expect(playingState.imageUriUrlMap).toMatchInlineSnapshot(`
     {
       "spotify:track:1337": {
-        "image_large": "https://i.scdn.co/image/large",
-        "image_medium": "https://i.scdn.co/image/medium",
-        "image_small": "https://i.scdn.co/image/small",
+        "large": "https://i.scdn.co/image/large",
+        "medium": "https://i.scdn.co/image/medium",
+        "small": "https://i.scdn.co/image/small",
       },
     }
   `)
@@ -73,7 +73,8 @@ describe('Handle Spotify track data', async () => {
       state1337TrackPaused
     }) => {
       await import('./index')
-      const { handleSpotifyTrackDataV1: handleSpotifyTrackData, handleSpotifyPlayerState } = await import('./api-handlers')
+      const { handleSpotifyTrackDataV1: handleSpotifyTrackData, handleSpotifyPlayerState } =
+        await import('./api-handlers')
       const { applicationStore } = await import('../state')
       handleSpotifyTrackData(trackData as any)
       applicationStore.setState({
@@ -159,16 +160,382 @@ describe('Handle Spotify track data', async () => {
     expect(newState.imageUriUrlMap).toMatchInlineSnapshot(`
       {
         "spotify:album:1337": {
-          "image_large": "https://1337-640-test-image.png",
-          "image_medium": "https://1337-300-test-image.png",
-          "image_small": "https://1337-64-test-image.png",
+          "large": "https://i.scdn.co/image/1337-640-test-image",
+          "medium": "https://i.scdn.co/image/1337-300-test-image",
+          "small": "https://i.scdn.co/image/1337-64-test-image",
         },
         "spotify:album:888": {
-          "image_large": "https://1337-320-test-image.png",
-          "image_medium": "https://1337-150-test-image.png",
-          "image_small": "https://1337-32-test-image.png",
+          "large": "https://i.scdn.co/image/1337-320-test-image",
+          "medium": "https://i.scdn.co/image/1337-150-test-image",
+          "small": "https://i.scdn.co/image/1337-32-test-image",
         },
       }
     `)
   })
+})
+
+describe('player_state source ordering and proto3 edge cases', () => {
+  spotiTest(
+    'accepts live ws pushes with slightly earlier timestamps while dropping stale http responses',
+    async ({ trackData }) => {
+      await import('./index')
+      const { handleSpotifyTrackDataV1, handleSpotifyPlayerState } = await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      handleSpotifyTrackDataV1(trackData as any)
+
+      // Initial WS update at server timestamp 5000
+      handleSpotifyPlayerState(
+        {
+          timestamp: '5000',
+          is_paused: false,
+          position_as_of_timestamp: '1000',
+          duration: '2000',
+          playback_id: 'pb-1',
+          track: { uri: 'spotify:track:1337' }
+        },
+        undefined,
+        'ws'
+      )
+      expect(applicationStore.getState().currentTrackUri).toBe('spotify:track:1337')
+      expect(applicationStore.getState().serverLastUpdatedAt).toBe(5000)
+
+      // Stale HTTP /connect-state/v1 response (timestamp 4900 < 5000) is dropped
+      handleSpotifyPlayerState(
+        {
+          timestamp: '4900',
+          is_paused: true,
+          position_as_of_timestamp: '500',
+          duration: '2000',
+          playback_id: 'pb-stale-http',
+          track: { uri: 'spotify:track:888' }
+        },
+        undefined,
+        'http'
+      )
+      expect(applicationStore.getState().currentTrackUri).toBe('spotify:track:1337')
+      expect(applicationStore.getState().isPlaying).toBe(true)
+
+      // Live Dealer WS push with slightly earlier server timestamp (4950 < 5000, e.g. device switch) is accepted
+      handleSpotifyPlayerState(
+        {
+          timestamp: '4950',
+          is_paused: false,
+          position_as_of_timestamp: '200',
+          duration: '3000',
+          playback_id: 'pb-ws-reconcile',
+          track: { uri: 'spotify:track:888' }
+        },
+        undefined,
+        'ws'
+      )
+      expect(applicationStore.getState().currentTrackUri).toBe('spotify:track:888')
+      expect(applicationStore.getState().positionMs).toBe(200)
+      expect(applicationStore.getState().serverLastUpdatedAt).toBe(4950)
+
+      // Newer HTTP response (timestamp 5100 >= 4950) is accepted
+      handleSpotifyPlayerState(
+        {
+          timestamp: '5100',
+          is_paused: true,
+          position_as_of_timestamp: '800',
+          duration: '3000',
+          playback_id: 'pb-ws-reconcile',
+          track: { uri: 'spotify:track:888' }
+        },
+        undefined,
+        'http'
+      )
+      expect(applicationStore.getState().isPlaying).toBe(false)
+      expect(applicationStore.getState().positionMs).toBe(800)
+    }
+  )
+
+  spotiTest(
+    'resets positionMs to 0 when proto3 omits 0-valued position on a new track and handles stopped/idle states',
+    async ({ trackData }) => {
+      await import('./index')
+      const { handleSpotifyTrackDataV1, handleSpotifyPlayerState } = await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      handleSpotifyTrackDataV1(trackData as any)
+
+      // Empty idle player_state (proto3 omits false booleans) must NOT report isPlaying: true
+      handleSpotifyPlayerState({ timestamp: '100' }, undefined, 'http')
+      expect(applicationStore.getState().isPlaying).toBe(false)
+
+      // Playing Track A at 1800ms
+      handleSpotifyPlayerState(
+        {
+          timestamp: '200',
+          is_playing: true,
+          is_paused: false,
+          position_as_of_timestamp: '1800',
+          duration: '2000',
+          playback_id: 'pb-a',
+          track: { uri: 'spotify:track:1337' }
+        },
+        undefined,
+        'ws'
+      )
+      expect(applicationStore.getState().isPlaying).toBe(true)
+      expect(applicationStore.getState().positionMs).toBe(1800)
+
+      // New Track B starts at 0ms with proto3 omitting `position_as_of_timestamp`
+      handleSpotifyPlayerState(
+        {
+          timestamp: '300',
+          is_playing: true,
+          duration: '4000',
+          playback_id: 'pb-b',
+          track: { uri: 'spotify:track:888' }
+        },
+        undefined,
+        'ws'
+      )
+      expect(applicationStore.getState().currentTrackUri).toBe('spotify:track:888')
+      expect(applicationStore.getState().positionMs).toBe(0)
+      expect(applicationStore.getState().isPlaying).toBe(true)
+
+      // Explicit is_playing: false reports stopped even if is_paused is omitted
+      handleSpotifyPlayerState(
+        {
+          timestamp: '400',
+          is_playing: false,
+          track: { uri: 'spotify:track:888' }
+        },
+        undefined,
+        'ws'
+      )
+      expect(applicationStore.getState().isPlaying).toBe(false)
+    }
+  )
+
+  spotiTest(
+    'handles proto3 omitted queue, position=0 on same track, buffering, stopped-with-track, options, context, duration=0, timestamp-less HTTP, DAI ads, and indexed artists',
+    async ({ trackData }) => {
+      await import('./index')
+      const { handleSpotifyTrackDataV1, handleSpotifyPlayerState, handleSpotifyClusterData } =
+        await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      handleSpotifyTrackDataV1(trackData as any)
+
+      // Establish active state with queue, shuffle, repeat, context, device
+      handleSpotifyPlayerState(
+        {
+          timestamp: '1000',
+          is_playing: true,
+          is_paused: false,
+          position_as_of_timestamp: '95000',
+          duration: '200000',
+          playback_id: 'pb-1',
+          options: { shuffling_context: true, repeating_track: true },
+          context_uri: 'spotify:playlist:pl1',
+          context_metadata: { context_description: 'My Playlist' },
+          track: { uri: 'spotify:track:1337' },
+          next_tracks: [{ uri: 'spotify:track:888' }]
+        },
+        {
+          active_device_id: 'dev-ws',
+          devices: {
+            dev_unused: { name: 'Old' },
+            'dev-ws': { name: 'Mac', device_type: 'COMPUTER' }
+          }
+        },
+        'ws'
+      )
+      expect(applicationStore.getState().queue).toHaveLength(1)
+      expect(applicationStore.getState().isShuffling).toBe(true)
+      expect(applicationStore.getState().repeatMode).toBe('track')
+      expect(applicationStore.getState().context?.uri).toBe('spotify:playlist:pl1')
+      expect(applicationStore.getState().device?.name).toBe('Mac')
+
+      // Timestamp-less HTTP /connect-state/v1 and stale HTTP cluster must NOT clobber live WS state
+      handleSpotifyPlayerState({}, undefined, 'http')
+      handleSpotifyClusterData(
+        { active_device_id: 'old', devices: { old: { name: 'Stale', device_type: 'COMPUTER' } } },
+        'http'
+      )
+      expect(applicationStore.getState().currentTrackUri).toBe('spotify:track:1337')
+      expect(applicationStore.getState().device?.name).toBe('Mac')
+
+      // Same playbackId seek to 0:00 (proto3 omits position_as_of_timestamp, options, context_uri, next_tracks)
+      handleSpotifyPlayerState(
+        {
+          timestamp: '1100',
+          is_playing: true,
+          duration: '200000',
+          playback_id: 'pb-1',
+          track: { uri: 'spotify:track:1337' }
+        },
+        undefined,
+        'ws'
+      )
+      expect(applicationStore.getState().positionMs).toBe(0)
+      expect(applicationStore.getState().queue).toHaveLength(0)
+      expect(applicationStore.getState().isShuffling).toBe(false)
+      expect(applicationStore.getState().repeatMode).toBe('off')
+      expect(applicationStore.getState().context).toBeNull()
+
+      // Buffering pauses progress even if is_playing is true
+      handleSpotifyPlayerState(
+        {
+          timestamp: '1150',
+          is_playing: true,
+          is_buffering: true,
+          position_as_of_timestamp: '5000',
+          duration: '200000',
+          playback_id: 'pb-1',
+          track: { uri: 'spotify:track:1337' }
+        },
+        undefined,
+        'ws'
+      )
+      expect(applicationStore.getState().isPlaying).toBe(false)
+
+      // Proto3 omitted is_playing & is_paused with a loaded track reports stopped (isPlaying: false)
+      // and omitted duration resets to 0
+      handleSpotifyPlayerState(
+        {
+          timestamp: '1200',
+          playback_id: 'pb-1',
+          track: { uri: 'spotify:track:1337' }
+        },
+        undefined,
+        'ws'
+      )
+      expect(applicationStore.getState().isPlaying).toBe(false)
+      expect(applicationStore.getState().durationMs).toBe(0)
+
+      // DAI ad with provider='ad' or is_advertisement='true' classifies as 'ad' and is skipped in queue
+      handleSpotifyPlayerState(
+        {
+          timestamp: '1300',
+          is_playing: true,
+          duration: '30000',
+          playback_id: 'pb-ad',
+          track: {
+            uri: 'spotify:episode:dai1',
+            provider: 'ad',
+            metadata: { title: 'Sponsor Spot', is_advertisement: 'true' }
+          },
+          next_tracks: [
+            { uri: 'spotify:episode:dai2', provider: 'ad', metadata: { title: 'Ad 2' } },
+            { uri: 'spotify:track:888' }
+          ]
+        },
+        undefined,
+        'ws'
+      )
+      expect(applicationStore.getState().current?.type).toBe('ad')
+      expect(applicationStore.getState().queue).toHaveLength(1)
+      expect(applicationStore.getState().queue[0].uri).toBe('spotify:track:888')
+
+      // Fallback indexed artist metadata preserves commas in artist names and captures artist_name:1
+      handleSpotifyPlayerState(
+        {
+          timestamp: '1400',
+          is_playing: true,
+          duration: '180000',
+          playback_id: 'pb-tyler',
+          track: {
+            uri: 'spotify:track:uncached-tyler',
+            metadata: {
+              title: 'EARFQUAKE',
+              artist_name: 'Tyler, The Creator',
+              artist_uri: 'spotify:artist:tyler',
+              'artist_name:1': 'Playboi Carti',
+              'artist_uri:1': 'spotify:artist:carti'
+            }
+          }
+        },
+        undefined,
+        'ws'
+      )
+      const current = applicationStore.getState().current
+      expect(current?.type).toBe('track')
+      if (current?.type === 'track') {
+        expect(current.artists).toEqual([
+          { uri: 'spotify:artist:tyler', name: 'Tyler, The Creator' },
+          { uri: 'spotify:artist:carti', name: 'Playboi Carti' }
+        ])
+      }
+    }
+  )
+
+  spotiTest(
+    'accepts authoritative HTTP empty player_state or not_playing_since_timestamp cluster snapshots after idle reload',
+    async ({ trackData }) => {
+      await import('./index')
+      const { handleSpotifyTrackDataV1, handleSpotifyPlayerState, handleSpotifyClusterData } =
+        await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      handleSpotifyTrackDataV1(trackData as any)
+
+      // Establish active playing state at server timestamp 1000
+      handleSpotifyPlayerState(
+        {
+          timestamp: '1000',
+          is_playing: true,
+          is_paused: false,
+          position_as_of_timestamp: '5000',
+          duration: '200000',
+          playback_id: 'pb-1',
+          track: { uri: 'spotify:track:1337' }
+        },
+        {
+          active_device_id: 'dev-pc',
+          devices: { 'dev-pc': { name: 'Mac', device_type: 'COMPUTER' } }
+        },
+        'ws'
+      )
+      expect(applicationStore.getState().isPlaying).toBe(true)
+      expect(applicationStore.getState().device?.name).toBe('Mac')
+
+      // Stale HTTP empty player_state with older cluster timestamp is still dropped
+      handleSpotifyPlayerState({}, { timestamp: '900', active_device_id: '', devices: {} }, 'http')
+      expect(applicationStore.getState().isPlaying).toBe(true)
+      expect(applicationStore.getState().device?.name).toBe('Mac')
+
+      // Newer HTTP empty player_state with authoritative cluster timestamp clears playing & device
+      handleSpotifyPlayerState({}, { timestamp: '5000', active_device_id: '', devices: {} }, 'http')
+      expect(applicationStore.getState().isPlaying).toBe(false)
+      expect(applicationStore.getState().device).toBeNull()
+      expect(applicationStore.getState().serverLastUpdatedAt).toBe(5000)
+
+      // Re-start playing at 6000, then receive cluster-only update with not_playing_since_timestamp
+      handleSpotifyPlayerState(
+        {
+          timestamp: '6000',
+          is_playing: true,
+          is_paused: false,
+          position_as_of_timestamp: '1000',
+          duration: '200000',
+          playback_id: 'pb-2',
+          track: { uri: 'spotify:track:1337' }
+        },
+        {
+          active_device_id: 'dev-pc',
+          devices: { 'dev-pc': { name: 'Mac', device_type: 'COMPUTER' } }
+        },
+        'ws'
+      )
+      expect(applicationStore.getState().isPlaying).toBe(true)
+
+      handleSpotifyClusterData(
+        {
+          timestamp: '9000',
+          active_device_id: '',
+          not_playing_since_timestamp: '8500',
+          devices: {}
+        },
+        'http'
+      )
+      expect(applicationStore.getState().isPlaying).toBe(false)
+      expect(applicationStore.getState().device).toBeNull()
+      expect(applicationStore.getState().serverLastUpdatedAt).toBe(9000)
+    }
+  )
 })

@@ -1,46 +1,85 @@
-import { Artist, Track } from '@shared/types/state'
-import fs from 'node:fs/promises'
+import { SpotilocalCurrent } from '@shared/types/state'
+import { formatTrackText } from '@shared/utils'
+import { getDisplaySubtitle } from '@spotilocal/client/helpers'
+import { EOL } from 'node:os'
 import { txtArtist, txtMain, txtTrack, txtURILegacy } from '../../constants'
 import { applicationStore } from '../../state'
 import { shallow } from 'zustand/shallow'
-import { formatArtists, formatName } from '@shared/utils'
+import { atomicDeleteFile, atomicWriteFile } from './atomic-write'
 
-let savedTrackUri: string | undefined
+enum TextFileState {
+  Deleted = '__deleted__',
+  Blank = '__blank__'
+}
+
+let savedTrackKey: string | TextFileState = TextFileState.Deleted
+
+const deleteTrackFilesFromDisk = () => {
+  savedTrackKey = TextFileState.Deleted
+  void atomicDeleteFile(txtTrack)
+  void atomicDeleteFile(txtArtist)
+  void atomicDeleteFile(txtMain)
+}
 
 export const initializeTrackFiles = () => {
-  fs.unlink(txtURILegacy).catch(() => {})
+  void atomicDeleteFile(txtURILegacy)
+  if (applicationStore.getState().userSettings.saveTextFiles) {
+    writeBlankTrackToDisk()
+  } else {
+    deleteTrackFilesFromDisk()
+  }
 }
 
-const writeTrackToDisk = async (track: Track, artists: Artist[]) => {
-  savedTrackUri = track.uri
-  fs.writeFile(txtMain, formatName(track, artists))
-  fs.writeFile(txtArtist, formatArtists(artists))
-  fs.writeFile(txtTrack, track.name)
+const writeTrackToDisk = (key: string, title: string, subtitle: string, mainLine: string) => {
+  savedTrackKey = key
+  void Promise.all([
+    atomicWriteFile(txtMain, mainLine),
+    atomicWriteFile(txtArtist, subtitle),
+    atomicWriteFile(txtTrack, title)
+  ]).then((results) => {
+    if (results.some((ok) => !ok) && savedTrackKey === key) {
+      savedTrackKey = TextFileState.Deleted
+    }
+  })
 }
 
-export const writeBlankTrackToDisk = async () => {
-  savedTrackUri = undefined
-  fs.writeFile(txtTrack, '')
-  fs.writeFile(txtArtist, '')
-  fs.writeFile(txtMain, '')
+export const writeBlankTrackToDisk = () => {
+  savedTrackKey = TextFileState.Blank
+  void Promise.all([
+    atomicWriteFile(txtTrack, ''),
+    atomicWriteFile(txtArtist, ''),
+    atomicWriteFile(txtMain, '')
+  ]).then((results) => {
+    if (results.some((ok) => !ok) && savedTrackKey === TextFileState.Blank) {
+      savedTrackKey = TextFileState.Deleted
+    }
+  })
 }
 
 const saveCurrentTrack = (
   isPlaying: boolean,
-  track: Track | undefined,
-  artists: Artist[] | undefined,
-  emptyFilesWhenPaused: boolean
+  current: SpotilocalCurrent | null,
+  emptyFilesWhenPaused: boolean,
+  saveTextFiles: boolean,
+  textFormat: string
 ) => {
-  const shouldbeEmpty = !isPlaying && emptyFilesWhenPaused
+  if (!saveTextFiles) {
+    return
+  }
 
-  if (!shouldbeEmpty && track && artists) {
-    if (savedTrackUri !== track.uri) {
-      writeTrackToDisk(track, artists)
+  const shouldBeEmpty = !isPlaying && emptyFilesWhenPaused
+
+  if (!shouldBeEmpty && current && current.type !== 'ad' && current.name) {
+    const subtitle = getDisplaySubtitle(current)
+    const mainLine = formatTrackText(textFormat, current, EOL)
+    const key = `${current.uri}\0${current.name}\0${subtitle}\0${mainLine}`
+    if (savedTrackKey !== key) {
+      writeTrackToDisk(key, current.name, subtitle, mainLine)
     }
     return
   }
 
-  if (savedTrackUri !== undefined) {
+  if (savedTrackKey !== TextFileState.Blank) {
     writeBlankTrackToDisk()
   }
 }
@@ -48,16 +87,32 @@ const saveCurrentTrack = (
 applicationStore.subscribe(
   (state) => ({
     isPlaying: state.isPlaying,
-    currentTrack: state.currentTrack,
-    currentArtists: state.currentArtists,
-    emptyFilesWhenPaused: state.userSettings.emptyFilesWhenPaused
+    current: state.current,
+    currentTrackUri: state.currentTrackUri,
+    isStateHealthy: state.isStateHealthy,
+    emptyFilesWhenPaused: state.userSettings.emptyFilesWhenPaused,
+    saveTextFiles: state.userSettings.saveTextFiles,
+    textFormat: state.userSettings.textFormat
   }),
-  (slice) =>
+  (slice, prevSlice) => {
+    if (!slice.saveTextFiles) {
+      if (prevSlice.saveTextFiles) {
+        deleteTrackFilesFromDisk()
+      }
+      return
+    }
+    // Hold previous track text while an incoming track is briefly awaiting metadata resolution
+    // so OBS text sources do not flash blank on uncached skips.
+    if (!slice.isStateHealthy && slice.currentTrackUri) {
+      return
+    }
     saveCurrentTrack(
       slice.isPlaying,
-      slice.currentTrack,
-      slice.currentArtists,
-      slice.emptyFilesWhenPaused
-    ),
+      slice.current,
+      slice.emptyFilesWhenPaused,
+      slice.saveTextFiles,
+      slice.textFormat
+    )
+  },
   { equalityFn: shallow }
 )

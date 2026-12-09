@@ -5,11 +5,14 @@
 body {
   padding: 1rem;
   margin: 0;
+  overflow: hidden;
 }
 
 .wrapper {
   display: flex;
   align-items: center;
+  max-width: 100%;
+  overflow: hidden;
   filter: drop-shadow(0 0.1rem 0.3rem black);
   color: white;
 }
@@ -18,6 +21,8 @@ body {
   position: relative;
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
   font-weight: 600;
   background-color: black;
   padding: 2rem 3.5rem 2.5rem 2.5rem;
@@ -25,16 +30,27 @@ body {
   white-space: nowrap;
 }
 
+.text.no-cover {
+  border-radius: 1rem;
+}
+
 .cover {
   width: 16rem;
+  height: 16rem;
+  object-fit: cover;
+  flex-shrink: 0;
   border-radius: 1rem;
 }
 
 .trackName {
   font-size: 3rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .artists {
   font-size: 2rem;
   opacity: 0.8;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

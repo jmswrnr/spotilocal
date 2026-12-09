@@ -3,20 +3,67 @@ productName: Spotilocal
 directories:
   buildResources: build
 files:
-  - '!**/.vscode/*'
-  - '!src/*'
-  - '!electron.vite.config.{js,ts,mjs,cjs}'
-  - '!{.release-it.json,.eslintignore,.eslintrc.cjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md}'
-  - '!{.env,.env.*,.npmrc,pnpm-lock.yaml}'
-  - '!{Spotilocal*.txt,Spotilocal*.png,Spotilocal*.json}'
-  - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json}'
+  - 'out/**/*'
+  - '!out/**/*.map'
+  - 'resources/**/*'
+  - 'package.json'
 asarUnpack:
   - resources/**
 win:
   executableName: Spotilocal
-  target: portable
-  artifactName: ${productName}-v${version}.${ext}
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  artifactName: ${productName}-v${version}-installer.${ext}
+portable:
+  artifactName: ${productName}-v${version}-portable.${ext}
+mac:
+  category: public.app-category.music
+  extendInfo:
+    LSUIElement: true
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+  artifactName: ${productName}-v${version}-${arch}.${ext}
+# Unsigned build for now: mac self-update stays notify-only until an Apple
+# Developer ID + notarization are configured. Users may need to right-click ->
+# Open on first launch (Gatekeeper). The zip + latest-mac.yml are still produced
+# so self-update can be enabled later without changing the build.
+linux:
+  executableName: spotilocal
+  category: AudioVideo
+  icon: build/icon.png
+  maintainer: James Warner <jmswrnr@users.noreply.github.com>
+  desktop:
+    entry:
+      Name: Spotilocal
+      StartupWMClass: Spotilocal
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64
+    - target: rpm
+      arch:
+        - x64
+  artifactName: ${productName}-v${version}-${arch}.${ext}
 npmRebuild: false
 electronDownload:
-  mirror: https://github.com/castlabs/electron-releases/releases/download/v
-publish: null
+  mirror: https://github.com/castlabs/electron-releases/releases/download/
+publish:
+  provider: github
+  owner: jmswrnr
+  repo: spotilocal

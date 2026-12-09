@@ -37,13 +37,19 @@ describe('Cover Art Sizes', async () => {
       })
       await Promise.all([
         vi.waitFor(() => {
-          expect(fs.unlink).toBeCalledWith(path.join('/mocked-output/dir/', 'Spotilocal_Small.png'))
+          expect(fs.unlink).toBeCalledWith(
+            path.join('/mocked-output/dir/Output/', 'Spotilocal_Small.png')
+          )
         }),
         vi.waitFor(() => {
-          expect(fs.unlink).toBeCalledWith(path.join('/mocked-output/dir/', 'Spotilocal_Medium.png'))
+          expect(fs.unlink).toBeCalledWith(
+            path.join('/mocked-output/dir/Output/', 'Spotilocal_Medium.png')
+          )
         }),
         vi.waitFor(() => {
-          expect(fs.unlink).toBeCalledWith(path.join('/mocked-output/dir/', 'Spotilocal_Large.png'))
+          expect(fs.unlink).toBeCalledWith(
+            path.join('/mocked-output/dir/Output/', 'Spotilocal_Large.png')
+          )
         })
       ])
     })
@@ -73,19 +79,19 @@ describe('Cover Art Sizes', async () => {
       await Promise.all([
         vi.waitFor(() => {
           expect(fs.writeFile).toBeCalledWith(
-            path.join('/mocked-output/dir/', 'Spotilocal_Small.png'),
+            path.join('/mocked-output/dir/Output/', 'Spotilocal_Small.png'),
             transparent1px
           )
         }),
         vi.waitFor(() => {
           expect(fs.writeFile).toBeCalledWith(
-            path.join('/mocked-output/dir/', 'Spotilocal_Medium.png'),
+            path.join('/mocked-output/dir/Output/', 'Spotilocal_Medium.png'),
             transparent1px
           )
         }),
         vi.waitFor(() => {
           expect(fs.writeFile).toBeCalledWith(
-            path.join('/mocked-output/dir/', 'Spotilocal_Large.png'),
+            path.join('/mocked-output/dir/Output/', 'Spotilocal_Large.png'),
             transparent1px
           )
         })
@@ -97,7 +103,8 @@ describe('Cover Art Sizes', async () => {
       'updates correct files when play state changes',
       async ({ trackData, state1337TrackPlaying, state1337TrackPaused }) => {
         await import('../index')
-        const { handleSpotifyPlayerState, handleSpotifyTrackDataV1: handleSpotifyTrackData } = await import('../api-handlers')
+        const { handleSpotifyPlayerState, handleSpotifyTrackDataV1: handleSpotifyTrackData } =
+          await import('../api-handlers')
         const { applicationStore } = await import('../../state')
         applicationStore.setState({
           userSettings: {
@@ -113,8 +120,8 @@ describe('Cover Art Sizes', async () => {
         await Promise.all([
           vi.waitFor(() => {
             expect(fs.writeFile).toBeCalledWith(
-              path.join('/mocked-output/dir/', 'Spotilocal_Large.png'),
-              'mock-fetched-image-https://1337-640-test-image.png'
+              path.join('/mocked-output/dir/Output/', 'Spotilocal_Large.png'),
+              'mock-fetched-image-https://i.scdn.co/image/1337-640-test-image'
             )
           })
         ])
@@ -122,7 +129,7 @@ describe('Cover Art Sizes', async () => {
         await Promise.all([
           vi.waitFor(() => {
             expect(fs.writeFile).toBeCalledWith(
-              path.join('/mocked-output/dir/', 'Spotilocal_Large.png'),
+              path.join('/mocked-output/dir/Output/', 'Spotilocal_Large.png'),
               transparent1px
             )
           })
@@ -133,7 +140,8 @@ describe('Cover Art Sizes', async () => {
   describe('All Enabled', async () => {
     spotiTest('saves all 3 images', async ({ trackData, state1337TrackPlaying }) => {
       await import('../index')
-      const { handleSpotifyPlayerState, handleSpotifyTrackDataV1: handleSpotifyTrackData } = await import('../api-handlers')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV1: handleSpotifyTrackData } =
+        await import('../api-handlers')
       const { applicationStore } = await import('../../state')
       applicationStore.setState({
         userSettings: {
@@ -149,20 +157,20 @@ describe('Cover Art Sizes', async () => {
       await Promise.all([
         vi.waitFor(() => {
           expect(fs.writeFile).toBeCalledWith(
-            path.join('/mocked-output/dir/', 'Spotilocal_Small.png'),
-            'mock-fetched-image-https://1337-64-test-image.png'
+            path.join('/mocked-output/dir/Output/', 'Spotilocal_Small.png'),
+            'mock-fetched-image-https://i.scdn.co/image/1337-64-test-image'
           )
         }),
         vi.waitFor(() => {
           expect(fs.writeFile).toBeCalledWith(
-            path.join('/mocked-output/dir/', 'Spotilocal_Medium.png'),
-            'mock-fetched-image-https://1337-300-test-image.png'
+            path.join('/mocked-output/dir/Output/', 'Spotilocal_Medium.png'),
+            'mock-fetched-image-https://i.scdn.co/image/1337-300-test-image'
           )
         }),
         vi.waitFor(() => {
           expect(fs.writeFile).toBeCalledWith(
-            path.join('/mocked-output/dir/', 'Spotilocal_Large.png'),
-            'mock-fetched-image-https://1337-640-test-image.png'
+            path.join('/mocked-output/dir/Output/', 'Spotilocal_Large.png'),
+            'mock-fetched-image-https://i.scdn.co/image/1337-640-test-image'
           )
         })
       ])
@@ -170,7 +178,8 @@ describe('Cover Art Sizes', async () => {
   })
   spotiTest('saveSmallImage Only', async ({ trackData, state1337TrackPlaying }) => {
     await import('../index')
-    const { handleSpotifyPlayerState, handleSpotifyTrackDataV1: handleSpotifyTrackData } = await import('../api-handlers')
+    const { handleSpotifyPlayerState, handleSpotifyTrackDataV1: handleSpotifyTrackData } =
+      await import('../api-handlers')
     const { applicationStore } = await import('../../state')
     applicationStore.setState({
       userSettings: {
@@ -187,15 +196,16 @@ describe('Cover Art Sizes', async () => {
     await Promise.all([
       vi.waitFor(() => {
         expect(fs.writeFile).toBeCalledWith(
-          path.join('/mocked-output/dir/', 'Spotilocal_Small.png'),
-          'mock-fetched-image-https://1337-64-test-image.png'
+          path.join('/mocked-output/dir/Output/', 'Spotilocal_Small.png'),
+          'mock-fetched-image-https://i.scdn.co/image/1337-64-test-image'
         )
       })
     ])
   })
   spotiTest('saveMediumImage Only', async ({ trackData, state1337TrackPlaying }) => {
     await import('../index')
-    const { handleSpotifyPlayerState, handleSpotifyTrackDataV1: handleSpotifyTrackData } = await import('../api-handlers')
+    const { handleSpotifyPlayerState, handleSpotifyTrackDataV1: handleSpotifyTrackData } =
+      await import('../api-handlers')
     const { applicationStore } = await import('../../state')
     applicationStore.setState({
       userSettings: {
@@ -212,15 +222,16 @@ describe('Cover Art Sizes', async () => {
     await Promise.all([
       vi.waitFor(() => {
         expect(fs.writeFile).toBeCalledWith(
-          path.join('/mocked-output/dir/', 'Spotilocal_Medium.png'),
-          'mock-fetched-image-https://1337-300-test-image.png'
+          path.join('/mocked-output/dir/Output/', 'Spotilocal_Medium.png'),
+          'mock-fetched-image-https://i.scdn.co/image/1337-300-test-image'
         )
       })
     ])
   })
   spotiTest('saveLargeImage Only', async ({ trackData, state1337TrackPlaying }) => {
     await import('../index')
-    const { handleSpotifyPlayerState, handleSpotifyTrackDataV1: handleSpotifyTrackData } = await import('../api-handlers')
+    const { handleSpotifyPlayerState, handleSpotifyTrackDataV1: handleSpotifyTrackData } =
+      await import('../api-handlers')
     const { applicationStore } = await import('../../state')
     applicationStore.setState({
       userSettings: {
@@ -237,10 +248,141 @@ describe('Cover Art Sizes', async () => {
     await Promise.all([
       vi.waitFor(() => {
         expect(fs.writeFile).toBeCalledWith(
-          path.join('/mocked-output/dir/', 'Spotilocal_Large.png'),
-          'mock-fetched-image-https://1337-640-test-image.png'
+          path.join('/mocked-output/dir/Output/', 'Spotilocal_Large.png'),
+          'mock-fetched-image-https://i.scdn.co/image/1337-640-test-image'
         )
       })
     ])
   })
+
+  spotiTest(
+    'holds previous cover art during brief unresolved track skip and replaces stale cover with transparent1px on fetch error while still cleaning up on disable',
+    async ({ trackData, state1337TrackPlaying }) => {
+      const fetchMod = await import('../fetch-image')
+      await import('../index')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV1 } = await import('../api-handlers')
+      const { applicationStore } = await import('../../state')
+
+      applicationStore.setState({
+        userSettings: {
+          ...DEFAULT_USER_SETTINGS,
+          emptyFilesWhenPaused: false,
+          saveSmallImage: false,
+          saveMediumImage: true,
+          saveLargeImage: false
+        }
+      })
+
+      handleSpotifyTrackDataV1([trackData[0]] as any)
+      handleSpotifyPlayerState(state1337TrackPlaying)
+      await vi.waitFor(() => {
+        expect(fs.writeFile).toBeCalledWith(
+          path.join('/mocked-output/dir/Output/', 'Spotilocal_Medium.png'),
+          'mock-fetched-image-https://i.scdn.co/image/1337-300-test-image'
+        )
+      })
+
+      // Uncached track arrives before metadata -> must NOT flash transparent1px
+      vi.clearAllMocks()
+      handleSpotifyPlayerState({
+        timestamp: String(Number(state1337TrackPlaying.timestamp) + 100),
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '2000',
+        track: { uri: 'spotify:track:888' }
+      })
+      expect(fs.writeFile).not.toBeCalled()
+
+      // Metadata arrives, but fetchImage fails -> writes transparent1px (no stale Track A art)
+      vi.spyOn(fetchMod, 'fetchImage').mockRejectedValueOnce(new Error('CDN 503'))
+      handleSpotifyTrackDataV1([trackData[1]] as any)
+      await vi.waitFor(() => {
+        expect(fs.writeFile).toBeCalledWith(
+          path.join('/mocked-output/dir/Output/', 'Spotilocal_Medium.png'),
+          transparent1px
+        )
+      })
+
+      // Disabling Cover Art afterwards still unlinks the file cleanly
+      vi.clearAllMocks()
+      applicationStore.setState((s) => ({
+        userSettings: { ...s.userSettings, saveMediumImage: false }
+      }))
+      await vi.waitFor(() => {
+        expect(fs.unlink).toBeCalledWith(
+          path.join('/mocked-output/dir/Output/', 'Spotilocal_Medium.png')
+        )
+      })
+    }
+  )
+
+  spotiTest(
+    'does not let a stale failing fetch for the same URL clobber a newer successful fetch',
+    async ({ trackData, state1337TrackPlaying, state1337TrackPaused }) => {
+      const fetchMod = await import('../fetch-image')
+      await import('../index')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV1 } = await import('../api-handlers')
+      const { applicationStore } = await import('../../state')
+
+      applicationStore.setState({
+        userSettings: {
+          ...DEFAULT_USER_SETTINGS,
+          emptyFilesWhenPaused: true,
+          saveSmallImage: false,
+          saveMediumImage: true,
+          saveLargeImage: false
+        }
+      })
+
+      let rejectFirst!: (err: Error) => void
+      let resolveSecond!: (data: Uint8Array) => void
+      const freshBytes = new Uint8Array([1, 2, 3, 4])
+
+      vi.spyOn(fetchMod, 'fetchImage')
+        .mockImplementationOnce(
+          () =>
+            new Promise((_res, rej) => {
+              rejectFirst = rej
+            })
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise((res) => {
+              resolveSecond = res
+            })
+        )
+
+      handleSpotifyTrackDataV1([trackData[0]] as any)
+      // Request #1 starts for Track A
+      handleSpotifyPlayerState(state1337TrackPlaying)
+      // Pause blanks cover, then resume starts Request #2 for the same URL
+      handleSpotifyPlayerState({
+        ...state1337TrackPaused,
+        timestamp: String(Number(state1337TrackPlaying.timestamp) + 10)
+      })
+      handleSpotifyPlayerState({
+        ...state1337TrackPlaying,
+        timestamp: String(Number(state1337TrackPlaying.timestamp) + 20)
+      })
+
+      vi.clearAllMocks()
+      // Stale Request #1 fails first -> must NOT write transparent1px or mark Request #2 failed
+      rejectFirst(new Error('stale timeout'))
+      await Promise.resolve()
+      await Promise.resolve()
+
+      // Newer Request #2 succeeds -> MUST write freshBytes cleanly
+      resolveSecond(freshBytes)
+      await vi.waitFor(() => {
+        expect(fs.writeFile).toBeCalledWith(
+          path.join('/mocked-output/dir/Output/', 'Spotilocal_Medium.png'),
+          freshBytes
+        )
+      })
+      expect(fs.writeFile).not.toBeCalledWith(
+        path.join('/mocked-output/dir/Output/', 'Spotilocal_Medium.png'),
+        transparent1px
+      )
+    }
+  )
 })

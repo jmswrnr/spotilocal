@@ -1,44 +1,68 @@
-import { ResolvedTrack, UserExposedState } from '@shared/types/state'
-import fs from 'node:fs/promises'
+import { UserExposedState } from '@shared/types/state'
+import { shallow } from 'zustand/shallow'
 import { jsonOutput } from '../../constants'
 import { applicationStore, userStateSlice } from '../../state'
-import { shallow } from 'zustand/shallow'
+import { atomicDeleteFile, atomicWriteFile } from './atomic-write'
 
-type JsonOutput = Omit<UserExposedState, 'currentTrack'> & {
-  currentTrack?: ReturnType<typeof cleanCurrentTrack>
-}
+let lastWrittenJson: string | undefined
+let lastObservedSlice: UserExposedState | undefined
+let prevPreviousLength = applicationStore.getState().previous.length
 
-const cleanCurrentTrack = (
-  currentTrack: ResolvedTrack | undefined
-): Omit<ResolvedTrack, 'albumUri' | 'artistUris'> | undefined => {
-  if (!currentTrack) {
-    return undefined
-  }
-  const { albumUri, artistUris, canvas, ...rest } = currentTrack
-  return {
-    ...rest,
-    canvas: canvas || null
+export const initializeJsonFile = () => {
+  if (!applicationStore.getState().userSettings.saveJsonFile) {
+    lastWrittenJson = undefined
+    lastObservedSlice = undefined
+    void atomicDeleteFile(jsonOutput)
   }
 }
 
-const handleUserExposedStateSliceUpdate = (slice: UserExposedState, saveJsonFile: boolean) => {
-  if (saveJsonFile) {
-    const outputData: JsonOutput = {
-      ...slice
+const writeJsonSlice = (slice: UserExposedState) => {
+  if (lastObservedSlice && shallow(lastObservedSlice, slice) && lastWrittenJson !== undefined) {
+    return
+  }
+  lastObservedSlice = slice
+  const serialized = JSON.stringify(slice, null, 2)
+  if (serialized === lastWrittenJson) {
+    return
+  }
+  lastWrittenJson = serialized
+  void atomicWriteFile(jsonOutput, serialized, 'utf-8').then((ok) => {
+    if (!ok && lastWrittenJson === serialized) {
+      lastWrittenJson = undefined
     }
-    const cleanedCurrentTrack = cleanCurrentTrack(slice.currentTrack)
-    if (cleanedCurrentTrack) {
-      outputData.currentTrack = cleanedCurrentTrack
-    }
-    fs.writeFile(jsonOutput, JSON.stringify(outputData, null, 2))
-  }
+  })
 }
 
-applicationStore.subscribe(
-  (state) => ({
-    slice: userStateSlice(state),
-    saveJsonFile: state.userSettings.saveJsonFile
-  }),
-  (data) => handleUserExposedStateSliceUpdate(data.slice, data.saveJsonFile),
-  { equalityFn: shallow }
-)
+const handleStateUpdate = (
+  slice: UserExposedState,
+  saveJsonFile: boolean,
+  prevSaveJsonFile: boolean,
+  isStateHealthy: boolean
+) => {
+  const previousCleared = prevPreviousLength > 0 && slice.previous.length === 0
+  prevPreviousLength = slice.previous.length
+
+  if (!saveJsonFile) {
+    lastWrittenJson = undefined
+    lastObservedSlice = undefined
+    if (prevSaveJsonFile) {
+      void atomicDeleteFile(jsonOutput)
+    }
+    return
+  }
+  if (!isStateHealthy) {
+    if (previousCleared) {
+      writeJsonSlice({ ...(lastObservedSlice ?? slice), previous: [] })
+    }
+    return
+  }
+  writeJsonSlice(slice)
+}
+
+let prevSaveJsonFile = applicationStore.getState().userSettings.saveJsonFile
+
+applicationStore.subscribe((state) => {
+  const saveJsonFile = state.userSettings.saveJsonFile
+  handleStateUpdate(userStateSlice(state), saveJsonFile, prevSaveJsonFile, state.isStateHealthy)
+  prevSaveJsonFile = saveJsonFile
+})

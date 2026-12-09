@@ -1,5 +1,5 @@
-import { Images, ResolvedAlbum } from '@shared/types/state'
-import fs from 'node:fs/promises'
+import { SpotilocalCurrent, SpotilocalImageSize } from '@shared/types/state'
+import { getArtworkUrl } from '@spotilocal/client/helpers'
 import {
   imgOutputLarge,
   imgOutputLegacy,
@@ -9,37 +9,67 @@ import {
 } from '../../constants'
 import { applicationStore } from '../../state'
 import { shallow } from 'zustand/shallow'
-import { fetchImageFromRenderer } from '../..'
+import { fetchImage } from '../fetch-image'
+import { atomicDeleteFile, atomicWriteFile } from './atomic-write'
+import { logger } from '../../logger'
 
 enum ImageState {
   Deleted = 'deleted',
-  Transparent = 'transparent'
+  Transparent = 'transparent',
+  Failed = 'failed'
 }
 
-const savedImageUrls: Record<keyof Images, string | ImageState> = {
-  image_small: ImageState.Deleted,
-  image_medium: ImageState.Deleted,
-  image_large: ImageState.Deleted
+const savedImageUrls: Record<SpotilocalImageSize, string | ImageState> = {
+  small: ImageState.Deleted,
+  medium: ImageState.Deleted,
+  large: ImageState.Deleted
 }
 
-const writeTrackImageToDisk = async (key: keyof Images, outputPath: string, imageUrl: string) => {
-  savedImageUrls[key] = imageUrl
-  const imagedata = await fetchImageFromRenderer(imageUrl)
-  if (savedImageUrls[key] === imageUrl) {
-    fs.writeFile(outputPath, imagedata)
+const imageRequestSeq: Record<SpotilocalImageSize, number> = {
+  small: 0,
+  medium: 0,
+  large: 0
+}
+
+const writeTrackImageToDisk = async (
+  size: SpotilocalImageSize,
+  outputPath: string,
+  imageUrl: string
+) => {
+  const seq = ++imageRequestSeq[size]
+  savedImageUrls[size] = imageUrl
+  try {
+    const imagedata = await fetchImage(imageUrl)
+    if (imageRequestSeq[size] === seq && savedImageUrls[size] === imageUrl) {
+      const ok = await atomicWriteFile(outputPath, imagedata)
+      if (!ok && imageRequestSeq[size] === seq) {
+        savedImageUrls[size] = ImageState.Failed
+      }
+    }
+  } catch (error) {
+    // Replace any stale previous track artwork with transparent 1px and mark as Failed
+    // (distinct from Deleted so cleanupImages still unlinks if Cover Art is later disabled).
+    if (imageRequestSeq[size] === seq) {
+      savedImageUrls[size] = ImageState.Failed
+      await atomicWriteFile(outputPath, transparent1px)
+    }
+    logger.error('images', `Failed to download ${size} cover art (${imageUrl})`, error)
   }
 }
 
-const writeBlankImageToDisk = async (key: keyof Images, outputPath: string) => {
-  savedImageUrls[key] = ImageState.Transparent
-  fs.writeFile(outputPath, transparent1px)
+const writeBlankImageToDisk = async (size: SpotilocalImageSize, outputPath: string) => {
+  const seq = ++imageRequestSeq[size]
+  savedImageUrls[size] = ImageState.Transparent
+  const ok = await atomicWriteFile(outputPath, transparent1px)
+  if (!ok && imageRequestSeq[size] === seq) {
+    savedImageUrls[size] = ImageState.Failed
+  }
 }
 
-const deleteImageFromDisk = async (key: keyof Images, targetPath: string) => {
-  try {
-    savedImageUrls[key] = ImageState.Deleted
-    await fs.unlink(targetPath)
-  } catch {}
+const deleteImageFromDisk = async (size: SpotilocalImageSize, targetPath: string) => {
+  imageRequestSeq[size] += 1
+  savedImageUrls[size] = ImageState.Deleted
+  await atomicDeleteFile(targetPath)
 }
 
 export const initializeDefaultImageFiles = () => {
@@ -48,31 +78,31 @@ export const initializeDefaultImageFiles = () => {
   } = applicationStore.getState()
 
   if (saveSmallImage) {
-    writeBlankImageToDisk('image_small', imgOutputSmall)
+    void writeBlankImageToDisk('small', imgOutputSmall)
   } else {
-    deleteImageFromDisk('image_small', imgOutputSmall)
+    void deleteImageFromDisk('small', imgOutputSmall)
   }
 
   if (saveMediumImage) {
-    writeBlankImageToDisk('image_medium', imgOutputMedium)
+    void writeBlankImageToDisk('medium', imgOutputMedium)
   } else {
-    deleteImageFromDisk('image_medium', imgOutputMedium)
+    void deleteImageFromDisk('medium', imgOutputMedium)
   }
 
   if (saveLargeImage) {
-    writeBlankImageToDisk('image_large', imgOutputLarge)
+    void writeBlankImageToDisk('large', imgOutputLarge)
   } else {
-    deleteImageFromDisk('image_large', imgOutputLarge)
+    void deleteImageFromDisk('large', imgOutputLarge)
   }
 
-  fs.unlink(imgOutputLegacy).catch(() => {})
+  void atomicDeleteFile(imgOutputLegacy)
 }
 
 const createImageUpdaterFunction =
-  (imageKey: keyof Images) =>
+  (size: SpotilocalImageSize) =>
   async (
-    album: ResolvedAlbum | undefined,
-    shouldbeEmpty: boolean,
+    current: SpotilocalCurrent | null,
+    shouldBeEmpty: boolean,
     shouldBeSaved: boolean,
     outputPath: string
   ) => {
@@ -80,58 +110,66 @@ const createImageUpdaterFunction =
       return
     }
 
-    const imageUrl = album?.[imageKey]
+    const imageUrl = !shouldBeEmpty && current?.type !== 'ad' ? getArtworkUrl(current, size) : null
 
-    if (!shouldbeEmpty && imageUrl) {
-      if (savedImageUrls[imageKey] !== imageUrl) {
-        await writeTrackImageToDisk(imageKey, outputPath, imageUrl)
+    if (imageUrl) {
+      if (savedImageUrls[size] !== imageUrl) {
+        await writeTrackImageToDisk(size, outputPath, imageUrl)
       }
       return
     }
 
-    if (savedImageUrls[imageKey] !== undefined) {
-      await writeBlankImageToDisk(imageKey, outputPath)
+    if (savedImageUrls[size] !== ImageState.Transparent) {
+      await writeBlankImageToDisk(size, outputPath)
     }
   }
 
-const updateSmallImage = createImageUpdaterFunction('image_small')
-const updateMediumImage = createImageUpdaterFunction('image_medium')
-const updateLargeImage = createImageUpdaterFunction('image_large')
+const updateSmallImage = createImageUpdaterFunction('small')
+const updateMediumImage = createImageUpdaterFunction('medium')
+const updateLargeImage = createImageUpdaterFunction('large')
 
 const saveCurrentImage = async (
   isPlaying: boolean,
-  album: ResolvedAlbum | undefined,
+  current: SpotilocalCurrent | null,
   emptyFilesWhenPaused: boolean,
   saveSmallImage: boolean,
   saveMediumImage: boolean,
   saveLargeImage: boolean
 ) => {
-  const shouldbeEmpty = !isPlaying && emptyFilesWhenPaused
+  const shouldBeEmpty = !isPlaying && emptyFilesWhenPaused
   await Promise.allSettled([
-    updateSmallImage(album, shouldbeEmpty, saveSmallImage, imgOutputSmall),
-    updateMediumImage(album, shouldbeEmpty, saveMediumImage, imgOutputMedium),
-    updateLargeImage(album, shouldbeEmpty, saveLargeImage, imgOutputLarge)
+    updateSmallImage(current, shouldBeEmpty, saveSmallImage, imgOutputSmall),
+    updateMediumImage(current, shouldBeEmpty, saveMediumImage, imgOutputMedium),
+    updateLargeImage(current, shouldBeEmpty, saveLargeImage, imgOutputLarge)
   ])
 }
 
 applicationStore.subscribe(
   (state) => ({
     isPlaying: state.isPlaying,
-    currentAlbum: state.currentAlbum,
+    current: state.current,
+    currentTrackUri: state.currentTrackUri,
+    isStateHealthy: state.isStateHealthy,
     emptyFilesWhenPaused: state.userSettings.emptyFilesWhenPaused,
     saveSmallImage: state.userSettings.saveSmallImage,
     saveMediumImage: state.userSettings.saveMediumImage,
     saveLargeImage: state.userSettings.saveLargeImage
   }),
-  (slice) =>
-    saveCurrentImage(
+  (slice) => {
+    // Hold previous track artwork while an incoming track briefly awaits metadata resolution.
+    if (!slice.isStateHealthy && slice.currentTrackUri) {
+      return
+    }
+    void saveCurrentImage(
       slice.isPlaying,
-      slice.currentAlbum,
+      slice.current,
       slice.emptyFilesWhenPaused,
       slice.saveSmallImage,
       slice.saveMediumImage,
       slice.saveLargeImage
     )
+  },
+  { equalityFn: shallow }
 )
 
 const cleanupImages = async (
@@ -139,14 +177,14 @@ const cleanupImages = async (
   saveMediumImage: boolean,
   saveLargeImage: boolean
 ) => {
-  if (!saveSmallImage && savedImageUrls.image_small !== ImageState.Deleted) {
-    deleteImageFromDisk('image_small', imgOutputSmall)
+  if (!saveSmallImage && savedImageUrls.small !== ImageState.Deleted) {
+    void deleteImageFromDisk('small', imgOutputSmall)
   }
-  if (!saveMediumImage && savedImageUrls.image_medium !== ImageState.Deleted) {
-    deleteImageFromDisk('image_medium', imgOutputMedium)
+  if (!saveMediumImage && savedImageUrls.medium !== ImageState.Deleted) {
+    void deleteImageFromDisk('medium', imgOutputMedium)
   }
-  if (!saveLargeImage && savedImageUrls.image_large !== ImageState.Deleted) {
-    deleteImageFromDisk('image_large', imgOutputLarge)
+  if (!saveLargeImage && savedImageUrls.large !== ImageState.Deleted) {
+    void deleteImageFromDisk('large', imgOutputLarge)
   }
 }
 
@@ -156,6 +194,6 @@ applicationStore.subscribe(
     saveMediumImage: state.userSettings.saveMediumImage,
     saveLargeImage: state.userSettings.saveLargeImage
   }),
-  (slice) => cleanupImages(slice.saveSmallImage, slice.saveMediumImage, slice.saveLargeImage),
+  (slice) => void cleanupImages(slice.saveSmallImage, slice.saveMediumImage, slice.saveLargeImage),
   { equalityFn: shallow }
 )

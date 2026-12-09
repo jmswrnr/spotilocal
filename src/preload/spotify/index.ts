@@ -1,89 +1,160 @@
 import { ipcRenderer } from 'electron'
+import {
+  createDealerWsHostMatcher,
+  DEALER_ACTIVITY_THROTTLE_MS,
+  extractRequestUrl,
+  handleDealerMessageData,
+  handleSpotifyJsonByPath,
+  isSpotifyPlayerLocation,
+  MAX_TIME_SYNC_RTT_MS,
+  MAX_WALL_CLOCK_JUMP_MS,
+  parseSpotifyHttpsUrl
+} from './helpers'
 
-try {
-  // Delete all IndexedDB databases
-  // This ensures queries are not cached so we can hook the response
-  indexedDB.databases().then(databases => {
-    databases.forEach(db => {
-      if (db.name) {
-        indexedDB.deleteDatabase(db.name)
-      }
-    })
-  })
-} catch {}
-
-if (window.fetch.toString().includes('native')) {
-  const superFetch = window.fetch
-  window.fetch = async (...args) => {
-    if (typeof args?.[0] === 'string') {
-      switch (true) {
-        case args[0].includes('/pathfinder/v2/query'): {
-          let response = await superFetch(...args)
-          const data = (await response.clone().json())?.data
-          if (data && typeof data === 'object') {
-            if ('tracks' in data && Array.isArray(data.tracks)) {
-              ipcRenderer.send('spotify-track-data-v2', data.tracks)
-            }
-            if('trackUnion' in data && typeof data.trackUnion === 'object' && 'canvas' in data.trackUnion && data.trackUnion.canvas && data.trackUnion.uri) {
-              ipcRenderer.send('spotify-canvas-data', data.trackUnion)
-            }
-          }
-          return response
-        }
-        case args[0].includes('/v1/tracks'): {
-          let response = await superFetch(...args)
-          const tracks = (await response.clone().json())?.tracks
-          tracks && ipcRenderer.send('spotify-track-data', tracks)
-          return response
-        }
-        case args[0].includes('/connect-state/v1'): {
-          let response = await superFetch(...args)
-          const player_state = (await response.clone().json())?.player_state
-          player_state && ipcRenderer.send('spotify-player-state', player_state)
-          console.log('spotify-player-state', player_state)
-          return response
-        }
-        case args[0].includes('/melody/v1/time'): {
-          const startTimestamp = Date.now()
-          let response = await superFetch(...args)
-          const endTimeStamp = Date.now()
-          const requestDuration = endTimeStamp - startTimestamp
-          const serverTimestamp = (await response.clone().json())?.timestamp
-          const expectedServerTimestamp = startTimestamp + requestDuration * 0.5
-          const timestampDrift = expectedServerTimestamp - serverTimestamp
-          timestampDrift && ipcRenderer.send('set-system-clock-offset', timestampDrift)
-          return response
-        }
-      }
-    }
-
-    return await superFetch(...args)
+const tapResponseJson = (response: Response, onJson: (json: unknown) => void) => {
+  if (!response.ok) {
+    return
+  }
+  try {
+    const cloned = response.clone()
+    void cloned
+      .json()
+      .then(onJson)
+      .catch(() => {})
+  } catch {
+    // Ignore non-cloneable or non-JSON responses.
   }
 }
 
-ipcRenderer.on('fetch-image', async (event, url) => {
-  const response = await fetch(url)
-  const data = Buffer.from(await response.arrayBuffer())
-  event.sender.send(`return-fetch-image-${url}`, data)
-})
-
-const wsHostRegExp = RegExp(__WEBSOCKET_HOSTNAME_PARTIAL__, 'i')
-
-if (window.WebSocket.toString().includes('native')) {
-  window.WebSocket = class extends WebSocket {
-    constructor(url, protocol) {
-      super(url, protocol)
-      if (wsHostRegExp.test(url)) {
-        ipcRenderer.send('spotify-logged-in')
-        this.addEventListener('message', (event: MessageEvent) => {
-          try {
-            const json = JSON.parse(event.data.toString())
-            const player_state = json?.payloads?.[0]?.cluster?.player_state
-            player_state && ipcRenderer.send('spotify-player-state', player_state)
-          } catch (e) {
-            console.error(e)
+if (isSpotifyPlayerLocation(window.location?.href)) {
+  try {
+    // Delete all IndexedDB databases on the Spotify player origin so cached queries
+    // are fetched fresh and observed by our response hooks.
+    indexedDB
+      .databases()
+      .then((databases) => {
+        databases.forEach((db) => {
+          if (db.name) {
+            indexedDB.deleteDatabase(db.name)
           }
         })
+      })
+      .catch(() => {})
+  } catch {
+    // IndexedDB cleanup is best-effort.
+  }
+
+  let latestTimeSyncSeq = 0
+
+  if (window.fetch.toString().includes('native')) {
+    const superFetch = window.fetch.bind(window)
+    window.fetch = async (...args) => {
+      const rawUrl = extractRequestUrl(args?.[0])
+      const parsedUrl = rawUrl ? parseSpotifyHttpsUrl(rawUrl, window.location.href) : null
+      const pathname = parsedUrl?.pathname
+      if (pathname) {
+        if (
+          pathname.includes('/pathfinder/v2/query') ||
+          pathname.includes('/v1/tracks') ||
+          pathname.includes('/connect-state/v1')
+        ) {
+          const response = await superFetch(...args)
+          tapResponseJson(response, (json) => {
+            handleSpotifyJsonByPath(pathname, json, ipcRenderer)
+          })
+          return response
+        }
+
+        if (pathname.includes('/melody/v1/time')) {
+          const requestSeq = ++latestTimeSyncSeq
+          const startTimestamp = Date.now()
+          const hasPerfNow =
+            typeof performance !== 'undefined' && typeof performance.now === 'function'
+          const startMono = hasPerfNow ? performance.now() : startTimestamp
+          const response = await superFetch(...args)
+          const endTimestamp = Date.now()
+          const endMono = hasPerfNow ? performance.now() : endTimestamp
+          const wallDuration = endTimestamp - startTimestamp
+          const monotonicDuration = endMono - startMono
+          const clockJumpDetected =
+            Math.abs(wallDuration - monotonicDuration) > MAX_WALL_CLOCK_JUMP_MS
+
+          if (
+            response.ok &&
+            !clockJumpDetected &&
+            monotonicDuration >= 0 &&
+            monotonicDuration <= MAX_TIME_SYNC_RTT_MS
+          ) {
+            tapResponseJson(response, (json) => {
+              if (requestSeq !== latestTimeSyncSeq) {
+                return
+              }
+              handleSpotifyJsonByPath(pathname, json, ipcRenderer, {
+                startTimestamp,
+                requestDuration: monotonicDuration
+              })
+            })
+          }
+          return response
+        }
+      }
+
+      return await superFetch(...args)
+    }
+  }
+
+  const isSpotifyDealerWsUrl = createDealerWsHostMatcher(__WEBSOCKET_HOSTNAME_PARTIAL__)
+  const activeDealerSockets = new Set<WebSocket>()
+  let lastDealerActivitySentAt = 0
+
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('online', () => {
+      ipcRenderer.send('spotify-network-online')
+    })
+  }
+
+  if (window.WebSocket.toString().includes('native')) {
+    const NativeWebSocket = window.WebSocket
+    window.WebSocket = class extends NativeWebSocket {
+      constructor(...args: ConstructorParameters<typeof WebSocket>) {
+        super(...args)
+        const url = args[0]
+        if (isSpotifyDealerWsUrl(url)) {
+          this.addEventListener(
+            'open',
+            () => {
+              activeDealerSockets.add(this)
+              ipcRenderer.send('spotify-logged-in')
+              ipcRenderer.send('spotify-dealer-status', {
+                event: 'open',
+                openCount: activeDealerSockets.size
+              })
+            },
+            { once: true }
+          )
+          this.addEventListener('message', (event: MessageEvent) => {
+            const now = Date.now()
+            if (now - lastDealerActivitySentAt >= DEALER_ACTIVITY_THROTTLE_MS) {
+              lastDealerActivitySentAt = now
+              ipcRenderer.send('spotify-dealer-status', {
+                event: 'activity',
+                openCount: activeDealerSockets.size
+              })
+            }
+            handleDealerMessageData(event.data, ipcRenderer)
+          })
+          this.addEventListener(
+            'close',
+            () => {
+              activeDealerSockets.delete(this)
+              ipcRenderer.send('spotify-dealer-status', {
+                event: 'close',
+                openCount: activeDealerSockets.size
+              })
+            },
+            { once: true }
+          )
+        }
       }
     }
   }

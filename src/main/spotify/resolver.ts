@@ -1,64 +1,1238 @@
 import { applicationStore } from '../state'
-import { ApplicationState, Artist } from '@shared/types/state'
+import {
+  ApplicationState,
+  Artist,
+  ContextTrack,
+  Images,
+  SpotilocalActiveTransition,
+  SpotilocalAlbum,
+  SpotilocalCurrent,
+  SpotilocalDeckTiming,
+  SpotilocalHistoryItem,
+  SpotilocalQueueItem,
+  SpotilocalQueueItemType,
+  SpotilocalTransition,
+  SpotilocalTransitionCurves,
+  SpotilocalTransitionKind,
+  Track
+} from '@shared/types/state'
+import {
+  buildQueueTransitionIn,
+  buildUpcomingTransition,
+  detectIncomingTransition,
+  hasMixMetadata,
+  measureCrossfadeMs,
+  OutgoingTrackSnapshot,
+  queueTransitionEqual,
+  transitionEqual
+} from './transition'
+import { spotifyImageToUrl } from './image-url'
+import {
+  clearRecentTracksFile,
+  PREVIOUS_LIMIT,
+  scheduleSaveRecentTracks
+} from './loaders/recent-tracks'
 
-const resolveCurrentState = (state: ApplicationState) => {
-  if (!state.currentTrackUri) {
+// Upcoming tracks are capped so the exposed payload stays bounded.
+const QUEUE_LIMIT = 20
+// Fallback timeout so an unresolvable track URI never wedges JSON/WS publishing.
+const UNHEALTHY_FALLBACK_MS = 2_000
+// Seeking by more than 2.5s within the same playbackId cancels an active transition.
+const SEEK_CANCEL_TOLERANCE_MS = 2_500
+
+const ownGet = <T>(record: Record<string, T>, key: string | undefined): T | undefined =>
+  key && Object.hasOwn(record, key) ? record[key] : undefined
+
+const imagesEqual = (a?: Images | null, b?: Images | null): boolean =>
+  (a?.small ?? null) === (b?.small ?? null) &&
+  (a?.medium ?? null) === (b?.medium ?? null) &&
+  (a?.large ?? null) === (b?.large ?? null)
+
+const albumEqual = (a: SpotilocalAlbum | null, b: SpotilocalAlbum | null): boolean => {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.uri === b.uri && a.name === b.name && imagesEqual(a.images, b.images)
+}
+
+const artistsEqual = (a: Artist[], b: Artist[]): boolean =>
+  a.length === b.length &&
+  a.every((artist, index) => artist.uri === b[index]?.uri && artist.name === b[index]?.name)
+
+const extractMetadataImages = (meta: Record<string, string>): Images | null => {
+  const small = spotifyImageToUrl(meta.image_small_url)
+  const medium = spotifyImageToUrl(meta.image_url)
+  const large = spotifyImageToUrl(meta.image_large_url)
+  if (!small && !medium && !large) {
+    return null
+  }
+  return {
+    small: small || medium || large,
+    medium: medium || large || small,
+    large: large || medium || small
+  }
+}
+
+const parseExplicitFlag = (
+  trackExplicit?: boolean,
+  meta?: Record<string, string>
+): boolean | null => {
+  if (typeof trackExplicit === 'boolean') {
+    return trackExplicit
+  }
+  if (meta?.is_explicit === 'true') return true
+  if (meta?.is_explicit === 'false') return false
+  return null
+}
+
+export const isAdItem = (
+  uri: string | undefined,
+  meta?: Record<string, string>,
+  provider?: string
+): boolean =>
+  Boolean(
+    (uri && uri.startsWith('spotify:ad:')) || provider === 'ad' || meta?.is_advertisement === 'true'
+  )
+
+const extractMetadataArtists = (meta: Record<string, string>): Artist[] => {
+  const indexed: Array<{ index: number; name: string; uri: string | null }> = []
+  for (const [key, value] of Object.entries(meta)) {
+    const match = /^artist_name:(\d+)$/.exec(key)
+    if (match && typeof value === 'string' && value.trim()) {
+      const idx = Number(match[1])
+      const uriKey = `artist_uri:${match[1]}`
+      const uri = typeof meta[uriKey] === 'string' && meta[uriKey] ? meta[uriKey] : null
+      indexed.push({ index: idx, name: value.trim(), uri })
+    }
+  }
+  indexed.sort((a, b) => a.index - b.index)
+
+  const primaryName = typeof meta.artist_name === 'string' ? meta.artist_name.trim() : ''
+  const primaryUri = typeof meta.artist_uri === 'string' && meta.artist_uri ? meta.artist_uri : null
+
+  if (primaryName && (indexed.length > 0 || primaryUri)) {
+    return [
+      { uri: primaryUri, name: primaryName },
+      ...indexed.map(({ uri, name }) => ({ uri, name }))
+    ]
+  }
+  if (indexed.length > 0) {
+    return indexed.map(({ uri, name }) => ({ uri, name }))
+  }
+
+  const raw = meta.artist_names || meta.artist_name || ''
+  if (!raw) {
+    return []
+  }
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((name, idx) => ({
+      uri: idx === 0 && primaryUri ? primaryUri : null,
+      name
+    }))
+}
+
+const decodeLocalSegment = (segment?: string): string => {
+  if (!segment) return ''
+  try {
+    return decodeURIComponent(segment.replace(/\+/g, ' ')).trim()
+  } catch {
+    return segment.replace(/\+/g, ' ').trim()
+  }
+}
+
+// Spotify local-file URIs encode metadata directly:
+// spotify:local:<artist>:<album>:<track>:<duration_seconds>
+const parseLocalTrackUri = (
+  uri: string
+): { artist: string; album: string; name: string } | null => {
+  if (!uri.startsWith('spotify:local:')) {
+    return null
+  }
+  const parts = uri.split(':')
+  if (parts.length < 5) {
+    return null
+  }
+  const artist = decodeLocalSegment(parts[2])
+  const album = decodeLocalSegment(parts[3])
+  const name = decodeLocalSegment(parts[4])
+  if (!name && !artist && !album) {
+    return null
+  }
+  return { artist, album, name }
+}
+
+const inferQueueItemType = (
+  uri: string,
+  meta?: Record<string, string>
+): SpotilocalQueueItemType => {
+  if (uri.startsWith('spotify:track:') || uri.startsWith('spotify:local:')) {
+    return 'track'
+  }
+  if (
+    uri.startsWith('spotify:chapter:') ||
+    meta?.is_audiobook === 'true' ||
+    meta?.media_type === 'audiobook'
+  ) {
+    return 'chapter'
+  }
+  if (uri.startsWith('spotify:episode:')) {
+    return 'episode'
+  }
+  return 'unknown'
+}
+
+const lookupTrack = (
+  state: ApplicationState,
+  uri: string,
+  meta?: Record<string, string>
+): Track | undefined => {
+  const direct = ownGet(state.trackMap, uri)
+  if (direct) {
+    return direct
+  }
+  const requestedUri = meta?.requested_uri
+  if (requestedUri && requestedUri !== uri) {
+    return ownGet(state.trackMap, requestedUri)
+  }
+  return undefined
+}
+
+const resolveCanvasUrl = (
+  state: ApplicationState,
+  uri: string,
+  track?: Track,
+  meta?: Record<string, string>
+): string | null => {
+  if (track && ownGet(state.canvasMap, track.uri)?.url) {
+    return ownGet(state.canvasMap, track.uri)!.url
+  }
+  if (ownGet(state.canvasMap, uri)?.url) {
+    return ownGet(state.canvasMap, uri)!.url
+  }
+  const requestedUri = meta?.requested_uri
+  if (requestedUri && ownGet(state.canvasMap, requestedUri)?.url) {
+    return ownGet(state.canvasMap, requestedUri)!.url
+  }
+  return null
+}
+
+const resolveCurrent = (state: ApplicationState): SpotilocalCurrent | null => {
+  const uri = state.currentTrackUri
+  if (!uri) {
+    return null
+  }
+
+  const meta = state.currentTrackMetadata || {}
+  const itemImages = ownGet(state.imageUriUrlMap, uri) ?? extractMetadataImages(meta)
+
+  // 1. Ad
+  if (isAdItem(uri, meta, state.currentTrackProvider)) {
+    return {
+      type: 'ad',
+      uri,
+      name: meta.title || null,
+      images: itemImages
+    }
+  }
+
+  // 2. Audiobook chapter
+  if (
+    uri.startsWith('spotify:chapter:') ||
+    meta.is_audiobook === 'true' ||
+    meta.media_type === 'audiobook'
+  ) {
+    const authors = extractMetadataArtists(meta).map((a) => a.name)
+    return {
+      type: 'chapter',
+      uri,
+      name: meta.title || 'Unknown Chapter',
+      isExplicit: parseExplicitFlag(undefined, meta),
+      images: itemImages,
+      audiobook: {
+        uri: meta.album_uri || meta.context_uri || null,
+        name: meta.album_title || meta.show_name || '',
+        authors,
+        images: null
+      }
+    }
+  }
+
+  // 3. Podcast episode
+  if (uri.startsWith('spotify:episode:')) {
+    return {
+      type: 'episode',
+      uri,
+      name: meta.title || 'Unknown Episode',
+      isExplicit: parseExplicitFlag(undefined, meta),
+      images: itemImages,
+      show: {
+        uri: meta.album_uri || meta.show_uri || null,
+        name: meta.album_title || meta.show_name || '',
+        publisher: meta.artist_name || null,
+        images: null
+      }
+    }
+  }
+
+  // 4. Track or Local file
+  const isLocal = uri.startsWith('spotify:local:') || meta.is_local === 'true'
+  if (uri.startsWith('spotify:track:') || isLocal) {
+    const track = lookupTrack(state, uri, meta)
+    const album = track ? ownGet(state.albumMap, track.albumUri) : undefined
+
+    if (track && album) {
+      const artists = track.artistUris
+        .map((artistUri) => ownGet(state.artistMap, artistUri))
+        .filter((artist): artist is Artist => Boolean(artist))
+
+      const trackImages =
+        ownGet(state.imageUriUrlMap, track.uri) ??
+        (uri !== track.uri ? ownGet(state.imageUriUrlMap, uri) : undefined) ??
+        null
+
+      return {
+        type: 'track',
+        uri: track.uri,
+        name: track.name,
+        isLocal,
+        isExplicit: parseExplicitFlag(track.explicit, meta),
+        canvas: resolveCanvasUrl(state, uri, track, meta),
+        // Strictly track-specific artwork (no auto-fallback from album.images).
+        images: trackImages,
+        album: {
+          uri: album.uri,
+          name: album.name,
+          images: ownGet(state.imageUriUrlMap, album.uri) ?? null
+        },
+        artists
+      }
+    }
+
+    // Zero-network fallback for local files (#5) or tracks whose metadata arrived before track fetch
+    const localFromUri = isLocal ? parseLocalTrackUri(uri) : null
+    const fallbackName = meta.title || localFromUri?.name || ''
+    if (fallbackName) {
+      const metaArtists = extractMetadataArtists(meta)
+      const fallbackArtists: Artist[] = metaArtists.length
+        ? metaArtists
+        : localFromUri?.artist
+          ? [{ uri: null, name: localFromUri.artist }]
+          : []
+      return {
+        type: 'track',
+        uri,
+        name: fallbackName,
+        isLocal,
+        isExplicit: parseExplicitFlag(undefined, meta),
+        canvas: resolveCanvasUrl(state, uri, undefined, meta),
+        images: itemImages,
+        album: {
+          uri: meta.album_uri || null,
+          name: meta.album_title || localFromUri?.album || '',
+          images: null
+        },
+        artists: fallbackArtists
+      }
+    }
+
+    return null
+  }
+
+  // 5. Unknown Spotify entity URI
+  return {
+    type: 'unknown',
+    uri,
+    name: meta.title || null,
+    subtitle: meta.artist_name || meta.album_title || null,
+    images: itemImages
+  }
+}
+
+const currentEqual = (a: SpotilocalCurrent | null, b: SpotilocalCurrent | null): boolean => {
+  if (a === b) return true
+  if (!a || !b || a.type !== b.type || a.uri !== b.uri || a.name !== b.name) {
+    return false
+  }
+  if (!imagesEqual(a.images, b.images)) {
+    return false
+  }
+  switch (a.type) {
+    case 'track': {
+      const bt = b as typeof a
+      return (
+        a.isLocal === bt.isLocal &&
+        a.isExplicit === bt.isExplicit &&
+        a.canvas === bt.canvas &&
+        albumEqual(a.album, bt.album) &&
+        artistsEqual(a.artists, bt.artists)
+      )
+    }
+    case 'episode': {
+      const be = b as typeof a
+      return (
+        a.isExplicit === be.isExplicit &&
+        a.show.uri === be.show.uri &&
+        a.show.name === be.show.name &&
+        a.show.publisher === be.show.publisher &&
+        imagesEqual(a.show.images, be.show.images)
+      )
+    }
+    case 'chapter': {
+      const bc = b as typeof a
+      return (
+        a.isExplicit === bc.isExplicit &&
+        a.audiobook.uri === bc.audiobook.uri &&
+        a.audiobook.name === bc.audiobook.name &&
+        a.audiobook.authors.length === bc.audiobook.authors.length &&
+        a.audiobook.authors.every((author, i) => author === bc.audiobook.authors[i]) &&
+        imagesEqual(a.audiobook.images, bc.audiobook.images)
+      )
+    }
+    case 'ad':
+      return true
+    case 'unknown':
+      return a.subtitle === (b as typeof a).subtitle
+  }
+}
+
+const currentToHistoryItem = (item: SpotilocalCurrent): SpotilocalHistoryItem | null => {
+  if (item.type === 'ad' || !item.name) {
+    return null
+  }
+  switch (item.type) {
+    case 'track':
+      return {
+        type: 'track',
+        uri: item.uri,
+        name: item.name,
+        isLocal: item.isLocal,
+        isExplicit: item.isExplicit,
+        canvas: item.canvas,
+        images: item.images,
+        album: item.album,
+        artists: item.artists
+      }
+    case 'episode':
+      return {
+        type: 'episode',
+        uri: item.uri,
+        name: item.name,
+        isLocal: false,
+        isExplicit: item.isExplicit,
+        canvas: null,
+        images: item.images,
+        album: {
+          uri: item.show.uri,
+          name: item.show.name,
+          images: item.show.images
+        },
+        artists: item.show.publisher ? [{ uri: null, name: item.show.publisher }] : []
+      }
+    case 'chapter':
+      return {
+        type: 'chapter',
+        uri: item.uri,
+        name: item.name,
+        isLocal: false,
+        isExplicit: item.isExplicit,
+        canvas: null,
+        images: item.images,
+        album: {
+          uri: item.audiobook.uri,
+          name: item.audiobook.name,
+          images: item.audiobook.images
+        },
+        artists: item.audiobook.authors.map((name) => ({ uri: null, name }))
+      }
+    case 'unknown':
+      return {
+        type: 'unknown',
+        uri: item.uri,
+        name: item.name,
+        isLocal: false,
+        isExplicit: null,
+        canvas: null,
+        images: item.images,
+        album: null,
+        artists: item.subtitle ? [{ uri: null, name: item.subtitle }] : []
+      }
+  }
+}
+
+// Resolve a captured ContextTrack into symmetrical display fields without any
+// network round-trip: prefer the store maps, fall back to loose ContextTrack.metadata
+// for tracks we have not seen full data for yet.
+const resolveHistoryItem = (
+  state: ApplicationState,
+  context: ContextTrack
+): SpotilocalHistoryItem => {
+  const meta = context.metadata || {}
+  const track = lookupTrack(state, context.uri, meta)
+  const albumRecord = track ? ownGet(state.albumMap, track.albumUri) : undefined
+  const isLocal = context.uri.startsWith('spotify:local:') || meta.is_local === 'true'
+
+  const localFromUri = isLocal ? parseLocalTrackUri(context.uri) : null
+
+  const resolvedArtists: Artist[] = track
+    ? track.artistUris
+        .map((artistUri) => ownGet(state.artistMap, artistUri))
+        .filter((artist): artist is Artist => Boolean(artist))
+    : []
+  const metaArtists = extractMetadataArtists(meta)
+  const artists: Artist[] = resolvedArtists.length
+    ? resolvedArtists
+    : metaArtists.length
+      ? metaArtists
+      : localFromUri?.artist
+        ? [{ uri: null, name: localFromUri.artist }]
+        : []
+
+  let album: SpotilocalAlbum | null = null
+  if (albumRecord) {
+    album = {
+      uri: albumRecord.uri,
+      name: albumRecord.name,
+      images: ownGet(state.imageUriUrlMap, albumRecord.uri) ?? null
+    }
+  } else if (
+    meta.album_title ||
+    meta.album_uri ||
+    meta.show_name ||
+    meta.show_uri ||
+    localFromUri?.album
+  ) {
+    album = {
+      uri: meta.album_uri || meta.show_uri || null,
+      name: meta.album_title || meta.show_name || localFromUri?.album || '',
+      images: null
+    }
+  }
+
+  // Keep item-level artwork distinct from album.images (symmetrical with `current`).
+  const itemImages =
+    (track && ownGet(state.imageUriUrlMap, track.uri)) ||
+    ownGet(state.imageUriUrlMap, context.uri) ||
+    extractMetadataImages(meta)
+
+  return {
+    type: inferQueueItemType(context.uri, meta),
+    uri: track?.uri ?? context.uri,
+    name: track?.name || meta.title || localFromUri?.name || null,
+    isLocal,
+    isExplicit: parseExplicitFlag(track?.explicit, meta),
+    canvas: resolveCanvasUrl(state, context.uri, track, meta),
+    images: itemImages,
+    album,
+    artists
+  }
+}
+
+const resolveQueueWithRawMeta = (
+  state: ApplicationState,
+  currentItem: SpotilocalCurrent | null
+): {
+  items: SpotilocalQueueItem[]
+  headItem?: SpotilocalHistoryItem
+  headMetadata?: Record<string, string>
+} => {
+  const tracks = state.queueNextTracks
+  if (!tracks || tracks.length === 0) {
+    return { items: [] }
+  }
+
+  const resolvedEntries: Array<{
+    base: SpotilocalHistoryItem
+    rawIndex: number
+    metadata?: Record<string, string>
+  }> = []
+
+  for (let rawIndex = 0; rawIndex < tracks.length; rawIndex++) {
+    const context = tracks[rawIndex]
+    if (
+      !context ||
+      typeof context.uri !== 'string' ||
+      context.uri === 'spotify:delimiter' ||
+      isAdItem(context.uri, context.metadata, context.provider)
+    ) {
+      continue
+    }
+    const base = resolveHistoryItem(state, context)
+    // Omit transient unresolved skeleton entries (`name === null`).
+    if (!base.name) {
+      continue
+    }
+    resolvedEntries.push({ base, rawIndex, metadata: context.metadata })
+    if (resolvedEntries.length >= QUEUE_LIMIT) {
+      break
+    }
+  }
+
+  // Only treat resolvedEntries[0] as the immediate next track when rawIndex === 0
+  // (if next_tracks[0] was an unresolved stub or spotify:delimiter, do not skip over it).
+  const isImmediateHead = resolvedEntries[0]?.rawIndex === 0
+  const headItem = isImmediateHead ? resolvedEntries[0].base : undefined
+  const headMetadata = isImmediateHead ? resolvedEntries[0].metadata : undefined
+  const isMixContext = hasMixMetadata(state.currentTrackMetadata) || hasMixMetadata(headMetadata)
+  const inferredCrossfadeMs =
+    isMixContext || !currentItem || currentItem.type !== 'track' || currentItem.isLocal
+      ? null
+      : measureCrossfadeMs(state.rawDurationMs, state.currentTrackMetaDurationMs)
+
+  const items: SpotilocalQueueItem[] = resolvedEntries.map((entry, idx) => {
+    const isHead = idx === 0
+    const prevEntry = idx > 0 ? resolvedEntries[idx - 1] : undefined
+    const isAdjacentRaw = isHead ? entry.rawIndex === 0 : entry.rawIndex === prevEntry!.rawIndex + 1
+
+    const transitionIn = isAdjacentRaw
+      ? buildQueueTransitionIn({
+          isHead,
+          prevItem: isHead ? currentItem : prevEntry!.base,
+          currItem: entry.base,
+          prevMetadata: isHead ? state.currentTrackMetadata : prevEntry!.metadata,
+          currMetadata: entry.metadata,
+          currentDurationMs: state.rawDurationMs,
+          inferredCrossfadeMs,
+          repeatMode: state.repeatMode,
+          isTransitionPreview: state.isTransitionPreview
+        })
+      : null
+
+    return {
+      ...entry.base,
+      transitionIn
+    }
+  })
+
+  return { items, headItem, headMetadata }
+}
+
+const historyItemEqual = (a: SpotilocalHistoryItem, b: SpotilocalHistoryItem): boolean =>
+  a.type === b.type &&
+  a.uri === b.uri &&
+  a.name === b.name &&
+  a.isLocal === b.isLocal &&
+  a.isExplicit === b.isExplicit &&
+  a.canvas === b.canvas &&
+  imagesEqual(a.images, b.images) &&
+  albumEqual(a.album, b.album) &&
+  artistsEqual(a.artists, b.artists)
+
+const historyEqual = (a: SpotilocalHistoryItem[], b: SpotilocalHistoryItem[]): boolean =>
+  a.length === b.length && a.every((entry, index) => historyItemEqual(entry, b[index]))
+
+const queueItemEqual = (a: SpotilocalQueueItem, b: SpotilocalQueueItem): boolean =>
+  historyItemEqual(a, b) && queueTransitionEqual(a.transitionIn, b.transitionIn)
+
+const queueEqual = (a: SpotilocalQueueItem[], b: SpotilocalQueueItem[]): boolean =>
+  a.length === b.length && a.every((entry, index) => queueItemEqual(entry, b[index]))
+
+// --- Active transition & history tracking state ---
+
+type ActiveTransitionController = {
+  playbackId?: string
+  trackUri: string
+  kind: SpotilocalTransitionKind
+  durationMs: number
+  handoffMs: number
+  curves: SpotilocalTransitionCurves | null
+  from: SpotilocalCurrent
+  to: SpotilocalCurrent | null
+  fromTiming: SpotilocalDeckTiming
+  toTiming: SpotilocalDeckTiming
+  elapsedMs: number
+  anchorAt: number
+  serverAnchorAt?: number
+  metadata?: Record<string, string>
+  metaDurationMs?: number
+  isPaused: boolean
+  isPreview: boolean
+}
+
+let activeTransition: ActiveTransitionController | null = null
+let endTimer: ReturnType<typeof setTimeout> | null = null
+let unhealthyFallbackTimer: ReturnType<typeof setTimeout> | null = null
+let unhealthyFallbackUri: string | undefined
+let unhealthyTimedOutUri: string | undefined
+let lastCommittedOutgoing: OutgoingTrackSnapshot | null = null
+let completedTransitionKey: string | undefined
+let lastExposedCurrent: SpotilocalCurrent | null = null
+let lastExposedPlaybackId: string | undefined
+let lastExposedRawUri: string | undefined
+let isResolving = false
+
+const makePlaybackKey = (playbackId: string | undefined, trackUri: string): string =>
+  `${playbackId ?? ''}|${trackUri}`
+
+const clearTransitionTimers = () => {
+  if (endTimer !== null) {
+    clearTimeout(endTimer)
+    endTimer = null
+  }
+}
+
+const clearUnhealthyTimer = () => {
+  if (unhealthyFallbackTimer !== null) {
+    clearTimeout(unhealthyFallbackTimer)
+    unhealthyFallbackTimer = null
+  }
+  unhealthyFallbackUri = undefined
+}
+
+const armTransitionTimer = (ctrl: ActiveTransitionController) => {
+  clearTransitionTimers()
+  if (ctrl.isPaused) {
     return
   }
 
-  const track = state.trackMap[state.currentTrackUri]
-
-  if (track) {
-    const canvasUrl = state.canvasMap[track.uri]?.url || null
-    if (track.uri !== state.currentTrack?.uri || canvasUrl !== state.currentTrack?.canvas) {
-      applicationStore.setState({
-        currentTrack: {
-          ...track,
-          canvas: canvasUrl
-        }
-      })
+  const remainingToEnd = Math.max(0, ctrl.durationMs - ctrl.elapsedMs)
+  endTimer = setTimeout(() => {
+    endTimer = null
+    if (activeTransition !== ctrl) {
+      return
     }
-  } else if (state.currentTrack) {
-    applicationStore.setState({
-      currentTrack: undefined
-    })
+    completedTransitionKey = makePlaybackKey(ctrl.playbackId, ctrl.trackUri)
+    activeTransition = null
+    clearTransitionTimers()
+    resolveCurrentState(applicationStore.getState())
+  }, remainingToEnd)
+  endTimer.unref?.()
+}
+
+export const resetTransitionState = () => {
+  clearTransitionTimers()
+  clearUnhealthyTimer()
+  activeTransition = null
+  lastCommittedOutgoing = null
+  completedTransitionKey = undefined
+  unhealthyTimedOutUri = undefined
+  if (applicationStore.getState().transition !== null) {
+    isResolving = true
+    try {
+      applicationStore.setState({ transition: null })
+    } finally {
+      isResolving = false
+    }
   }
+}
 
-  const artists = track?.artistUris.map((artistUri) => state.artistMap[artistUri])
+export const resetPreviousTracker = () => {
+  lastExposedCurrent = null
+  lastExposedPlaybackId = undefined
+  lastExposedRawUri = undefined
+}
 
-  if (artists) {
-    if (
-      !artists.includes(undefined) &&
-      artists.some((artist, index) => artist?.uri !== state.currentArtists?.[index]?.uri)
-    ) {
-      applicationStore.setState({
-        currentArtists: artists as Artist[]
-      })
+/**
+ * Atomically clear all playback, transition, queue, context, and device state on logout
+ * and publish the clean logged-out snapshot to WS/JSON/file exporters before re-arming
+ * the healthy-state gate for the next login.
+ */
+export const resetPlaybackState = () => {
+  clearTransitionTimers()
+  clearUnhealthyTimer()
+  void clearRecentTracksFile()
+  activeTransition = null
+  lastCommittedOutgoing = null
+  completedTransitionKey = undefined
+  unhealthyTimedOutUri = undefined
+  resetPreviousTracker()
+  const prevState = applicationStore.getState()
+  // Retain metadata entries referenced by saved playbackHistory so logging out
+  // never orphans history entries or overwrites Spotilocal_History.* with empty data.
+  const retainedTrackMap: ApplicationState['trackMap'] = {}
+  const retainedAlbumMap: ApplicationState['albumMap'] = {}
+  const retainedArtistMap: ApplicationState['artistMap'] = {}
+  for (const entry of prevState.playbackHistory) {
+    const track = ownGet(prevState.trackMap, entry.trackUri)
+    if (!track) {
+      continue
+    }
+    retainedTrackMap[entry.trackUri] = track
+    if (track.uri !== entry.trackUri) {
+      retainedTrackMap[track.uri] = track
+    }
+    const album = ownGet(prevState.albumMap, track.albumUri)
+    if (album) {
+      retainedAlbumMap[track.albumUri] = album
+    }
+    for (const artistUri of track.artistUris) {
+      const artist = ownGet(prevState.artistMap, artistUri)
+      if (artist) {
+        retainedArtistMap[artistUri] = artist
+      }
     }
   }
+  isResolving = true
+  try {
+    applicationStore.setState({
+      isLoggedIn: false,
+      isStateHealthy: true,
+      isPlaying: false,
+      rawIsPlaying: false,
+      isShuffling: false,
+      repeatMode: 'off',
+      positionMs: 0,
+      rawPositionMs: 0,
+      durationMs: 0,
+      rawDurationMs: 0,
+      playbackSpeed: 1,
+      rawPlaybackSpeed: 1,
+      systemClockOffset: 0,
+      serverLastUpdatedAt: undefined,
+      lastUpdatedAt: null,
+      currentTrackUri: undefined,
+      currentTrackProvider: undefined,
+      currentTrackMetadata: undefined,
+      currentTrackMetaDurationMs: undefined,
+      currentPlaybackId: undefined,
+      latestStoredPlaybackId: prevState.latestStoredPlaybackId,
+      isTransitionPreview: false,
+      current: null,
+      transition: null,
+      context: null,
+      device: null,
+      queue: [],
+      previous: [],
+      queueNextTracks: undefined,
+      queuePrevTracks: undefined,
+      resolvedForTrackUri: undefined,
+      trackMap: retainedTrackMap,
+      albumMap: retainedAlbumMap,
+      artistMap: retainedArtistMap,
+      imageUriUrlMap: {},
+      canvasMap: {}
+    })
+    applicationStore.setState({ isStateHealthy: false })
+  } finally {
+    isResolving = false
+  }
+}
 
-  const album = track && state.albumMap[track.albumUri]
+const buildActiveTransitionPayload = (
+  ctrl: ActiveTransitionController
+): SpotilocalActiveTransition | null => {
+  if (!ctrl.to) {
+    return null
+  }
+  return {
+    status: 'active',
+    kind: ctrl.kind,
+    elapsedMs: ctrl.elapsedMs,
+    durationMs: ctrl.durationMs,
+    handoffMs: ctrl.handoffMs,
+    from: ctrl.from,
+    to: ctrl.to,
+    fromTiming: { ...ctrl.fromTiming },
+    toTiming: { ...ctrl.toTiming },
+    curves: ctrl.curves
+  }
+}
 
-  if (album) {
-    const albumImages = state.imageUriUrlMap[album.uri] || undefined
-    if (
-      album.uri !== state.currentAlbum?.uri ||
-      (state.currentAlbum &&
-        (albumImages?.image_small !== state.currentAlbum.image_small ||
-          albumImages?.image_medium !== state.currentAlbum.image_medium ||
-          albumImages?.image_large !== state.currentAlbum.image_large))
-    ) {
-      applicationStore.setState({
-        currentAlbum: {
-          ...album,
-          ...albumImages
+const resolveCurrentState = (state: ApplicationState) => {
+  if (isResolving) {
+    return
+  }
+  isResolving = true
+  try {
+    const resolvedCurrent = state.currentTrackUri ? resolveCurrent(state) : null
+    const effectiveCurrentForQueue = state.currentTrackUri ? resolvedCurrent : state.current
+    const {
+      items: nextQueue,
+      headItem: nextQueueHeadItem,
+      headMetadata: nextQueueHeadMeta
+    } = resolveQueueWithRawMeta(state, effectiveCurrentForQueue)
+    const nowAnchor = state.lastUpdatedAt ?? Date.now()
+
+    // 1. Reconcile any existing active transition against the latest raw state.
+    if (activeTransition) {
+      const samePlayback =
+        (activeTransition.playbackId !== undefined &&
+          state.currentPlaybackId === activeTransition.playbackId) ||
+        (activeTransition.playbackId === undefined &&
+          state.currentTrackUri === activeTransition.trackUri)
+
+      if (!state.currentTrackUri || !samePlayback) {
+        // Track changed or cleared mid-transition -> cancel active transition immediately.
+        const finished = activeTransition
+        clearTransitionTimers()
+        activeTransition = null
+        if (!state.currentTrackUri) {
+          lastCommittedOutgoing = null
+        } else if (finished.to) {
+          const matchingOutgoing =
+            lastCommittedOutgoing &&
+            ((finished.playbackId !== undefined &&
+              lastCommittedOutgoing.playbackId === finished.playbackId) ||
+              lastCommittedOutgoing.rawTrackUri === finished.trackUri)
+              ? lastCommittedOutgoing
+              : null
+          lastCommittedOutgoing = {
+            playbackId: finished.playbackId,
+            rawTrackUri: finished.trackUri,
+            current: finished.to,
+            isPlaying: !finished.isPaused,
+            positionMs: finished.toTiming.positionMs,
+            durationMs: finished.toTiming.durationMs,
+            metaDurationMs: finished.metaDurationMs ?? matchingOutgoing?.metaDurationMs,
+            playbackSpeed: finished.toTiming.playbackSpeed,
+            lastUpdatedAt: finished.anchorAt,
+            serverLastUpdatedAt: finished.serverAnchorAt ?? matchingOutgoing?.serverLastUpdatedAt,
+            metadata: finished.metadata ?? matchingOutgoing?.metadata,
+            isPreview: finished.isPreview
+          }
+        } else {
+          lastCommittedOutgoing = null
         }
+      } else {
+        // Same playbackId: compute elapsed time in pure Spotify server time when available
+        // so `/melody/v1/time` systemClockOffset shifts never trigger false seek cancellations.
+        const elapsedSinceAnchor = activeTransition.isPaused
+          ? 0
+          : activeTransition.serverAnchorAt !== undefined && state.serverLastUpdatedAt !== undefined
+            ? Math.max(0, state.serverLastUpdatedAt - activeTransition.serverAnchorAt)
+            : Math.max(0, nowAnchor - activeTransition.anchorAt)
+        const expectedToPos =
+          activeTransition.toTiming.positionMs +
+          elapsedSinceAnchor * (activeTransition.toTiming.playbackSpeed || 1)
+
+        if (Math.abs(state.rawPositionMs - expectedToPos) > SEEK_CANCEL_TOLERANCE_MS) {
+          // User manually scrubbed inside Track B (playing, paused, or combined with play/pause) -> cancel cleanly.
+          completedTransitionKey = makePlaybackKey(
+            activeTransition.playbackId,
+            activeTransition.trackUri
+          )
+          clearTransitionTimers()
+          activeTransition = null
+        } else if (!state.rawIsPlaying && !activeTransition.isPaused) {
+          // Paused mid-transition: freeze elapsedMs and both decks at `nowAnchor`.
+          const totalElapsed = Math.min(
+            activeTransition.durationMs,
+            activeTransition.elapsedMs + elapsedSinceAnchor
+          )
+          if (totalElapsed >= activeTransition.durationMs) {
+            completedTransitionKey = makePlaybackKey(
+              activeTransition.playbackId,
+              activeTransition.trackUri
+            )
+            clearTransitionTimers()
+            activeTransition = null
+          } else {
+            const deltaMs = Math.max(0, totalElapsed - activeTransition.elapsedMs)
+            if (resolvedCurrent) {
+              activeTransition.to = resolvedCurrent
+            }
+            activeTransition.fromTiming = {
+              ...activeTransition.fromTiming,
+              positionMs: Math.min(
+                activeTransition.fromTiming.durationMs,
+                activeTransition.fromTiming.positionMs +
+                  deltaMs * (activeTransition.fromTiming.playbackSpeed || 1)
+              )
+            }
+            activeTransition.toTiming = {
+              positionMs: state.rawPositionMs,
+              durationMs: state.rawDurationMs,
+              playbackSpeed: activeTransition.toTiming.playbackSpeed
+            }
+            activeTransition.elapsedMs = totalElapsed
+            activeTransition.anchorAt = nowAnchor
+            activeTransition.serverAnchorAt = state.serverLastUpdatedAt
+            activeTransition.metadata = state.currentTrackMetadata ?? activeTransition.metadata
+            activeTransition.metaDurationMs =
+              state.currentTrackMetaDurationMs ?? activeTransition.metaDurationMs
+            activeTransition.isPaused = true
+            clearTransitionTimers()
+          }
+        } else if (state.rawIsPlaying && activeTransition.isPaused) {
+          // Resumed mid-transition: re-anchor to `nowAnchor` and re-arm remaining timer.
+          if (resolvedCurrent) {
+            activeTransition.to = resolvedCurrent
+          }
+          activeTransition.toTiming = {
+            positionMs: state.rawPositionMs,
+            durationMs: state.rawDurationMs,
+            playbackSpeed: state.rawPlaybackSpeed > 0 ? state.rawPlaybackSpeed : 1
+          }
+          activeTransition.anchorAt = nowAnchor
+          activeTransition.serverAnchorAt = state.serverLastUpdatedAt
+          activeTransition.metadata = state.currentTrackMetadata ?? activeTransition.metadata
+          activeTransition.metaDurationMs =
+            state.currentTrackMetaDurationMs ?? activeTransition.metaDurationMs
+          activeTransition.isPaused = false
+          armTransitionTimer(activeTransition)
+        } else {
+          // Live update (e.g. canvas landed, metadata resolved, beatmatch speed ramp, clock sync).
+          if (resolvedCurrent) {
+            activeTransition.to = resolvedCurrent
+          }
+          activeTransition.metadata = state.currentTrackMetadata ?? activeTransition.metadata
+          activeTransition.metaDurationMs =
+            state.currentTrackMetaDurationMs ?? activeTransition.metaDurationMs
+
+          if (state.rawIsPlaying && !activeTransition.isPaused && elapsedSinceAnchor > 0) {
+            const totalElapsed = activeTransition.elapsedMs + elapsedSinceAnchor
+            if (totalElapsed >= activeTransition.durationMs) {
+              completedTransitionKey = makePlaybackKey(
+                activeTransition.playbackId,
+                activeTransition.trackUri
+              )
+              clearTransitionTimers()
+              activeTransition = null
+            } else {
+              activeTransition.fromTiming = {
+                ...activeTransition.fromTiming,
+                positionMs: Math.min(
+                  activeTransition.fromTiming.durationMs,
+                  activeTransition.fromTiming.positionMs +
+                    elapsedSinceAnchor * (activeTransition.fromTiming.playbackSpeed || 1)
+                )
+              }
+              activeTransition.toTiming = {
+                positionMs: state.rawPositionMs,
+                durationMs: state.rawDurationMs,
+                playbackSpeed:
+                  state.rawPlaybackSpeed > 0
+                    ? state.rawPlaybackSpeed
+                    : activeTransition.toTiming.playbackSpeed
+              }
+              activeTransition.elapsedMs = totalElapsed
+              activeTransition.anchorAt = nowAnchor
+              activeTransition.serverAnchorAt = state.serverLastUpdatedAt
+              armTransitionTimer(activeTransition)
+            }
+          } else {
+            // Non-advancing update (canvas/metadata arrival or systemClockOffset adjustment):
+            // keep elapsedMs & fromTiming intact and sync local anchorAt.
+            activeTransition.anchorAt = nowAnchor
+            activeTransition.toTiming = {
+              positionMs: state.rawPositionMs,
+              durationMs: state.rawDurationMs,
+              playbackSpeed:
+                state.rawIsPlaying && state.rawPlaybackSpeed > 0
+                  ? state.rawPlaybackSpeed
+                  : activeTransition.toTiming.playbackSpeed
+            }
+          }
+        }
+      }
+    }
+
+    // 2. If no active transition is running, detect whether a new Mix/Crossfade transition started.
+    if (!activeTransition && state.currentTrackUri && lastCommittedOutgoing) {
+      const incomingPlaybackKey = makePlaybackKey(state.currentPlaybackId, state.currentTrackUri)
+      const isNewPlayback =
+        state.currentPlaybackId !== undefined && lastCommittedOutgoing.playbackId !== undefined
+          ? state.currentPlaybackId !== lastCommittedOutgoing.playbackId
+          : state.currentTrackUri !==
+            (lastCommittedOutgoing.rawTrackUri ?? lastCommittedOutgoing.current.uri)
+
+      if (isNewPlayback && incomingPlaybackKey !== completedTransitionKey) {
+        const detected = detectIncomingTransition({
+          outgoing: lastCommittedOutgoing,
+          incomingPlaybackId: state.currentPlaybackId,
+          incomingTrackUri: state.currentTrackUri,
+          incomingPositionMs: state.rawPositionMs,
+          incomingIsPlaying: state.rawIsPlaying,
+          incomingMetadata: state.currentTrackMetadata,
+          incomingAnchorAt: nowAnchor,
+          incomingServerAnchorAt: state.serverLastUpdatedAt,
+          repeatMode: state.repeatMode,
+          isTransitionPreview: state.isTransitionPreview
+        })
+
+        if (detected) {
+          activeTransition = {
+            playbackId: state.currentPlaybackId,
+            trackUri: state.currentTrackUri,
+            kind: detected.kind,
+            durationMs: detected.durationMs,
+            handoffMs: detected.handoffMs,
+            curves: detected.curves,
+            from: lastCommittedOutgoing.current,
+            to: resolvedCurrent,
+            fromTiming: detected.fromTiming,
+            toTiming: {
+              positionMs: state.rawPositionMs,
+              durationMs: state.rawDurationMs,
+              playbackSpeed: state.rawPlaybackSpeed > 0 ? state.rawPlaybackSpeed : 1
+            },
+            elapsedMs: detected.initialElapsedMs,
+            anchorAt: nowAnchor,
+            serverAnchorAt: state.serverLastUpdatedAt,
+            metadata: state.currentTrackMetadata,
+            metaDurationMs: state.currentTrackMetaDurationMs,
+            isPaused: false,
+            isPreview: state.isTransitionPreview
+          }
+          armTransitionTimer(activeTransition)
+        }
+      }
+    }
+
+    // 3. Compute exposed playback fields + current + transition atomically.
+    // `current` switches immediately at 0% in the exact same frame `transition.status` becomes `'active'`.
+    // If Track B hasn't resolved yet (e.g. 90ms before track metadata lands), hold Track A and keep
+    // `isStateHealthy: false` so consumers NEVER observe `current` changing without `transition: active`.
+    if (
+      activeTransition &&
+      !activeTransition.to &&
+      unhealthyTimedOutUri === state.currentTrackUri
+    ) {
+      completedTransitionKey = makePlaybackKey(
+        activeTransition.playbackId,
+        activeTransition.trackUri
+      )
+      clearTransitionTimers()
+      activeTransition = null
+    }
+    const waitingForIncomingTrack = Boolean(activeTransition && !activeTransition.to)
+    let exposedCurrent: SpotilocalCurrent | null
+    let exposedIsPlaying: boolean
+    let exposedPositionMs: number
+    let exposedDurationMs: number
+    let exposedPlaybackSpeed: number
+    let exposedTransition: SpotilocalTransition | null
+    let nextResolvedForUri: string | undefined = state.resolvedForTrackUri
+
+    if (activeTransition && waitingForIncomingTrack) {
+      // Wait for Track B metadata so `current = B` and `transition = active` publish atomically together.
+      exposedCurrent = state.current ?? activeTransition.from
+      exposedIsPlaying = state.isPlaying
+      exposedPositionMs = state.positionMs
+      exposedDurationMs = state.durationMs
+      exposedPlaybackSpeed = state.playbackSpeed
+      exposedTransition = state.transition
+    } else if (activeTransition) {
+      exposedCurrent = activeTransition.to!
+      exposedIsPlaying = state.rawIsPlaying
+      exposedPositionMs = state.rawPositionMs
+      exposedDurationMs = state.rawDurationMs
+      exposedPlaybackSpeed = state.rawPlaybackSpeed
+      exposedTransition = buildActiveTransitionPayload(activeTransition)
+      if (state.currentTrackUri) {
+        nextResolvedForUri = state.currentTrackUri
+      }
+    } else {
+      // Normal playback (no active transition).
+      exposedIsPlaying = state.rawIsPlaying
+      exposedPositionMs = state.rawPositionMs
+      exposedDurationMs = state.rawDurationMs
+      exposedPlaybackSpeed = state.rawPlaybackSpeed
+      // Mirror v0.1.x: a bare pause update with no track must not wipe the loaded current item.
+      exposedCurrent = state.currentTrackUri ? resolvedCurrent : state.current
+      if (state.currentTrackUri && resolvedCurrent) {
+        nextResolvedForUri = state.currentTrackUri
+      }
+      exposedTransition = buildUpcomingTransition({
+        current: exposedCurrent,
+        currentDurationMs: exposedDurationMs,
+        currentMetaDurationMs: state.currentTrackMetaDurationMs,
+        currentMetadata: state.currentTrackMetadata,
+        nextItem: nextQueueHeadItem,
+        nextMetadata: nextQueueHeadMeta,
+        repeatMode: state.repeatMode,
+        isTransitionPreview: state.isTransitionPreview
       })
     }
-  } else if (state.currentAlbum) {
-    applicationStore.setState({
-      currentAlbum: undefined
-    })
+
+    // 4. Maintain Spotilocal-tracked `previous[]` whenever the exposed current item changes.
+    let nextPrevious = state.previous
+    if (exposedCurrent && !waitingForIncomingTrack && !state.isTransitionPreview) {
+      const isSamePlaybackLateRelink =
+        Boolean(lastExposedRawUri && state.currentTrackUri === lastExposedRawUri) &&
+        lastExposedPlaybackId === state.currentPlaybackId
+      if (
+        lastExposedCurrent &&
+        lastExposedCurrent.uri !== exposedCurrent.uri &&
+        !isSamePlaybackLateRelink
+      ) {
+        const entry = currentToHistoryItem(lastExposedCurrent)
+        if (entry && state.previous[0]?.uri !== entry.uri) {
+          nextPrevious = [entry, ...state.previous].slice(0, PREVIOUS_LIMIT)
+          scheduleSaveRecentTracks(nextPrevious)
+        }
+      }
+      lastExposedCurrent = exposedCurrent
+      lastExposedPlaybackId = state.currentPlaybackId
+      lastExposedRawUri = state.currentTrackUri
+    }
+
+    // 5. Update outgoing snapshot when resolved (so the next transition has accurate outgoing metadata).
+    if (!state.currentTrackUri) {
+      // Bare pause / empty track update: clear playing outgoing state so a later track start
+      // cannot extrapolate elapsed time across a long pause and falsely trigger a transition.
+      lastCommittedOutgoing = null
+    } else if (!waitingForIncomingTrack && exposedCurrent && !state.isTransitionPreview) {
+      lastCommittedOutgoing = {
+        playbackId: state.currentPlaybackId,
+        rawTrackUri: state.currentTrackUri,
+        current: exposedCurrent,
+        isPlaying: exposedIsPlaying,
+        positionMs: exposedPositionMs,
+        durationMs: exposedDurationMs,
+        metaDurationMs: state.currentTrackMetaDurationMs,
+        playbackSpeed: exposedPlaybackSpeed,
+        lastUpdatedAt: state.lastUpdatedAt,
+        serverLastUpdatedAt: state.serverLastUpdatedAt,
+        metadata: state.currentTrackMetadata,
+        isPreview: false
+      }
+    }
+
+    // 6. Compute healthy-state gate (`isStateHealthy`) with 2s fallback timeout on unresolved URIs.
+    let nextIsHealthy: boolean
+    if (state.serverLastUpdatedAt === undefined) {
+      nextIsHealthy = false
+      clearUnhealthyTimer()
+    } else if (!state.currentTrackUri || resolvedCurrent !== null) {
+      nextIsHealthy = true
+      unhealthyTimedOutUri = undefined
+      clearUnhealthyTimer()
+    } else if (unhealthyTimedOutUri === state.currentTrackUri) {
+      nextIsHealthy = true
+      clearUnhealthyTimer()
+    } else {
+      nextIsHealthy = false
+      if (unhealthyFallbackUri !== state.currentTrackUri) {
+        clearUnhealthyTimer()
+        const targetUri = state.currentTrackUri
+        unhealthyFallbackUri = targetUri
+        unhealthyFallbackTimer = setTimeout(() => {
+          unhealthyFallbackTimer = null
+          if (applicationStore.getState().currentTrackUri === targetUri) {
+            unhealthyTimedOutUri = targetUri
+            resolveCurrentState(applicationStore.getState())
+          }
+        }, UNHEALTHY_FALLBACK_MS)
+        unhealthyFallbackTimer.unref?.()
+      }
+    }
+
+    // 7. Commit all changed exposed fields in one atomic `setState` (preserving references for unchanged fields).
+    const patch: Partial<ApplicationState> = {}
+    if (state.isPlaying !== exposedIsPlaying) patch.isPlaying = exposedIsPlaying
+    if (state.positionMs !== exposedPositionMs) patch.positionMs = exposedPositionMs
+    if (state.durationMs !== exposedDurationMs) patch.durationMs = exposedDurationMs
+    if (state.playbackSpeed !== exposedPlaybackSpeed) patch.playbackSpeed = exposedPlaybackSpeed
+    if (!currentEqual(exposedCurrent, state.current)) patch.current = exposedCurrent
+    if (!transitionEqual(exposedTransition, state.transition, currentEqual, historyItemEqual)) {
+      patch.transition = exposedTransition
+    }
+    if (!queueEqual(nextQueue, state.queue)) patch.queue = nextQueue
+    if (nextPrevious !== state.previous && !historyEqual(nextPrevious, state.previous)) {
+      patch.previous = nextPrevious
+    }
+    if (state.resolvedForTrackUri !== nextResolvedForUri) {
+      patch.resolvedForTrackUri = nextResolvedForUri
+    }
+    if (state.isStateHealthy !== nextIsHealthy) patch.isStateHealthy = nextIsHealthy
+
+    if (Object.keys(patch).length > 0) {
+      applicationStore.setState(patch)
+    }
+  } finally {
+    isResolving = false
   }
 }
 

@@ -13,7 +13,7 @@ describe('Spotify System Clock Offset', () => {
     const { applicationStore } = await import('../state')
     let state = applicationStore.getState()
     expect(state.systemClockOffset).toStrictEqual(0)
-    expect(state.lastUpdatedAt).toStrictEqual(undefined)
+    expect(state.lastUpdatedAt).toStrictEqual(null)
     expect(state.serverLastUpdatedAt).toStrictEqual(undefined)
 
     applicationStore.setState({
@@ -21,7 +21,7 @@ describe('Spotify System Clock Offset', () => {
     })
     state = applicationStore.getState()
     expect(state.lastUpdatedAt).toStrictEqual(1123)
-    
+
     applicationStore.setState({
       systemClockOffset: -1000
     })

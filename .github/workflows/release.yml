@@ -5,11 +5,50 @@ on:
     tags:
       - v*.*.*
 
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  release:
-    runs-on: windows-latest
-    permissions:
-      contents: write
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@v4
+
+      - name: Verify Tag Matches Package Versions
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tag = (process.env.GITHUB_REF_NAME || "").replace(/^v/, "");
+            const rootVer = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const clientVer = JSON.parse(fs.readFileSync("packages/client/package.json", "utf8")).version;
+            if (!tag || rootVer !== tag || clientVer !== tag) {
+              console.error(`Version mismatch: tag=${tag}, package.json=${rootVer}, packages/client/package.json=${clientVer}`);
+              process.exit(1);
+            }
+            console.log(`Verified lockstep release version: ${tag}`);
+          '
+
+  build:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            build: build:win
+            artifact: dist-win
+          - os: macos-latest
+            build: build:mac
+            artifact: dist-mac
+          - os: ubuntu-latest
+            build: build:linux
+            artifact: dist-linux
+    runs-on: ${{ matrix.os }}
 
     steps:
       - name: Check out Git repository
@@ -23,21 +62,125 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: 'pnpm'
 
+      - name: Install Linux Packaging Tools
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y rpm
+
       - name: Install Dependencies
-        run: pnpm install
+        run: pnpm install --frozen-lockfile
 
       - name: Build
-        run: pnpm run build:win
+        run: pnpm run ${{ matrix.build }}
         env:
           CI: true
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            dist/*.exe
+            dist/*.zip
+            dist/*.dmg
+            dist/*.AppImage
+            dist/*.deb
+            dist/*.rpm
+            dist/latest*.yml
+            dist/*.blockmap
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download All Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify Expected Release Artifacts
+        run: |
+          set -euo pipefail
+          ls -la dist
+          test -f dist/latest.yml
+          test -f dist/latest-mac.yml
+          test -f dist/latest-linux.yml
+          compgen -G "dist/*-installer.exe" > /dev/null
+          compgen -G "dist/*-portable.exe" > /dev/null
+          compgen -G "dist/*.dmg" > /dev/null
+          compgen -G "dist/*.zip" > /dev/null
+          compgen -G "dist/*.AppImage" > /dev/null
+          compgen -G "dist/*.deb" > /dev/null
+          compgen -G "dist/*.rpm" > /dev/null
+          compgen -G "dist/*.blockmap" > /dev/null
 
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             dist/*.exe
+            dist/*.zip
+            dist/*.dmg
+            dist/*.AppImage
+            dist/*.deb
+            dist/*.rpm
+            dist/latest*.yml
+            dist/*.blockmap
         env:
-          GITHUB_TOKEN: ${{ secrets.ACCESS_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-client:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.27.0
+
+      - name: Install Node.js (npm >= 11.5.1 for OIDC Trusted Publishing)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'pnpm'
+
+      - name: Install Dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Build & Typecheck @spotilocal/client
+        run: |
+          pnpm run build:client
+          pnpm run typecheck:client
+
+      - name: Publish @spotilocal/client to npm
+        working-directory: packages/client
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="${VERSION#*-}"
+            NPM_TAG="${PRERELEASE%%.*}"
+            NPM_TAG="${NPM_TAG:-beta}"
+          else
+            NPM_TAG="latest"
+          fi
+          echo "Publishing @spotilocal/client@${VERSION} with dist-tag '${NPM_TAG}'"
+          npm publish --provenance --access public --tag "$NPM_TAG"

@@ -1,12 +1,46 @@
-import { contextBridge } from 'electron'
-import { electronAPI } from '@electron-toolkit/preload'
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 
-if (process.contextIsolated) {
-  try {
-    contextBridge.exposeInMainWorld('electron', electronAPI)
-  } catch (error) {
-    console.error(error)
+const ALLOWED_SEND_CHANNELS = new Set([
+  'set-user-settings',
+  'get-state',
+  'get-update',
+  'quit',
+  'logout',
+  'login',
+  'open-output-directory',
+  'clear-history',
+  'resize-settings',
+  'hide-settings'
+])
+
+const ALLOWED_RECEIVE_CHANNELS = new Set(['state-update'])
+
+// Pure Electron preload (no third-party require) so it works cleanly with
+// both `contextIsolation: true` and `sandbox: true`.
+const electronAPI = {
+  ipcRenderer: {
+    send: (channel: string, ...args: unknown[]) => {
+      if (!ALLOWED_SEND_CHANNELS.has(channel)) {
+        return
+      }
+      ipcRenderer.send(channel, ...args)
+    },
+    on: (channel: string, listener: (...args: unknown[]) => void) => {
+      if (!ALLOWED_RECEIVE_CHANNELS.has(channel)) {
+        return () => undefined
+      }
+      // Never forward IpcRendererEvent across contextBridge (it carries event.sender).
+      const wrapped = (_event: IpcRendererEvent, ...args: unknown[]) => listener(...args)
+      ipcRenderer.on(channel, wrapped)
+      return () => {
+        ipcRenderer.removeListener(channel, wrapped)
+      }
+    }
   }
-} else {
-  window.electron = electronAPI
 }
+
+if (!process.contextIsolated) {
+  throw new Error('Settings preload requires contextIsolation: true')
+}
+
+contextBridge.exposeInMainWorld('electron', electronAPI)

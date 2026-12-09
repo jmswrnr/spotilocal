@@ -1,0 +1,164 @@
+import { describe, expect, it, vi } from 'vitest'
+import { checkForGithubUpdate } from './update-check'
+
+vi.mock('./logger', () => ({
+  logger: {
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn()
+  }
+}))
+
+const mockJsonResponse = (body: unknown, ok = true, status = 200) =>
+  vi.fn(async () => ({
+    ok,
+    status,
+    json: async () => body
+  })) as unknown as typeof globalThis.fetch
+
+describe('checkForGithubUpdate (stable & beta channels)', () => {
+  it('checks /releases/latest for stable users and ignores prereleases', async () => {
+    const fetchImpl = mockJsonResponse({
+      tag_name: 'v2.0.0',
+      html_url: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.0.0',
+      draft: false,
+      prerelease: false
+    })
+
+    const res = await checkForGithubUpdate({
+      currentVersion: '0.1.1',
+      allowPrerelease: false,
+      fetchImpl
+    })
+
+    expect(fetchImpl).toHaveBeenCalledWith(
+      'https://api.github.com/repos/jmswrnr/spotilocal/releases/latest',
+      expect.any(Object)
+    )
+    expect(res).toEqual({
+      ok: true,
+      isUpdateAvailable: true,
+      latestVersion: '2.0.0',
+      releaseUrl: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.0.0'
+    })
+  })
+
+  it('auto-enables beta channel for -beta builds, updates beta.1 -> beta.2, and ignores alpha/rc/drafts', async () => {
+    const fetchImpl = mockJsonResponse([
+      {
+        tag_name: 'v2.0.0-alpha.5',
+        html_url: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.0.0-alpha.5',
+        draft: false,
+        prerelease: true
+      },
+      {
+        tag_name: 'v2.0.0-rc.1',
+        html_url: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.0.0-rc.1',
+        draft: false,
+        prerelease: true
+      },
+      {
+        tag_name: 'v2.0.0-beta.3',
+        html_url: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.0.0-beta.3',
+        draft: true,
+        prerelease: true
+      },
+      {
+        tag_name: 'v2.0.0-beta.2',
+        html_url: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.0.0-beta.2',
+        draft: false,
+        prerelease: true
+      },
+      {
+        tag_name: 'v2.0.0-beta.1',
+        html_url: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.0.0-beta.1',
+        draft: false,
+        prerelease: true
+      }
+    ])
+
+    // Omitting allowPrerelease auto-detects from currentVersion (`2.0.0-beta.1`)
+    const res = await checkForGithubUpdate({
+      currentVersion: '2.0.0-beta.1',
+      fetchImpl
+    })
+
+    expect(res).toEqual({
+      ok: true,
+      isUpdateAvailable: true,
+      latestVersion: '2.0.0-beta.2',
+      releaseUrl: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.0.0-beta.2'
+    })
+  })
+
+  it('graduates beta users cleanly to stable 2.0.0 once published', async () => {
+    const fetchImpl = mockJsonResponse([
+      {
+        tag_name: 'v2.0.0',
+        html_url: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.0.0',
+        draft: false,
+        prerelease: false
+      },
+      {
+        tag_name: 'v2.0.0-beta.2',
+        html_url: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.0.0-beta.2',
+        draft: false,
+        prerelease: true
+      }
+    ])
+
+    const res = await checkForGithubUpdate({
+      currentVersion: '2.0.0-beta.2',
+      allowPrerelease: true,
+      fetchImpl
+    })
+
+    expect(res).toEqual({
+      ok: true,
+      isUpdateAvailable: true,
+      latestVersion: '2.0.0',
+      releaseUrl: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.0.0'
+    })
+  })
+
+  it('allows opted-in stable users to see newer betas and fails safely on HTTP errors', async () => {
+    const optInFetch = mockJsonResponse([
+      {
+        tag_name: 'v2.1.0-beta.1',
+        html_url: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.1.0-beta.1',
+        draft: false,
+        prerelease: true
+      },
+      {
+        tag_name: 'v2.0.0',
+        html_url: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.0.0',
+        draft: false,
+        prerelease: false
+      }
+    ])
+
+    const optIn = await checkForGithubUpdate({
+      currentVersion: '2.0.0',
+      allowPrerelease: true,
+      fetchImpl: optInFetch
+    })
+    expect(optIn).toEqual({
+      ok: true,
+      isUpdateAvailable: true,
+      latestVersion: '2.1.0-beta.1',
+      releaseUrl: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.1.0-beta.1'
+    })
+
+    const errorRes = await checkForGithubUpdate({
+      currentVersion: '2.0.0',
+      allowPrerelease: false,
+      fetchImpl: mockJsonResponse({}, false, 500)
+    })
+    expect(errorRes).toEqual({
+      ok: false,
+      isUpdateAvailable: false,
+      latestVersion: null,
+      releaseUrl: null
+    })
+  })
+})

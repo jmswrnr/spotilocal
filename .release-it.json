@@ -1,4 +1,7 @@
 {
+  "hooks": {
+    "after:bump": "node scripts/sync-client-version.mjs ${version}"
+  },
   "git": {
     "commitMessage": "Release v${version}",
     "tagName": "v${version}",

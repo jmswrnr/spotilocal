@@ -37,7 +37,10 @@ export const define = {
 export const shared = {
   resolve: {
     alias: {
-      '@shared': resolve('src/shared')
+      '@shared': resolve('src/shared'),
+      '@spotilocal/client/helpers': resolve('packages/client/src/helpers.ts'),
+      '@spotilocal/client/types': resolve('packages/client/src/types.ts'),
+      '@spotilocal/client': resolve('packages/client/src/index.ts')
     }
   }
 }
@@ -45,13 +48,19 @@ export const shared = {
 export default defineConfig({
   main: {
     ...shared,
-    define
+    define,
+    build: {
+      rollupOptions: {
+        // electron-updater resolves app-update.yml at runtime and must not be
+        // bundled — keep it external so it loads from the packaged node_modules.
+        external: ['electron-updater']
+      }
+    }
   },
   preload: {
     ...shared,
     define,
     build: {
-      // @ts-ignore
       rollupOptions: {
         input: {
           spotify: resolve(__dirname, 'src/preload/spotify/index.ts'),
@@ -65,8 +74,6 @@ export default defineConfig({
     ...shared,
     define,
     build: {
-      // @ts-ignore
-      minify: 'esbuild',
       rollupOptions: {
         input: {
           preferences: resolve(__dirname, 'src/renderer/preferences/index.html'),

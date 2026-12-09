@@ -1,80 +1,390 @@
-import electron, { app, BrowserWindow, ipcMain, components, Tray, shell, dialog } from 'electron'
+import electron, {
+  app,
+  BrowserWindow,
+  ipcMain,
+  components,
+  Menu,
+  nativeTheme,
+  Tray,
+  shell,
+  dialog,
+  powerMonitor,
+  net
+} from 'electron'
 import { join } from 'path'
+import { pathToFileURL } from 'node:url'
 import icon from '../../resources/icon-16.png?asset'
-import { handleSpotifyCanvasData, handleSpotifyPlayerState, handleSpotifyTrackDataV1, handleSpotifyTrackDataV2 } from './spotify/api-handlers'
+import appIcon from '../../resources/icon.png?asset'
+import {
+  handleSpotifyCanvasData,
+  handleSpotifyClusterData,
+  handleSpotifyPlayerState,
+  handleSpotifyTrackDataV1,
+  handleSpotifyTrackDataV2
+} from './spotify/api-handlers'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
-import { applicationStore, remoteStateSlice } from './state'
-import { isUpdateAvailable as getIsUpdateAvailable } from './update-check'
-import { autoPlacement, computePosition, shift } from '@floating-ui/core'
-import { ApplicationState, RemoteApplicationState, UserSettings } from '@shared/types/state'
-import { SETTINGS_WINDOW_SIZE } from './constants'
+import {
+  applicationStore,
+  detectHasHistoryFiles,
+  remoteStateSlice,
+  resolveSettingsWindowMode
+} from './state'
+import { initAutoUpdate, isSelfUpdateReady, quitAndInstallUpdate } from './auto-update'
+import { autoPlacement, computePosition, shift, type Placement } from '@floating-ui/core'
+import { ApplicationState, RemoteApplicationState, SettingsWindowMode } from '@shared/types/state'
+import { outputDirectory, SETTINGS_WINDOW_SIZE, WINDOWED_SETTINGS_WINDOW_SIZE } from './constants'
 import { produce } from 'immer'
 import { shallow } from 'zustand/shallow'
+import { mkdirSync } from 'node:fs'
 import './spotify'
-import './web-widget'
 import { initFiles } from './spotify'
+import { closeWebWidget, initWebWidget } from './web-widget'
+import { resetPlaybackState } from './spotify/resolver'
+import { SpotifyConnectionWatchdog } from './spotify/connection-watchdog'
+import { clearHistory, flushPendingHistoryWrite } from './spotify/file-exports/history'
+import { flushPendingRecentTracksSave } from './spotify/loaders/recent-tracks'
+import { sanitizeUserSettingsPatch } from './settings-sanitize'
+import {
+  classifySpotifyLoginResponse,
+  isAllowedSpotifyNavigationUrl,
+  isAllowedSpotifyPermission,
+  isSpotifyPlayerOrigin,
+  resolveSafeExternalReleaseUrl
+} from './security'
+import { logger } from './logger'
 
 app.commandLine.appendSwitch('wm-window-animations-disabled')
+
+if (is.dev && !app.isPackaged && process.env.SPOTILOCAL_DEBUG_PORT) {
+  const debugPort = Number(process.env.SPOTILOCAL_DEBUG_PORT)
+  if (Number.isInteger(debugPort) && debugPort > 0 && debugPort <= 65535) {
+    app.commandLine.appendSwitch('remote-debugging-address', '127.0.0.1')
+    app.commandLine.appendSwitch('remote-debugging-port', String(debugPort))
+  }
+}
+
+process.on('uncaughtException', (error) => {
+  logger.error('main', 'Uncaught exception', error)
+})
+process.on('unhandledRejection', (reason) => {
+  logger.error('main', 'Unhandled promise rejection', reason)
+})
 
 let tray: Tray
 let spotifyWindow: BrowserWindow
 let settingsWindow: BrowserWindow
+let settingsWindowMode: SettingsWindowMode = resolveSettingsWindowMode(
+  applicationStore.getState().userSettings.dev_windowedMode
+)
 let isQuitting = false
+let isRecreatingSettingsWindow = false
+let hasFlushedOnQuit = false
+let isLoggingOut = false
+let isTogglingSettings = false
+let isModalDialogOpen = false
+let hasPositionedWindowedSettings = false
+let trayPositionOnWindowOpen: Electron.Rectangle
+let lastSettingsBlurAt = 0
+let desiredSettingsSize = {
+  ...(settingsWindowMode === 'windowed' ? WINDOWED_SETTINGS_WINDOW_SIZE : SETTINGS_WINDOW_SIZE)
+}
 
-export const fetchImageFromRenderer = (url: string): Promise<Uint8Array> => {
-  return new Promise((resolve, reject) => {
-    ipcMain.once(`return-fetch-image-${url}`, (_event, data) => {
-      if (data) {
-        resolve(data)
-      } else {
-        reject()
-      }
-    })
-    spotifyWindow.webContents.send('fetch-image', url)
-  })
+export { resolveSafeExternalReleaseUrl }
+
+const SETTINGS_FILE_URL = pathToFileURL(join(__dirname, '../renderer/preferences/index.html')).href
+const MAX_SYSTEM_CLOCK_OFFSET_MS = 365 * 24 * 60 * 60 * 1_000
+
+const isAllowedSettingsUrl = (rawUrl: string): boolean => {
+  if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
+    try {
+      return new URL(rawUrl).origin === new URL(process.env['ELECTRON_RENDERER_URL']).origin
+    } catch {
+      return false
+    }
+  }
+  try {
+    const parsed = new URL(rawUrl)
+    const expected = new URL(SETTINGS_FILE_URL)
+    if (parsed.protocol !== 'file:') {
+      return false
+    }
+    const parsedPath = decodeURIComponent(parsed.pathname)
+    const expectedPath = decodeURIComponent(expected.pathname)
+    return process.platform === 'win32'
+      ? parsedPath.toLowerCase() === expectedPath.toLowerCase()
+      : parsedPath === expectedPath
+  } catch {
+    return false
+  }
+}
+
+const isFromSettingsWindow = (event: Electron.IpcMainEvent): boolean =>
+  Boolean(
+    settingsWindow &&
+    !settingsWindow.isDestroyed() &&
+    event.sender === settingsWindow.webContents &&
+    event.senderFrame !== null &&
+    event.senderFrame.parent === null &&
+    isAllowedSettingsUrl(event.senderFrame.url)
+  )
+
+const isFromSpotifyWindow = (event: Electron.IpcMainEvent): boolean =>
+  Boolean(
+    !isLoggingOut &&
+    spotifyWindow &&
+    !spotifyWindow.isDestroyed() &&
+    event.sender === spotifyWindow.webContents &&
+    event.senderFrame !== null &&
+    event.senderFrame.parent === null &&
+    isSpotifyPlayerOrigin(event.senderFrame.url)
+  )
+
+const safeLoadSpotifyLogin = async () => {
+  if (!spotifyWindow || spotifyWindow.isDestroyed()) {
+    return
+  }
+  try {
+    await spotifyWindow.loadURL(__LOGIN_URL__)
+  } catch (error) {
+    // ERR_ABORTED is expected when Spotify immediately redirects during OAuth/session restore.
+    const code = (error as { code?: string })?.code
+    if (code !== 'ERR_ABORTED') {
+      logger.warn('spotify', 'Failed to load Spotify login URL', error)
+    }
+  }
+}
+
+const TRAY_BLUR_DEBOUNCE_MS = 250
+
+const getCursorAnchorBounds = (): Electron.Rectangle => {
+  const cursor = electron.screen.getCursorScreenPoint()
+  return { x: cursor.x, y: cursor.y, width: 1, height: 1 }
+}
+
+const getTrayAnchorBounds = (): Electron.Rectangle => {
+  const bounds = trayPositionOnWindowOpen || (tray ? tray.getBounds() : undefined)
+  if (bounds && (bounds.width > 0 || bounds.height > 0)) {
+    return bounds
+  }
+  return getCursorAnchorBounds()
+}
+
+const getAllowedTrayPlacements = (
+  anchor: Electron.Rectangle,
+  workArea: Electron.Rectangle
+): Placement[] => {
+  const edgeMargin = 8
+  if (anchor.y <= workArea.y + edgeMargin) {
+    return ['bottom']
+  }
+  if (anchor.y + anchor.height >= workArea.y + workArea.height - edgeMargin) {
+    return ['top']
+  }
+  if (anchor.x <= workArea.x + edgeMargin) {
+    return ['right']
+  }
+  if (anchor.x + anchor.width >= workArea.x + workArea.width - edgeMargin) {
+    return ['left']
+  }
+  return ['top', 'bottom', 'left', 'right']
 }
 
 const positionWindowToTray = async (window: BrowserWindow, animate: boolean = false) => {
-  trayPositionOnWindowOpen ||= tray.getBounds()
+  if (!tray || window.isDestroyed()) {
+    return
+  }
+  const anchor = getTrayAnchorBounds()
   const [windowWidth, windowHeight] = window.getSize()
+  const display = electron.screen.getDisplayMatching(anchor)
+  const allowedPlacements = getAllowedTrayPlacements(anchor, display.workArea)
   const position = await computePosition(
-    trayPositionOnWindowOpen,
+    anchor,
     { width: windowWidth, height: windowHeight, x: 0, y: 0 },
     {
       platform: {
         getElementRects: (data) => data,
         getDimensions: (element) => element,
-        getClippingRect: () => electron.screen.getPrimaryDisplay().workArea
+        getClippingRect: () => display.workArea
       },
       middleware: [
-        autoPlacement(),
+        autoPlacement({ allowedPlacements }),
         shift({
           padding: 16
         })
       ]
     }
   )
+  if (window.isDestroyed()) {
+    return
+  }
   window.setPosition(Math.floor(position.x), Math.floor(position.y), animate)
 }
 
-let trayPositionOnWindowOpen: Electron.Rectangle
+const WORK_AREA_VERTICAL_MARGIN_PX = 32
+const WINDOWED_WORK_AREA_VERTICAL_MARGIN_PX = 80
 
-const toggleSettingsWindow = async () => {
-  if (settingsWindow.isVisible()) {
-    settingsWindow.hide()
-  } else {
-    trayPositionOnWindowOpen = tray.getBounds()
+const getWindowedBackgroundColor = (): string =>
+  nativeTheme.shouldUseDarkColors ? '#000000' : '#d2cfde'
+
+const getMaxSettingsHeight = (): number => {
+  if (settingsWindowMode === 'windowed') {
+    const display =
+      settingsWindow && !settingsWindow.isDestroyed()
+        ? electron.screen.getDisplayMatching(settingsWindow.getBounds())
+        : electron.screen.getPrimaryDisplay()
+    return Math.max(200, display.workArea.height - WINDOWED_WORK_AREA_VERTICAL_MARGIN_PX)
+  }
+  const anchor = tray ? getTrayAnchorBounds() : undefined
+  const display = anchor
+    ? electron.screen.getDisplayMatching(anchor)
+    : electron.screen.getPrimaryDisplay()
+  return Math.max(200, display.workArea.height - WORK_AREA_VERTICAL_MARGIN_PX)
+}
+
+const applyClampedSettingsSize = (width: number, height: number) => {
+  if (!settingsWindow || settingsWindow.isDestroyed()) {
+    return
+  }
+  const w = Math.max(200, Math.min(1200, Math.round(width)))
+  const h = Math.max(100, Math.min(getMaxSettingsHeight(), Math.round(height)))
+  const [curW, curH] = settingsWindow.getContentSize()
+  if (curW === w && curH === h) {
+    return
+  }
+  settingsWindow.setContentSize(w, h)
+}
+
+const openOutputDirectory = () => {
+  try {
+    mkdirSync(outputDirectory, { recursive: true })
+  } catch (error) {
+    logger.warn('init', 'Failed to ensure output directory exists before opening', error)
+  }
+  void shell.openPath(outputDirectory).then((err) => {
+    if (err) {
+      logger.warn('init', `Failed to open output directory: ${err}`)
+    }
+  })
+}
+
+const quitApplication = () => {
+  isQuitting = true
+  if (spotifyWindow && !spotifyWindow.isDestroyed()) {
+    spotifyWindow.destroy()
+  }
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    settingsWindow.destroy()
+  }
+  app.quit()
+}
+
+const updateLinuxTrayMenu = () => {
+  if (process.platform !== 'linux' || !tray || tray.isDestroyed()) {
+    return
+  }
+  const isVisible = Boolean(
+    settingsWindow && !settingsWindow.isDestroyed() && settingsWindow.isVisible()
+  )
+  const menu = Menu.buildFromTemplate([
+    {
+      label: isVisible ? 'Hide Spotilocal' : 'Show Spotilocal',
+      click: () => void toggleSettingsWindow()
+    },
+    {
+      label: 'Open Output Folder',
+      click: () => openOutputDirectory()
+    },
+    { type: 'separator' },
+    {
+      label: 'Quit',
+      click: () => quitApplication()
+    }
+  ])
+  tray.setContextMenu(menu)
+}
+
+const showSettingsWindow = async () => {
+  if (isTogglingSettings || !settingsWindow || settingsWindow.isDestroyed()) {
+    return
+  }
+  isTogglingSettings = true
+  try {
+    if (settingsWindowMode === 'windowed') {
+      if (settingsWindow.isMinimized()) {
+        settingsWindow.restore()
+      }
+      applyClampedSettingsSize(desiredSettingsSize.width, desiredSettingsSize.height)
+      if (!hasPositionedWindowedSettings) {
+        settingsWindow.center()
+        hasPositionedWindowedSettings = true
+      }
+      if (!settingsWindow || settingsWindow.isDestroyed()) {
+        return
+      }
+      settingsWindow.show()
+      settingsWindow.moveTop()
+      settingsWindow.focus()
+      return
+    }
+    const rawBounds = tray ? tray.getBounds() : { x: 0, y: 0, width: 0, height: 0 }
+    trayPositionOnWindowOpen =
+      rawBounds.width > 0 || rawBounds.height > 0 ? rawBounds : getCursorAnchorBounds()
+    applyClampedSettingsSize(desiredSettingsSize.width, desiredSettingsSize.height)
     await positionWindowToTray(settingsWindow)
+    if (!settingsWindow || settingsWindow.isDestroyed()) {
+      return
+    }
     settingsWindow.show()
+  } finally {
+    isTogglingSettings = false
   }
 }
 
-const sendStateToRenderer = (slice: RemoteApplicationState) => {
-  if (!settingsWindow) {
+const toggleSettingsWindow = async () => {
+  if (isTogglingSettings || !settingsWindow || settingsWindow.isDestroyed()) {
+    return
+  }
+  if (settingsWindowMode === 'windowed') {
+    if (settingsWindow.isVisible() && !settingsWindow.isMinimized() && settingsWindow.isFocused()) {
+      settingsWindow.hide()
+      return
+    }
+    await showSettingsWindow()
+    return
+  }
+  if (settingsWindow.isVisible()) {
+    settingsWindow.hide()
+    return
+  }
+  // If blur just hid the window from this exact tray click, stay hidden instead of flickering open.
+  if (Date.now() - lastSettingsBlurAt < TRAY_BLUR_DEBOUNCE_MS) {
+    return
+  }
+  await showSettingsWindow()
+}
+
+const sendStateToRenderer = (slice: RemoteApplicationState, force = false) => {
+  if (!settingsWindow || settingsWindow.isDestroyed()) {
+    return
+  }
+  if (!force && !settingsWindow.isVisible()) {
     return
   }
 
   settingsWindow.webContents.send('state-update', slice)
+}
+
+const syncLoginItemSettings = (runOnStartup: boolean) => {
+  if (!applicationStore.getState().canRunOnStartup) {
+    return
+  }
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: runOnStartup
+    })
+  } catch (error) {
+    logger.warn('startup', 'Failed to update login item settings', error)
+  }
 }
 
 const gotTheLock = app.requestSingleInstanceLock()
@@ -82,16 +392,35 @@ const gotTheLock = app.requestSingleInstanceLock()
 if (!gotTheLock) {
   app.quit()
 } else {
+  app.on('second-instance', () => {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      void showSettingsWindow()
+    }
+  })
+
   app.whenReady().then(async () => {
+    electronApp.setAppUserModelId('com.spotilocal.app')
+
+    // Register before creating any BrowserWindow so production reload/zoom shortcuts are blocked.
+    app.on('browser-window-created', (_, window) => {
+      optimizer.watchWindowShortcuts(window)
+    })
+
+    if (process.platform === 'darwin') {
+      app.dock?.hide()
+    }
+
     try {
       initFiles()
-    } catch {
+    } catch (error) {
+      logger.error('init', 'Error creating output files', error)
       dialog.showErrorBox('Spotilocal Initialization Error', 'Error creating output files')
     }
+    initWebWidget()
     try {
       await components.whenReady([components.WIDEVINE_CDM_ID])
     } catch (error) {
-      console.error(error)
+      logger.error('init', 'Unable to load required Widevine CDM components', error)
       dialog.showErrorBox(
         'Spotilocal Initialization Error',
         'Unable to load required Widevine CDM components'
@@ -99,140 +428,401 @@ if (!gotTheLock) {
       return app.exit(1)
     }
 
-    getIsUpdateAvailable().then((isUpdateAvailable: boolean) => {
-      applicationStore.setState({
-        isUpdateAvailable
-      })
-    })
-
-    settingsWindow = new BrowserWindow({
-      ...SETTINGS_WINDOW_SIZE,
-      useContentSize: true,
-      alwaysOnTop: true,
-      fullscreenable: false,
-      frame: false,
-      resizable: false,
-      show: false,
-      skipTaskbar: true,
-      transparent: true,
-      webPreferences: {
-        sandbox: false,
-        devTools: true,
-        preload: join(__dirname, '../preload/settings.js')
+    // Reconcile runOnStartup setting with OS login item state on packaged installed builds.
+    if (applicationStore.getState().canRunOnStartup) {
+      try {
+        const osLogin = app.getLoginItemSettings().openAtLogin
+        if (osLogin !== applicationStore.getState().userSettings.runOnStartup) {
+          syncLoginItemSettings(applicationStore.getState().userSettings.runOnStartup)
+        }
+      } catch (error) {
+        logger.warn('startup', 'Failed to read login item settings', error)
       }
-    })
-    settingsWindow.setMenu(null)
-    if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
-      settingsWindow.loadURL(process.env['ELECTRON_RENDERER_URL'] + '/preferences/index.html')
-    } else {
-      settingsWindow.loadFile(join(__dirname, '../renderer/preferences/index.html'))
     }
-    settingsWindow.on('resize', () => {
-      positionWindowToTray(settingsWindow)
-    })
 
-    settingsWindow.on('show', () => {
-      if(is.dev && !settingsWindow.webContents.isDevToolsOpened()) {
-        settingsWindow.webContents.openDevTools({ mode: 'detach' })
+    initAutoUpdate({
+      onBeforeQuitForUpdate: () => {
+        isQuitting = true
       }
     })
 
-    settingsWindow.on('hide', () => {
-      if(is.dev && settingsWindow.webContents.isDevToolsOpened()) {
-        settingsWindow.webContents.closeDevTools()
+    const createSettingsWindow = (mode: SettingsWindowMode): BrowserWindow => {
+      const isWindowed = mode === 'windowed'
+      const defaultSize = isWindowed ? WINDOWED_SETTINGS_WINDOW_SIZE : SETTINGS_WINDOW_SIZE
+      const win = new BrowserWindow({
+        ...defaultSize,
+        title: `Spotilocal v${__VERSION__}`,
+        icon: process.platform === 'linux' ? appIcon : undefined,
+        useContentSize: true,
+        alwaysOnTop: !isWindowed,
+        fullscreenable: false,
+        maximizable: false,
+        frame: isWindowed,
+        resizable: isWindowed || is.dev,
+        minWidth: isWindowed ? 280 : SETTINGS_WINDOW_SIZE.width,
+        maxWidth: isWindowed ? 420 : undefined,
+        minHeight: 200,
+        show: false,
+        skipTaskbar: !isWindowed,
+        transparent: !isWindowed,
+        backgroundColor: isWindowed ? getWindowedBackgroundColor() : undefined,
+        hasShadow: isWindowed,
+        roundedCorners: isWindowed,
+        webPreferences: {
+          contextIsolation: true,
+          sandbox: true,
+          devTools: is.dev,
+          preload: join(__dirname, '../preload/settings.js')
+        }
+      })
+      win.setMenu(null)
+      if (isWindowed) {
+        win.on('page-title-updated', (event) => {
+          event.preventDefault()
+        })
+      }
+      win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+      win.webContents.on('will-attach-webview', (event) => {
+        event.preventDefault()
+      })
+      win.webContents.on('will-navigate', (event, targetUrl) => {
+        if (isAllowedSettingsUrl(targetUrl)) {
+          return
+        }
+        event.preventDefault()
+      })
+      win.webContents.on('will-redirect', (event, targetUrl, _isInPlace, isMainFrame) => {
+        if (isMainFrame && !isAllowedSettingsUrl(targetUrl)) {
+          event.preventDefault()
+        }
+      })
+      win.webContents.session.setPermissionRequestHandler((_webContents, permission, callback) => {
+        callback(permission === 'clipboard-sanitized-write')
+      })
+      win.webContents.session.setPermissionCheckHandler((_webContents, permission) => {
+        return permission === 'clipboard-sanitized-write'
+      })
+      win.on('close', (event) => {
+        if (!isQuitting && !isRecreatingSettingsWindow) {
+          event.preventDefault()
+          win.hide()
+        }
+      })
+      if (!is.dev && !isWindowed) {
+        win.on('blur', () => {
+          if (isModalDialogOpen) {
+            return
+          }
+          lastSettingsBlurAt = Date.now()
+          win.hide()
+        })
+      }
+      win.on('show', () => {
+        const hasHistoryFiles = detectHasHistoryFiles()
+        if (applicationStore.getState().hasHistoryFiles !== hasHistoryFiles) {
+          applicationStore.setState({ hasHistoryFiles })
+        }
+        sendStateToRenderer(remoteStateSlice(applicationStore.getState()), true)
+        updateLinuxTrayMenu()
+      })
+      win.on('hide', () => {
+        updateLinuxTrayMenu()
+      })
+      if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
+        void win.loadURL(process.env['ELECTRON_RENDERER_URL'] + '/preferences/index.html')
+      } else {
+        void win.loadFile(join(__dirname, '../renderer/preferences/index.html'))
+      }
+      return win
+    }
+
+    const recreateSettingsWindow = (nextMode: SettingsWindowMode) => {
+      if (nextMode === settingsWindowMode) {
+        return
+      }
+      const previousWindow = settingsWindow
+      const wasVisible = Boolean(
+        previousWindow && !previousWindow.isDestroyed() && previousWindow.isVisible()
+      )
+      isRecreatingSettingsWindow = true
+      try {
+        settingsWindowMode = nextMode
+        desiredSettingsSize = {
+          ...(nextMode === 'windowed' ? WINDOWED_SETTINGS_WINDOW_SIZE : SETTINGS_WINDOW_SIZE)
+        }
+        hasPositionedWindowedSettings = false
+        const nextWindow = createSettingsWindow(nextMode)
+        settingsWindow = nextWindow
+        if (previousWindow && !previousWindow.isDestroyed()) {
+          previousWindow.destroy()
+        }
+        if (wasVisible) {
+          nextWindow.once('ready-to-show', () => {
+            if (settingsWindow === nextWindow && !nextWindow.isDestroyed()) {
+              void showSettingsWindow()
+            }
+          })
+        }
+      } finally {
+        isRecreatingSettingsWindow = false
+      }
+      updateLinuxTrayMenu()
+    }
+
+    nativeTheme.on('updated', () => {
+      if (settingsWindowMode === 'windowed' && settingsWindow && !settingsWindow.isDestroyed()) {
+        settingsWindow.setBackgroundColor(getWindowedBackgroundColor())
       }
     })
 
-    if (!is.dev) {
-      settingsWindow.on('blur', () => {
-        settingsWindow.hide()
+    settingsWindow = createSettingsWindow(settingsWindowMode)
+
+    if (process.platform === 'linux') {
+      settingsWindow.once('ready-to-show', () => {
+        if (settingsWindow && !settingsWindow.isDestroyed()) {
+          void showSettingsWindow()
+        }
       })
     }
 
     tray = new Tray(icon)
-    tray.on('click', () => toggleSettingsWindow())
-    tray.on('right-click', () => toggleSettingsWindow())
-    tray.setTitle('Spotilocal')
+    tray.on('click', () => void toggleSettingsWindow())
+    if (process.platform !== 'linux') {
+      tray.on('right-click', () => void toggleSettingsWindow())
+    }
     tray.setToolTip('Spotilocal')
+    updateLinuxTrayMenu()
 
-    const devModeShowSpotifyWindow = (is.dev && applicationStore.getState().userSettings.dev_showSpotifyPlayer) ?? false
+    const devModeShowSpotifyWindow =
+      (is.dev && applicationStore.getState().userSettings.dev_showSpotifyPlayer) ?? false
 
     spotifyWindow = new BrowserWindow({
       width: 1280,
       height: 800,
+      icon: process.platform === 'linux' ? appIcon : undefined,
       show: devModeShowSpotifyWindow ?? false,
       webPreferences: {
-        sandbox: false,
-        devTools: true,
+        sandbox: true,
+        devTools: is.dev,
+        backgroundThrottling: false,
         partition: 'persist:spotify',
         contextIsolation: false,
         preload: join(__dirname, '../preload/spotify.js')
       }
     })
     spotifyWindow.setMenu(null)
-    spotifyWindow.webContents.setUserAgent(
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+
+    // Derive a clean Chromium UA dynamically instead of hardcoding a stale Chrome version.
+    const cleanUserAgent = spotifyWindow.webContents
+      .getUserAgent()
+      .replace(/\s*(Electron|Spotilocal)\/\S+/gi, '')
+    spotifyWindow.webContents.setUserAgent(cleanUserAgent)
+
+    // Prevent unexpected popups, webviews, and arbitrary off-origin navigations.
+    spotifyWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    spotifyWindow.webContents.on('will-attach-webview', (event) => {
+      event.preventDefault()
+    })
+    spotifyWindow.webContents.on('will-navigate', (event, targetUrl) => {
+      if (!isAllowedSpotifyNavigationUrl(targetUrl)) {
+        logger.warn('spotify', `Blocked navigation to disallowed URL: ${targetUrl}`)
+        event.preventDefault()
+      }
+    })
+    spotifyWindow.webContents.on('will-redirect', (event, targetUrl, _isInPlace, isMainFrame) => {
+      if (isMainFrame && !isAllowedSpotifyNavigationUrl(targetUrl)) {
+        logger.warn('spotify', `Blocked redirect to disallowed URL: ${targetUrl}`)
+        event.preventDefault()
+      }
+    })
+    spotifyWindow.webContents.on('will-prevent-unload', (event) => {
+      if (isQuitting) {
+        event.preventDefault()
+      }
+    })
+    spotifyWindow.webContents.session.setPermissionRequestHandler(
+      (webContents, permission, callback, details) => {
+        const origin = details?.requestingUrl || webContents.getURL()
+        callback(isAllowedSpotifyPermission(origin, permission))
+      }
     )
+    spotifyWindow.webContents.session.setPermissionCheckHandler(
+      (webContents, permission, requestingOrigin) => {
+        const origin = requestingOrigin || webContents?.getURL()
+        return isAllowedSpotifyPermission(origin, permission)
+      }
+    )
+
     spotifyWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
-      if (details.url === __LOGIN_URL__) {
-        applicationStore.setState({
-          isLoggedIn: details.statusCode === 302
-        })
+      if (!isLoggingOut) {
+        const loginClassification = classifySpotifyLoginResponse(details)
+        if (loginClassification !== null) {
+          applicationStore.setState({ isLoggedIn: loginClassification })
+        }
       }
       callback({ cancel: false, responseHeaders: details.responseHeaders })
     })
 
-    spotifyWindow.loadURL(__LOGIN_URL__)
+    const spotifyWatchdog = new SpotifyConnectionWatchdog({
+      isOnline: () => {
+        try {
+          return net.isOnline()
+        } catch {
+          return true
+        }
+      },
+      getSystemIdleTime: () => powerMonitor.getSystemIdleTime(),
+      getPlaybackSnapshot: () => {
+        const s = applicationStore.getState()
+        return {
+          isLoggedIn: s.isLoggedIn,
+          isPlaying: s.isPlaying,
+          positionMs: s.positionMs,
+          durationMs: s.durationMs,
+          playbackSpeed: s.playbackSpeed,
+          lastUpdatedAt: s.lastUpdatedAt
+        }
+      },
+      isSpotifyPlayerPage: () =>
+        Boolean(
+          spotifyWindow &&
+          !spotifyWindow.isDestroyed() &&
+          isSpotifyPlayerOrigin(spotifyWindow.webContents.getURL())
+        ),
+      isBusy: () => isQuitting || isLoggingOut || !spotifyWindow || spotifyWindow.isDestroyed(),
+      recover: async (mode) => {
+        if (isQuitting || isLoggingOut || !spotifyWindow || spotifyWindow.isDestroyed()) {
+          return
+        }
+        if (mode === 'reload' && isSpotifyPlayerOrigin(spotifyWindow.webContents.getURL())) {
+          spotifyWindow.webContents.reload()
+          return
+        }
+        await safeLoadSpotifyLogin()
+      },
+      log: {
+        info: (message, detail) => logger.info('spotify', message, detail),
+        warn: (message, detail) => logger.warn('spotify', message, detail)
+      }
+    })
+
+    const handleSystemSuspend = () => spotifyWatchdog.onSuspend()
+    const handleSystemResume = () => spotifyWatchdog.onResume()
+    const handleScreenLock = () => spotifyWatchdog.onLockScreen()
+    const handleScreenUnlock = () => spotifyWatchdog.onUnlockScreen()
+
+    powerMonitor.on('suspend', handleSystemSuspend)
+    powerMonitor.on('resume', handleSystemResume)
+    powerMonitor.on('lock-screen', handleScreenLock)
+    powerMonitor.on('unlock-screen', handleScreenUnlock)
+    spotifyWatchdog.start()
+
+    void safeLoadSpotifyLogin()
+
+    spotifyWindow.webContents.on(
+      'did-fail-load',
+      (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
+        spotifyWatchdog.onDidFailLoad(errorCode, isMainFrame, validatedURL)
+      }
+    )
+
+    spotifyWindow.webContents.on('did-finish-load', () => {
+      if (!spotifyWindow || spotifyWindow.isDestroyed()) {
+        return
+      }
+      spotifyWatchdog.onDidFinishLoad(isSpotifyPlayerOrigin(spotifyWindow.webContents.getURL()))
+    })
+
+    spotifyWindow.webContents.on('render-process-gone', (_event, details) => {
+      logger.error('spotify', 'Spotify renderer process exited unexpectedly', details)
+      spotifyWatchdog.onRenderProcessGone()
+      if (!isQuitting && spotifyWindow && !spotifyWindow.isDestroyed()) {
+        void safeLoadSpotifyLogin()
+      }
+    })
 
     spotifyWindow.on('close', (event) => {
       if (!isQuitting) {
-        // Don't prevent the close event if the app is q
         event.preventDefault()
         spotifyWindow.hide()
       }
     })
 
     spotifyWindow.on('show', () => {
-      if(is.dev && !spotifyWindow.webContents.isDevToolsOpened()) {
+      if (is.dev && !spotifyWindow.webContents.isDevToolsOpened()) {
         spotifyWindow.webContents.openDevTools({ mode: 'detach' })
       }
     })
 
     spotifyWindow.on('hide', () => {
-      if(is.dev && spotifyWindow.webContents.isDevToolsOpened()) {
+      if (is.dev && spotifyWindow.webContents.isDevToolsOpened()) {
         spotifyWindow.webContents.closeDevTools()
       }
     })
 
+    const showAndFocusSpotifyWindow = () => {
+      if (!spotifyWindow || spotifyWindow.isDestroyed()) {
+        return
+      }
+      if (spotifyWindow.isMinimized()) {
+        spotifyWindow.restore()
+      }
+      spotifyWindow.show()
+      spotifyWindow.moveTop()
+      spotifyWindow.focus()
+    }
+
+    const syncSpotifyWindowVisibility = ({
+      isLoggedIn,
+      dev_showSpotifyPlayer
+    }: {
+      isLoggedIn: boolean | null
+      dev_showSpotifyPlayer?: boolean
+    }) => {
+      if (isLoggingOut || !spotifyWindow || spotifyWindow.isDestroyed()) {
+        return
+      }
+      const shouldShow = (is.dev && Boolean(dev_showSpotifyPlayer)) || isLoggedIn === false
+      const shouldHide = !shouldShow
+
+      if (shouldShow && !spotifyWindow.isVisible()) {
+        showAndFocusSpotifyWindow()
+      } else if (shouldHide && spotifyWindow.isVisible()) {
+        spotifyWindow.hide()
+      }
+    }
+
     applicationStore.subscribe(
       (state) => ({
         isLoggedIn: state.isLoggedIn,
-        dev_showSpotifyPlayer: state.userSettings.dev_showSpotifyPlayer,
+        dev_showSpotifyPlayer: state.userSettings.dev_showSpotifyPlayer
       }),
-      ({isLoggedIn, dev_showSpotifyPlayer}) => {
-        if(is.dev && dev_showSpotifyPlayer) {
-          spotifyWindow.show()
-        } else {
-          if(isLoggedIn) {
-            spotifyWindow.hide()
-          } else {
-            spotifyWindow.show()
-          }
-        }
-      }
+      syncSpotifyWindowVisibility,
+      { equalityFn: shallow }
+    )
+
+    applicationStore.subscribe(
+      (state) => state.userSettings.runOnStartup,
+      (runOnStartup) => syncLoginItemSettings(runOnStartup)
+    )
+
+    applicationStore.subscribe(
+      (state) => resolveSettingsWindowMode(state.userSettings.dev_windowedMode),
+      (nextMode) => recreateSettingsWindow(nextMode)
     )
 
     applicationStore.subscribe(remoteStateSlice, (slice) => sendStateToRenderer(slice), {
       equalityFn: shallow
     })
 
-    electronApp.setAppUserModelId('com.spotilocal.app')
-
-    app.on('browser-window-created', (_, window) => {
-      optimizer.watchWindowShortcuts(window)
-    })
-
-    ipcMain.on('set-user-settings', (_event, patch: Partial<UserSettings>) => {
+    ipcMain.on('set-user-settings', (event, rawPatch: unknown) => {
+      if (!isFromSettingsWindow(event)) {
+        return
+      }
+      const patch = sanitizeUserSettingsPatch(rawPatch)
+      if (Object.keys(patch).length === 0) {
+        return
+      }
       applicationStore.setState(
         produce<ApplicationState>((state) => {
           state.userSettings = {
@@ -243,69 +833,280 @@ if (!gotTheLock) {
       )
     })
 
-    ipcMain.on('get-state', () => {
-      sendStateToRenderer(remoteStateSlice(applicationStore.getState()))
+    ipcMain.on('get-state', (event) => {
+      if (!isFromSettingsWindow(event)) {
+        return
+      }
+      sendStateToRenderer(remoteStateSlice(applicationStore.getState()), true)
     })
 
-    ipcMain.on('get-update', () => {
-      shell.openPath('https://github.com/jmswrnr/spotilocal/releases/latest')
-      settingsWindow.blur()
+    ipcMain.on('get-update', (event) => {
+      if (!isFromSettingsWindow(event)) {
+        return
+      }
+      if (isSelfUpdateReady()) {
+        // Downloaded Windows update staged — relaunch into the installer.
+        quitAndInstallUpdate()
+        return
+      }
+      const url = resolveSafeExternalReleaseUrl(applicationStore.getState().updateReleaseUrl)
+      void shell.openExternal(url)
+      if (settingsWindow && !settingsWindow.isDestroyed()) {
+        settingsWindow.blur()
+      }
     })
 
-    ipcMain.on('quit', () => {
-      spotifyWindow.destroy()
-      settingsWindow.destroy()
-      app.quit()
+    ipcMain.on('quit', (event) => {
+      if (!isFromSettingsWindow(event)) {
+        return
+      }
+      quitApplication()
     })
 
-    ipcMain.on('logout', async () => {
-      await spotifyWindow?.webContents.session.clearStorageData()
-      await spotifyWindow?.loadURL(__LOGIN_URL__)
-      spotifyWindow?.moveTop()
-      spotifyWindow?.focus()
-      spotifyWindow?.show()
-      settingsWindow.blur()
+    ipcMain.on('logout', async (event) => {
+      if (!isFromSettingsWindow(event) || isLoggingOut) {
+        return
+      }
+      isLoggingOut = true
+      spotifyWatchdog.onLogoutStart()
+      try {
+        if (spotifyWindow && !spotifyWindow.isDestroyed()) {
+          // Tear down open.spotify.com before clearing storage so live Dealer WS / in-flight
+          // fetches cannot emit post-logout IPCs.
+          try {
+            await spotifyWindow.loadURL('about:blank')
+          } catch {
+            // Best-effort teardown.
+          }
+          if (!spotifyWindow.isDestroyed()) {
+            await spotifyWindow.webContents.session.clearStorageData()
+          }
+        }
+        resetPlaybackState()
+        if (spotifyWindow && !spotifyWindow.isDestroyed()) {
+          await safeLoadSpotifyLogin()
+        }
+      } catch (error) {
+        logger.warn('spotify', 'Failed during logout', error)
+      } finally {
+        isLoggingOut = false
+        spotifyWatchdog.onLogoutEnd()
+      }
+      if (applicationStore.getState().isLoggedIn !== true) {
+        showAndFocusSpotifyWindow()
+      }
+      if (settingsWindow && !settingsWindow.isDestroyed()) {
+        settingsWindow.blur()
+      }
     })
 
-    ipcMain.on('login', async () => {
-      await spotifyWindow?.loadURL(__LOGIN_URL__)
-      spotifyWindow?.moveTop()
-      spotifyWindow?.focus()
-      spotifyWindow?.show()
+    ipcMain.on('login', async (event) => {
+      if (!isFromSettingsWindow(event) || isLoggingOut) {
+        return
+      }
+      if (!spotifyWindow || spotifyWindow.isDestroyed()) {
+        return
+      }
+      await safeLoadSpotifyLogin()
+      if (applicationStore.getState().isLoggedIn !== true) {
+        showAndFocusSpotifyWindow()
+      }
     })
 
-    ipcMain.on('spotify-logged-in', () => {
+    ipcMain.on('spotify-logged-in', (event) => {
+      if (!isFromSpotifyWindow(event)) {
+        return
+      }
       applicationStore.setState({
         isLoggedIn: true
       })
     })
 
-    ipcMain.on('spotify-track-data', (_event, tracks) => handleSpotifyTrackDataV1(tracks))
+    ipcMain.on('spotify-track-data', (event, tracks) => {
+      if (!isFromSpotifyWindow(event)) {
+        return
+      }
+      handleSpotifyTrackDataV1(tracks)
+    })
 
-    ipcMain.on('spotify-track-data-v2', (_event, tracks) => handleSpotifyTrackDataV2(tracks))
+    ipcMain.on('spotify-track-data-v2', (event, tracks) => {
+      if (!isFromSpotifyWindow(event)) {
+        return
+      }
+      handleSpotifyTrackDataV2(tracks)
+    })
 
-    ipcMain.on('spotify-canvas-data', (_event, canvas) => handleSpotifyCanvasData(canvas))
+    ipcMain.on('spotify-canvas-data', (event, canvas) => {
+      if (!isFromSpotifyWindow(event)) {
+        return
+      }
+      handleSpotifyCanvasData(canvas)
+    })
 
-    ipcMain.on('spotify-player-state', (_event, player_state) =>
-      handleSpotifyPlayerState(player_state)
-    )
+    ipcMain.on('spotify-dealer-status', (event, payload) => {
+      if (!isFromSpotifyWindow(event) || !payload || typeof payload !== 'object') {
+        return
+      }
+      const status = payload as { event?: unknown; openCount?: unknown }
+      const openCount =
+        typeof status.openCount === 'number' &&
+        Number.isFinite(status.openCount) &&
+        status.openCount >= 0
+          ? Math.floor(status.openCount)
+          : 0
+      if (status.event === 'open') {
+        spotifyWatchdog.onDealerOpen(openCount)
+      } else if (status.event === 'activity') {
+        spotifyWatchdog.onDealerActivity(openCount)
+      } else if (status.event === 'close') {
+        spotifyWatchdog.onDealerClose(openCount)
+      }
+    })
 
-    ipcMain.on('set-system-clock-offset', (_event, drift) => {
+    ipcMain.on('spotify-network-online', (event) => {
+      if (!isFromSpotifyWindow(event)) {
+        return
+      }
+      spotifyWatchdog.onNetworkOnline()
+    })
+
+    ipcMain.on('spotify-player-state', (event, player_state, cluster, source) => {
+      if (!isFromSpotifyWindow(event)) {
+        return
+      }
+      const resolvedSource = source === 'http' ? 'http' : 'ws'
+      spotifyWatchdog.onConnectStateReceived(resolvedSource)
+      handleSpotifyPlayerState(player_state, cluster, resolvedSource)
+    })
+
+    ipcMain.on('spotify-cluster-data', (event, cluster, source) => {
+      if (!isFromSpotifyWindow(event)) {
+        return
+      }
+      const resolvedSource = source === 'http' ? 'http' : 'ws'
+      spotifyWatchdog.onConnectStateReceived(resolvedSource)
+      handleSpotifyClusterData(cluster, resolvedSource)
+    })
+
+    ipcMain.on('set-system-clock-offset', (event, drift) => {
+      if (!isFromSpotifyWindow(event)) {
+        return
+      }
       const systemClockOffset = Number(drift)
-      if (isNaN(systemClockOffset)) {
+      if (
+        !Number.isFinite(systemClockOffset) ||
+        Math.abs(systemClockOffset) > MAX_SYSTEM_CLOCK_OFFSET_MS
+      ) {
         return
       }
       applicationStore.setState({
-        systemClockOffset: systemClockOffset
+        systemClockOffset
       })
     })
 
-    app.on('window-all-closed', () => {
-      app.quit()
+    ipcMain.on('open-output-directory', (event) => {
+      if (!isFromSettingsWindow(event)) {
+        return
+      }
+      openOutputDirectory()
     })
 
-    app.on('before-quit', () => {
+    ipcMain.on('clear-history', async (event) => {
+      if (!isFromSettingsWindow(event) || isModalDialogOpen) {
+        return
+      }
+      isModalDialogOpen = true
+      const hadSettingsWindow = Boolean(settingsWindow && !settingsWindow.isDestroyed())
+      try {
+        if (hadSettingsWindow && settingsWindowMode === 'popover') {
+          settingsWindow.setAlwaysOnTop(false)
+        }
+        const historyEnabled = applicationStore.getState().userSettings.enableHistory
+        const detail = historyEnabled
+          ? 'This will permanently erase all saved playback history in Spotilocal_History.{json,txt,csv} and clear cached recent tracks. This cannot be undone.'
+          : 'This will permanently delete Spotilocal_History.{json,txt,csv} and clear cached recent tracks from disk. This cannot be undone.'
+        const { response } = await dialog.showMessageBox({
+          type: 'warning',
+          title: 'Delete All History',
+          message: 'Delete all track history?',
+          detail,
+          buttons: ['Cancel', 'Delete All History'],
+          defaultId: 0,
+          cancelId: 0
+        })
+        if (response === 1) {
+          await clearHistory()
+        }
+      } catch (error) {
+        logger.warn('history', 'Failed to confirm or clear history', error)
+      } finally {
+        isModalDialogOpen = false
+        if (settingsWindow && !settingsWindow.isDestroyed()) {
+          if (settingsWindowMode === 'popover') {
+            settingsWindow.setAlwaysOnTop(true)
+          }
+          if (settingsWindow.isVisible()) {
+            settingsWindow.focus()
+          }
+        }
+      }
+    })
+
+    ipcMain.on('hide-settings', (event) => {
+      if (!isFromSettingsWindow(event) || is.dev || settingsWindowMode !== 'popover') {
+        return
+      }
+      settingsWindow.hide()
+    })
+
+    ipcMain.on('resize-settings', (event, width: number, height: number) => {
+      if (!isFromSettingsWindow(event)) {
+        return
+      }
+      const requestedW = Math.max(200, Math.min(1200, Math.round(Number(width) || 0)))
+      const h = Math.max(100, Math.min(2000, Math.round(Number(height) || 0)))
+      const w =
+        settingsWindowMode === 'windowed' && settingsWindow && !settingsWindow.isDestroyed()
+          ? Math.max(280, Math.min(420, settingsWindow.getContentSize()[0] || requestedW))
+          : requestedW
+      desiredSettingsSize = { width: w, height: h }
+      applyClampedSettingsSize(w, h)
+      if (settingsWindowMode === 'popover' && settingsWindow.isVisible()) {
+        void positionWindowToTray(settingsWindow)
+      }
+    })
+
+    app.on('window-all-closed', () => {
+      if (!isRecreatingSettingsWindow) {
+        app.quit()
+      }
+    })
+
+    app.on('before-quit', (event) => {
       isQuitting = true
+      spotifyWatchdog.stop()
+      powerMonitor.off('suspend', handleSystemSuspend)
+      powerMonitor.off('resume', handleSystemResume)
+      powerMonitor.off('lock-screen', handleScreenLock)
+      powerMonitor.off('unlock-screen', handleScreenUnlock)
+      if (tray && !tray.isDestroyed()) {
+        tray.destroy()
+      }
+      if (!hasFlushedOnQuit) {
+        hasFlushedOnQuit = true
+        event.preventDefault()
+        const flushPromise = Promise.allSettled([
+          flushPendingHistoryWrite(),
+          flushPendingRecentTracksSave(),
+          closeWebWidget()
+        ])
+        const timeoutPromise = new Promise<void>((resolve) => {
+          setTimeout(resolve, 1_500).unref?.()
+        })
+        void Promise.race([flushPromise, timeoutPromise]).finally(() => {
+          app.quit()
+        })
+      }
     })
   })
 }
