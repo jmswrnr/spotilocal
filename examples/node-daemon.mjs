@@ -1,12 +1,11 @@
 /**
- * Minimal Node.js daemon example (Node 22+ uses global WebSocket; on Node 18/20,
+ * Minimal Node.js CLI/daemon example (Node 22+ uses global WebSocket; on Node 18/20,
  * install `ws` and pass `{ WebSocket }` to `createSpotilocalClient`).
  *
  * Run from the repo root after building the client:
  *   pnpm run build:client && node examples/node-daemon.mjs
  */
 import {
-  createPlaybackFrameLoop,
   createSpotilocalClient,
   fetchSpotilocalHealth,
   getDisplaySubtitle,
@@ -35,7 +34,7 @@ async function main() {
   const client = createSpotilocalClient({ port })
 
   client.onStatusChange((status) => {
-    console.log(`[status] ${status}`)
+    console.log(`\n[status] ${status}`)
   })
 
   client.onError((error) => {
@@ -44,31 +43,40 @@ async function main() {
 
   let lastTrackKey = null
 
+  function renderTrack(item, progress, frame) {
+    const key = `${item.uri ?? item.name}|${frame.isPlaying}`
+    if (key !== lastTrackKey) {
+      lastTrackKey = key
+      const subtitle = getDisplaySubtitle(item)
+      const link = getSpotifyUrl(item)
+      console.log(
+        `\n${frame.isPlaying ? '▶' : '⏸'} ${item.name}${subtitle ? ` — ${subtitle}` : ''}`
+      )
+      if (link) {
+        console.log(`  ${link}`)
+      }
+    }
+    if (frame.isPlaying && frame.durationMs > 0) {
+      const pct = Math.round(progress * 100)
+      process.stdout.write(
+        `\r  ${formatTime(frame.positionMs)} / ${formatTime(frame.durationMs)} (${pct}%)\x1b[K`
+      )
+    }
+  }
+
+  function renderTransition(from, to, progress) {
+    lastTrackKey = null
+    const pct = Math.round(progress * 100)
+    process.stdout.write(`\r  ⇄ ${from.name} -> ${to.name} (${pct}%)\x1b[K`)
+  }
+
   // In Node.js, pass `intervalMs` for periodic progress updates (sleeps at 0% CPU when paused).
-  const loop = createPlaybackFrameLoop(
-    client,
-    (frame, state) => {
-      const item = frame.displayedItem
-      if (!item || item.type === 'ad') {
-        return
-      }
-      const key = `${item.uri ?? item.name}|${state.isPlaying}`
-      if (key !== lastTrackKey) {
-        lastTrackKey = key
-        const subtitle = getDisplaySubtitle(item)
-        const link = getSpotifyUrl(item)
-        console.log(
-          `\n${state.isPlaying ? '▶' : '⏸'} ${item.name}${subtitle ? ` — ${subtitle}` : ''}`
-        )
-        if (link) {
-          console.log(`  ${link}`)
-        }
-      }
-      if (state.isPlaying && state.durationMs > 0) {
-        const pct = Math.round(frame.progress * 100)
-        process.stdout.write(
-          `\r  ${formatTime(frame.positionMs)} / ${formatTime(state.durationMs)} (${pct}%)   `
-        )
+  const stop = client.onFrame(
+    (frame) => {
+      if (frame.transition) {
+        renderTransition(frame.transition.from, frame.transition.to, frame.transition.progress)
+      } else if (frame.item && frame.item.type !== 'ad') {
+        renderTrack(frame.item, frame.progress, frame)
       }
     },
     { intervalMs: 500 }
@@ -78,7 +86,7 @@ async function main() {
 
   const shutdown = () => {
     console.log('\nShutting down...')
-    loop.stop()
+    stop()
     client.disconnect()
     process.exit(0)
   }

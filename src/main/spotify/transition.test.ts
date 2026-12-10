@@ -1,11 +1,7 @@
 import { spotiTest } from '../test/custom-test'
 import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
 import { estimateHandoffRatio, parseSpotifyCurve, parseTransitionCurves } from './transition'
-import {
-  getPositionMs,
-  getTransitionDeckPositionMs,
-  getTransitionProgress
-} from '@spotilocal/client/helpers'
+import { getPlaybackFrame, getPositionMs } from '@spotilocal/client/helpers'
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -364,19 +360,17 @@ describe('Mix & Crossfade transition lifecycle', () => {
 
       // 4. At T0 + 7500ms (handoff), both decks & transition progress stay exact to the ms
       const atHandoff = 1007120 + 7500
+      const handoffFrame = getPlaybackFrame(state, atHandoff)
       expect(getPositionMs(state, atHandoff)).toBeCloseTo(21330 + 7500 * 0.948, 3)
-      expect(getTransitionDeckPositionMs(state, 'from', atHandoff)).toBeCloseTo(227120 + 7500, 3)
-      expect(getTransitionDeckPositionMs(state, 'to', atHandoff)).toBeCloseTo(
-        21330 + 7500 * 0.948,
-        3
-      )
-      expect(getTransitionProgress(state, atHandoff)).toBeCloseTo(0.5, 4)
+      expect(handoffFrame.transition?.fromPositionMs).toBeCloseTo(227120 + 7500, 3)
+      expect(handoffFrame.transition?.toPositionMs).toBeCloseTo(21330 + 7500 * 0.948, 3)
+      expect(handoffFrame.transition?.progress).toBeCloseTo(0.5, 4)
 
       // 5. Mid-transition /melody/v1/time clock offset adjustment shifts cleanly with ZERO jump
       applicationStore.setState({ systemClockOffset: 20 })
       state = applicationStore.getState()
       expect(state.lastUpdatedAt).toBe(1007140)
-      expect(getTransitionProgress(state, 1007140 + 7500)).toBeCloseTo(0.5, 4)
+      expect(getPlaybackFrame(state, 1007140 + 7500).transition?.progress).toBeCloseTo(0.5, 4)
 
       // 6. Advance remaining 14900ms -> active transition finishes cleanly
       vi.advanceTimersByTime(14900)

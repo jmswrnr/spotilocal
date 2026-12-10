@@ -1,39 +1,65 @@
 import {
-  createPlaybackFrameLoop,
   createSpotilocalClient,
   evaluateCurve,
   getDisplaySubtitle,
-  getQueueTimeline,
-  type SpotilocalPlaybackFrame,
+  type SpotilocalCurrent,
   type SpotilocalState
 } from '@spotilocal/client'
 
 export interface DualDeckVisualSnapshot {
-  phase: SpotilocalPlaybackFrame['transitionPhase']
-  displayedTitle: string | null
-  fromDeck: {
-    name: string
-    subtitle: string
-    weight: number
-    progress: number | null
-    eqLow: number | null
-    filter: number | null
+  /** Active transition progress, or `null` during normal single-track playback. */
+  transition: {
+    kind: 'mix' | 'crossfade'
+    /** Linear `[0, 1]` transition progress. */
+    progress: number
+    /** Estimated normalized `[0, 1]` point where musical dominance hands off from `from` to `to`. */
+    handoffProgress: number
+    from: {
+      item: SpotilocalCurrent
+      subtitle: string
+      volume: number | null
+      progress: number
+      eqLow: number | null
+      filter: number | null
+    }
+    to: {
+      item: SpotilocalCurrent
+      subtitle: string
+      volume: number | null
+      progress: number
+      eqLow: number | null
+      filter: number | null
+    }
   } | null
-  toDeck: {
-    name: string
-    subtitle: string
-    weight: number
-    progress: number | null
-    eqLow: number | null
-    filter: number | null
-  } | null
+  /** Current track (`state.current`). */
+  item: SpotilocalCurrent | null
+  progress: number
   upcomingSetlist: string[]
 }
 
+const formatSetlist = (state: SpotilocalState): string[] => {
+  const lines: string[] = []
+  if (state.current) {
+    lines.push(`▶ ${state.current.name ?? ''}`)
+  }
+  state.queue.forEach((item, index) => {
+    if (item.transitionIn) {
+      lines.push(
+        `↳ [${item.transitionIn.kind}] (${Math.round(item.transitionIn.durationMs / 1000)}s)`
+      )
+    }
+    lines.push(`${index + 1}. ${item.name ?? ''}`)
+  })
+  return lines
+}
+
 /**
- * Computes a dual-deck visual state for Spotify Mix and Crossfade overlays,
- * combining `frame.mixWeights`, best-effort Mix EQ/filter curves (`evaluateCurve`),
- * and the interleaved queue timeline (`getQueueTimeline`).
+ * Advanced dual-deck controller for DJ / Spotify Mix overlays.
+ *
+ * Most overlays only need `frame.transition.from`, `frame.transition.to`, and
+ * `frame.transition.progress` (linear `0..1`). This example shows how to also
+ * sample Spotify's raw Mix automation curves (`evaluateCurve`) and format
+ * upcoming queue transitions directly from `state.queue`.
  */
 export function mountMixDualDeckController(
   onRender: (snapshot: DualDeckVisualSnapshot) => void,
@@ -41,51 +67,50 @@ export function mountMixDualDeckController(
 ): () => void {
   const client = createSpotilocalClient({ port })
 
-  const loop = createPlaybackFrameLoop(client, (frame, state: SpotilocalState) => {
-    const activeTransition = state.transition?.status === 'active' ? state.transition : null
-    const progress = frame.transitionProgress ?? 0
-    const curves = activeTransition?.curves ?? null
+  let cachedState: SpotilocalState | null = null
+  let cachedSetlist: string[] = []
 
-    const upcomingSetlist = getQueueTimeline(state).map((entry) => {
-      if (entry.kind === 'transition') {
-        const label = entry.transition.presetName ?? entry.transition.kind
-        return `↳ [${entry.status}] ${label} (${Math.round(entry.transition.durationMs / 1000)}s)`
-      }
-      const prefix = entry.role === 'current' ? '▶' : `${entry.queueIndex + 1}.`
-      return `${prefix} ${entry.item.name}`
-    })
+  const stop = client.onFrame((frame, state: SpotilocalState) => {
+    if (state !== cachedState) {
+      cachedState = state
+      cachedSetlist = formatSetlist(state)
+    }
 
+    const t = frame.transition
     onRender({
-      phase: frame.transitionPhase,
-      displayedTitle: frame.displayedItem?.name ?? null,
-      fromDeck: activeTransition
+      item: frame.item,
+      progress: frame.progress,
+      transition: t
         ? {
-            name: activeTransition.from.name,
-            subtitle: getDisplaySubtitle(activeTransition.from),
-            weight: frame.mixWeights?.from ?? 0,
-            progress: frame.fromProgress,
-            eqLow: curves?.eqLow ? evaluateCurve(curves.eqLow.from, progress) : null,
-            filter: curves?.filter ? evaluateCurve(curves.filter.from, progress) : null
+            kind: t.kind,
+            progress: t.progress,
+            handoffProgress: t.handoffProgress,
+            from: {
+              item: t.from,
+              subtitle: getDisplaySubtitle(t.from),
+              volume: evaluateCurve(t.curves?.volume?.from, t.progress),
+              progress: t.fromProgress,
+              eqLow: evaluateCurve(t.curves?.eqLow?.from, t.progress),
+              filter: evaluateCurve(t.curves?.filter?.from, t.progress)
+            },
+            to: {
+              item: t.to,
+              subtitle: getDisplaySubtitle(t.to),
+              volume: evaluateCurve(t.curves?.volume?.to, t.progress),
+              progress: t.toProgress,
+              eqLow: evaluateCurve(t.curves?.eqLow?.to, t.progress),
+              filter: evaluateCurve(t.curves?.filter?.to, t.progress)
+            }
           }
         : null,
-      toDeck: activeTransition
-        ? {
-            name: activeTransition.to.name,
-            subtitle: getDisplaySubtitle(activeTransition.to),
-            weight: frame.mixWeights?.to ?? 1,
-            progress: frame.toProgress,
-            eqLow: curves?.eqLow ? evaluateCurve(curves.eqLow.to, progress) : null,
-            filter: curves?.filter ? evaluateCurve(curves.filter.to, progress) : null
-          }
-        : null,
-      upcomingSetlist
+      upcomingSetlist: cachedSetlist
     })
   })
 
   client.connect()
 
   return () => {
-    loop.stop()
+    stop()
     client.disconnect()
   }
 }

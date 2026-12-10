@@ -130,37 +130,31 @@ If you are building a custom overlay, widget, or integration, install `@spotiloc
 
 ```bash
 npm install @spotilocal/client
-# During the v1 beta:
-npm install @spotilocal/client@beta
 ```
 
 ```ts
-import {
-  createSpotilocalClient,
-  createPlaybackFrameLoop,
-  getArtworkUrl,
-  getDisplaySubtitle
-} from '@spotilocal/client'
+import { createSpotilocalClient, getArtworkUrl, getDisplaySubtitle } from '@spotilocal/client'
 
-const client = createSpotilocalClient({ port: 24872 })
-
-// React to live playback snapshots (switches immediately at transition start)
-client.subscribe((state) => {
-  console.log('Playing:', state.isPlaying, 'Track:', state.current?.name)
-})
+const client = createSpotilocalClient()
 
 // 60fps requestAnimationFrame loop in browsers (or pass `{ intervalMs: 250 }` in Node.js).
-// Sleeps at 0% CPU when paused and switches `frame.displayedItem` at transition handoff.
-const loop = createPlaybackFrameLoop(client, (frame) => {
-  const item = frame.displayedItem
-  console.log(
-    item?.name,
-    getDisplaySubtitle(item),
-    getArtworkUrl(item, 'large'),
-    frame.progress,
-    frame.transitionPhase,
-    frame.mixWeights
-  )
+// Sleeps at 0% CPU when paused or disconnected.
+client.onFrame((frame) => {
+  if (!frame.isPlaying) return
+
+  if (frame.transition) {
+    console.log(
+      `${frame.transition.from.name} -> ${frame.transition.to.name}`,
+      `${Math.round(frame.transition.progress * 100)}%`
+    )
+  } else if (frame.item) {
+    console.log(
+      frame.item.name,
+      getDisplaySubtitle(frame.item),
+      getArtworkUrl(frame.item, 'large'),
+      `${Math.round(frame.progress * 100)}%`
+    )
+  }
 })
 
 client.connect()

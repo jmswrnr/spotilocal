@@ -4,27 +4,16 @@ import {
   SPOTILOCAL_SCHEMA_VERSION,
   SpotilocalClientError,
   applySpotilocalPatch,
-  createPlaybackFrameLoop,
   createSpotilocalClient,
   evaluateCurve,
   fetchSpotilocalHealth,
   fetchSpotilocalState,
-  formatArtists,
   getArtworkUrl,
   getDisplaySubtitle,
-  getDisplayedItem,
+  getPlaybackFrame,
   getPositionMs,
   getProgress,
-  getQueueTimeline,
   getSpotifyUrl,
-  getTimeUntilTransitionMs,
-  getTransitionDeckPositionMs,
-  getTransitionDeckProgress,
-  getTransitionElapsedMs,
-  getTransitionMixWeights,
-  getTransitionPhase,
-  getTransitionProgress,
-  isTransitioning,
   parseSpotilocalMessage,
   type SpotilocalCurrent,
   type SpotilocalState,
@@ -116,8 +105,7 @@ describe('artwork, subtitle, and URL helpers', () => {
     expect(getArtworkUrl(null, 'large')).toBeNull()
   })
 
-  it('formats artists and subtitles across current variants', () => {
-    expect(formatArtists([{ name: 'Artist A' }, 'Artist B', null])).toBe('Artist A, Artist B')
+  it('formats subtitles across current variants', () => {
     expect(getDisplaySubtitle(makeTrackState().current)).toBe('Rick Astley')
     expect(
       getDisplaySubtitle({
@@ -287,7 +275,7 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
     expect(evaluateCurve(null, 0.5)).toBeNull()
   })
 
-  it('computes upcoming countdowns, active progress, deck timing, mix weights, and display switches', () => {
+  it('computes upcoming countdowns, active transition decks, switchAt, and paused freeze via getPlaybackFrame', () => {
     const base = makeTrackState({
       positionMs: 220_000,
       durationMs: 227_120,
@@ -317,17 +305,20 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
       }
     })
 
-    expect(isTransitioning(upcoming, 1_002_000)).toBe(false)
-    expect(getTransitionProgress(upcoming, 1_002_000)).toBeNull()
-    expect(getTransitionPhase(upcoming, 1_002_000)).toBe('upcoming')
-    expect(getTimeUntilTransitionMs(upcoming, 1_002_000)).toBe(5_120)
+    expect(getPlaybackFrame(upcoming, 1_002_000).transition).toBeNull()
+    expect(
+      upcoming.transition?.status === 'upcoming'
+        ? upcoming.transition.startsAtMs - getPositionMs(upcoming, 1_002_000)
+        : null
+    ).toBe(5_120)
 
     const active = makeTrackState({
       isPlaying: true,
       lastUpdatedAt: 2_000_000,
-      positionMs: 227_120,
-      durationMs: 242_120,
-      playbackSpeed: 1,
+      positionMs: 21_330,
+      durationMs: 280_890,
+      playbackSpeed: 0.948,
+      current: trackB,
       transition: {
         status: 'active',
         kind: 'mix',
@@ -342,32 +333,37 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
       }
     })
 
-    // 3s in (before handoff)
-    expect(isTransitioning(active, 2_003_000)).toBe(true)
-    expect(getTransitionElapsedMs(active, 2_003_000)).toBe(3_000)
-    expect(getTransitionProgress(active, 2_003_000)).toBeCloseTo(0.2)
-    expect(getTransitionPhase(active, 2_003_000)).toBe('incoming')
-    expect(getTransitionDeckPositionMs(active, 'from', 2_003_000)).toBe(230_120)
-    expect(getTransitionDeckPositionMs(active, 'to', 2_003_000)).toBeCloseTo(21_330 + 3_000 * 0.948)
-    expect(getTransitionDeckProgress(active, 'from', 2_003_000)).toBeCloseTo(230_120 / 242_120)
-    expect(getDisplayedItem(active, { switchAt: 'handoff' }, 2_003_000)?.uri).toBe(
+    // 3s in (progress = 0.2): default switchAt=0 matches state.current (trackB)
+    const earlyDefault = getPlaybackFrame(active, 2_003_000)
+    expect(earlyDefault.item?.uri).toBe(trackB.uri)
+    expect(earlyDefault.positionMs).toBeCloseTo(21_330 + 3_000 * 0.948)
+    expect(earlyDefault.transition).not.toBeNull()
+    expect(earlyDefault.transition!.elapsedMs).toBe(3_000)
+    expect(earlyDefault.transition!.progress).toBeCloseTo(0.2)
+    expect(earlyDefault.transition!.handoffProgress).toBeCloseTo(0.5)
+    expect(earlyDefault.transition!.fromPositionMs).toBe(230_120)
+    expect(earlyDefault.transition!.toPositionMs).toBeCloseTo(21_330 + 3_000 * 0.948)
+    expect(earlyDefault.transition!.fromProgress).toBeCloseTo(230_120 / 242_120)
+
+    // With switchAt: 0.5, holds Track A until 50% progress
+    const earlyHold = getPlaybackFrame(active, { switchAt: 0.5, now: 2_003_000 })
+    expect(earlyHold.item?.uri).toBe(base.current!.uri)
+    expect(earlyHold.positionMs).toBe(230_120)
+    expect(earlyHold.durationMs).toBe(242_120)
+    expect(earlyHold.progress).toBeCloseTo(230_120 / 242_120)
+    expect(getPlaybackFrame(active, { switchAt: 0.15, now: 2_003_000 }).item?.uri).toBe(trackB.uri)
+
+    // 7.5s in (progress = 0.5): switches to Track B for switchAt: 0.5, still holds Track A for switchAt: 1
+    expect(getPlaybackFrame(active, { switchAt: 0.5, now: 2_007_500 }).item?.uri).toBe(trackB.uri)
+    expect(getPlaybackFrame(active, { switchAt: 1, now: 2_007_500 }).item?.uri).toBe(
       base.current!.uri
     )
-    expect(getDisplayedItem(active, { switchAt: 'start' }, 2_003_000)?.uri).toBe(trackB.uri)
-    expect(getDisplayedItem(active, { switchAt: 0.15 }, 2_003_000)?.uri).toBe(trackB.uri)
-
-    // 7.5s in (at handoff)
-    expect(getTransitionPhase(active, 2_007_500)).toBe('outgoing')
-    const midWeights = getTransitionMixWeights(active, 2_007_500)
-    expect(midWeights?.from).toBeCloseTo(0.5)
-    expect(midWeights?.to).toBeCloseTo(0.5)
-    expect(getDisplayedItem(active, { switchAt: 'handoff' }, 2_007_500)?.uri).toBe(trackB.uri)
-    expect(getDisplayedItem(active, { switchAt: 'end' }, 2_007_500)?.uri).toBe(base.current!.uri)
 
     // Paused mid-fade freezes progress
     const paused = { ...active, isPlaying: false }
-    expect(getTransitionElapsedMs(paused, 2_999_000)).toBe(0)
-    expect(getTransitionProgress(paused, 2_999_000)).toBe(0)
+    const pausedFrame = getPlaybackFrame(paused, 2_999_000)
+    expect(pausedFrame.transition!.elapsedMs).toBe(0)
+    expect(pausedFrame.transition!.progress).toBe(0)
   })
 
   it('parses and applies shallow WS patch messages while preserving unchanged references', () => {
@@ -445,107 +441,15 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
     expect(client.getState()?.queue).toBe(beforePatch?.queue)
     expect(client.getState()?.current).toBe(beforePatch?.current)
 
-    // createPlaybackFrameLoop emits synchronously on wake and stops cleanly
+    // client.onFrame emits synchronously when a live snapshot is present and stops cleanly
     const frames: number[] = []
-    const loop = createPlaybackFrameLoop(client, (frame) => frames.push(frame.positionMs))
+    const stop = client.onFrame((frame) => frames.push(frame.positionMs))
     expect(frames).toEqual([77_000])
-    loop.stop()
+    stop()
+    client.disconnect()
   })
 
-  it('projects current, active/upcoming transitions, and queued transitionIn into a timeline', () => {
-    const queueB = {
-      type: 'track' as const,
-      uri: trackB.uri,
-      name: trackB.name,
-      isLocal: false,
-      isExplicit: null,
-      canvas: null,
-      images: null,
-      album: trackB.album,
-      artists: trackB.artists,
-      transitionIn: {
-        kind: 'mix' as const,
-        startsAtMs: 227_120,
-        durationMs: 15_000,
-        handoffMs: 7_500
-      }
-    }
-    const queueC = {
-      ...queueB,
-      uri: 'spotify:track:trackC',
-      name: 'Track C',
-      transitionIn: {
-        kind: 'mix' as const,
-        startsAtMs: 280_890,
-        durationMs: 7_110,
-        handoffMs: 3_555
-      }
-    }
-
-    const upcomingState = makeTrackState({
-      queue: [queueB, queueC],
-      transition: {
-        status: 'upcoming',
-        kind: 'mix',
-        startsAtMs: 227_120,
-        durationMs: 15_000,
-        handoffMs: 7_500,
-        from: makeTrackState().current!,
-        to: {
-          type: 'track',
-          uri: trackB.uri,
-          name: trackB.name,
-          isLocal: false,
-          isExplicit: null,
-          canvas: null,
-          images: null,
-          album: trackB.album,
-          artists: trackB.artists
-        },
-        curves: null
-      }
-    })
-
-    const beforeMix = getQueueTimeline(upcomingState)
-    expect(
-      beforeMix.map((e) => (e.kind === 'item' ? `${e.role}:${e.item.name}` : `t:${e.status}`))
-    ).toEqual([
-      'current:Never Gonna Give You Up',
-      't:upcoming',
-      'queue:Track B',
-      't:queued',
-      'queue:Track C'
-    ])
-
-    const activeState = makeTrackState({
-      current: trackB,
-      queue: [queueC],
-      transition: {
-        status: 'active',
-        kind: 'mix',
-        elapsedMs: 3_000,
-        durationMs: 15_000,
-        handoffMs: 7_500,
-        from: makeTrackState().current!,
-        to: trackB,
-        fromTiming: { positionMs: 230_120, durationMs: 242_120, playbackSpeed: 1 },
-        toTiming: { positionMs: 24_174, durationMs: 280_890, playbackSpeed: 0.948 },
-        curves: null
-      }
-    })
-
-    const duringMix = getQueueTimeline(activeState)
-    expect(
-      duringMix.map((e) => (e.kind === 'item' ? `${e.role}:${e.item.name}` : `t:${e.status}`))
-    ).toEqual(['t:active', 'current:Track B', 't:queued', 'queue:Track C'])
-
-    const withoutActive = getQueueTimeline(activeState, { includeActiveTransition: false })
-    expect(
-      withoutActive.map((e) => (e.kind === 'item' ? `${e.role}:${e.item.name}` : `t:${e.status}`))
-    ).toEqual(['current:Track B', 't:queued', 'queue:Track C'])
-  })
-
-  it('evaluates step discontinuities right-to-left and falls back to smooth cosine weights on Spotify Blend curves', () => {
+  it('evaluates step discontinuities right-to-left in evaluateCurve', () => {
     const stepUp = [
       { x: 0, y: 0 },
       { x: 0.4, y: 0 },
@@ -564,44 +468,6 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
         0
       )
     ).toBe(1)
-
-    const blendState = makeTrackState({
-      isPlaying: true,
-      lastUpdatedAt: 10_000,
-      transition: {
-        status: 'active',
-        kind: 'mix',
-        elapsedMs: 0,
-        durationMs: 15_000,
-        handoffMs: 7_500,
-        from: makeTrackState().current!,
-        to: trackB,
-        fromTiming: { positionMs: 227_120, durationMs: 242_120, playbackSpeed: 1 },
-        toTiming: { positionMs: 21_330, durationMs: 280_890, playbackSpeed: 0.948 },
-        curves: {
-          volume: {
-            from: [
-              { x: 0, y: 1 },
-              { x: 0.9998, y: 1 },
-              { x: 0.9998, y: 0 },
-              { x: 1, y: 0 }
-            ],
-            to: [
-              { x: 0, y: 0 },
-              { x: 0.0003, y: 0 },
-              { x: 0.0003, y: 1 },
-              { x: 1, y: 1 }
-            ]
-          },
-          eqLow: null,
-          filter: null
-        }
-      }
-    })
-    // Blend curves are flat (1.0) across the interior -> smooth raised-cosine fallback (0.5 / 0.5 at midpoint)
-    const mid = getTransitionMixWeights(blendState, 17_500)
-    expect(mid?.from).toBeCloseTo(0.5, 4)
-    expect(mid?.to).toBeCloseTo(0.5, 4)
   })
 
   it('supports getDisplaySubtitle on SpotilocalQueueItem/HistoryItem episodes and chapters', () => {
@@ -764,7 +630,7 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
       expect(sockets).toHaveLength(2)
       clientB.disconnect()
 
-      // 3. createPlaybackFrameLoop isolates throwing onFrame, avoids duplicate rAF on re-entrant wake, and deduplicates stop()
+      // 3. client.onFrame isolates throwing callbacks, avoids duplicate rAF, and skips rAF when lastUpdatedAt is null
       let nextRafId = 1
       const rafCallbacks = new Map<number, () => void>()
       globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
@@ -776,35 +642,43 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
         rafCallbacks.delete(id)
       }) as typeof cancelAnimationFrame
 
-      const unsubscribeSpy = vi.fn()
-      const state = makeTrackState({ isPlaying: true })
+      sockets.length = 0
+      const clientC = createSpotilocalClient({ WebSocket: FakeWS, reconnect: false })
       let frameCount = 0
-      const loop = createPlaybackFrameLoop(
-        {
-          getState: () => state,
-          subscribe: () => unsubscribeSpy
-        },
-        () => {
-          frameCount += 1
-          if (frameCount === 1) {
-            throw new Error('transient consumer error')
-          }
-          if (frameCount === 2) {
-            loop.wake()
-          }
+      const stopC = clientC.onFrame(() => {
+        frameCount += 1
+        if (frameCount === 1) {
+          throw new Error('transient consumer error')
         }
-      )
+      })
+      clientC.connect()
+      sockets[0].emit('open')
+      sockets[0].emit('message', {
+        data: JSON.stringify({
+          command: 'state',
+          value: makeTrackState({ isPlaying: true, lastUpdatedAt: 1000 })
+        })
+      })
       expect(frameCount).toBe(1)
       expect(rafCallbacks.size).toBe(1)
       const [firstId, firstCb] = [...rafCallbacks.entries()][0]
       rafCallbacks.delete(firstId)
       firstCb()
-      // Frame 2 called wake() -> ran frame 3 synchronously; only ONE rAF must remain scheduled
-      expect(frameCount).toBe(3)
+      expect(frameCount).toBe(2)
       expect(rafCallbacks.size).toBe(1)
-      loop.stop()
-      loop.stop()
-      expect(unsubscribeSpy).toHaveBeenCalledTimes(1)
+
+      // When lastUpdatedAt is null, progress cannot advance -> must NOT schedule rAF
+      sockets[0].emit('message', {
+        data: JSON.stringify({
+          command: 'patch',
+          value: { lastUpdatedAt: null }
+        })
+      })
+      expect(frameCount).toBe(3)
+      expect(rafCallbacks.size).toBe(0)
+      stopC()
+      stopC()
+      clientC.disconnect()
 
       // 4. evaluateCurve (+Infinity, unsorted points) & NaN transition guards
       expect(
@@ -825,26 +699,28 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
           Number.POSITIVE_INFINITY
         )
       ).toBe(1)
-      expect(
-        getTransitionElapsedMs(
-          makeTrackState({
-            transition: {
-              status: 'active',
-              kind: 'crossfade',
-              elapsedMs: 100,
-              durationMs: Number.NaN,
-              handoffMs: Number.NaN,
-              from: makeTrackState().current!,
-              to: trackB,
-              fromTiming: { positionMs: 0, durationMs: 1000, playbackSpeed: 1 },
-              toTiming: { positionMs: 0, durationMs: 1000, playbackSpeed: 1 },
-              curves: null
-            }
-          }),
-          Number.NaN
-        )
-      ).toBeNull()
-      const nanHandoffWeights = getTransitionMixWeights(
+      const nanDurationFrame = getPlaybackFrame(
+        makeTrackState({
+          current: makeTrackState().current!,
+          transition: {
+            status: 'active',
+            kind: 'crossfade',
+            elapsedMs: 100,
+            durationMs: Number.NaN,
+            handoffMs: Number.NaN,
+            from: makeTrackState().current!,
+            to: trackB,
+            fromTiming: { positionMs: 0, durationMs: 1000, playbackSpeed: 1 },
+            toTiming: { positionMs: 0, durationMs: 1000, playbackSpeed: 1 },
+            curves: null
+          }
+        }),
+        Number.NaN
+      )
+      expect(nanDurationFrame.transition).toBeNull()
+      expect(nanDurationFrame.item?.uri).toBe(makeTrackState().current!.uri)
+
+      const nanHandoffFrame = getPlaybackFrame(
         makeTrackState({
           lastUpdatedAt: 1000,
           transition: {
@@ -862,9 +738,9 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
         }),
         Number.NaN
       )
-      expect(nanHandoffWeights).not.toBeNull()
-      expect(Number.isFinite(nanHandoffWeights!.from)).toBe(true)
-      expect(Number.isFinite(nanHandoffWeights!.to)).toBe(true)
+      expect(nanHandoffFrame.transition).not.toBeNull()
+      expect(nanHandoffFrame.transition!.handoffMs).toBe(500)
+      expect(nanHandoffFrame.transition!.handoffProgress).toBe(0.5)
     } finally {
       globalThis.requestAnimationFrame = origRaf
       globalThis.cancelAnimationFrame = origCancelRaf
@@ -941,7 +817,7 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
     client.disconnect()
   })
 
-  it('supports displayedItem handoff, Node intervalMs polling, rAF-less single emission, and post-stop wake guard in createPlaybackFrameLoop', () => {
+  it('supports configurable switchAt, Node intervalMs polling, and rAF-less single emission in client.onFrame', () => {
     vi.useFakeTimers()
     const origRaf = globalThis.requestAnimationFrame
     const origCancelRaf = globalThis.cancelAnimationFrame
@@ -952,7 +828,28 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
     try {
       vi.setSystemTime(1_000_000)
       const trackA = makeTrackState().current!
-      let state = makeTrackState({
+      const sockets: Array<{ emit: (type: string, arg?: unknown) => void }> = []
+      class NodeFakeSocket implements SpotilocalWebSocketLike {
+        readyState = 1
+        private listeners = new Map<string, Array<(arg?: unknown) => void>>()
+        constructor(_url: string) {
+          sockets.push(this)
+        }
+        close() {
+          this.readyState = 3
+        }
+        addEventListener(type: string, fn: (arg: never) => void) {
+          const list = this.listeners.get(type) ?? []
+          list.push(fn as (arg?: unknown) => void)
+          this.listeners.set(type, list)
+        }
+        emit(type: string, arg?: unknown) {
+          for (const fn of this.listeners.get(type) ?? []) fn(arg)
+        }
+      }
+
+      const client = createSpotilocalClient({ WebSocket: NodeFakeSocket, reconnect: false })
+      const transitionState = makeTrackState({
         isPlaying: true,
         lastUpdatedAt: 1_000_000,
         current: trackB,
@@ -970,48 +867,54 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
         }
       })
 
-      // 1. Without intervalMs in Node.js: emits once on start/wake, no continuous loop
+      // 1. Without intervalMs in Node.js: emits once on state arrival, no continuous loop
       const singleFrames: string[] = []
-      const singleLoop = createPlaybackFrameLoop(
-        () => state,
-        (frame) => {
-          singleFrames.push(frame.displayedItem?.uri ?? 'none')
-        }
-      )
-      expect(singleFrames).toEqual([trackA.uri])
-      vi.advanceTimersByTime(5000)
-      expect(singleFrames).toHaveLength(1)
-      singleLoop.stop()
-      singleLoop.wake()
-      expect(singleFrames).toHaveLength(1)
+      const stopSingle = client.onFrame((frame) => {
+        singleFrames.push(frame.item?.uri ?? 'none')
+      })
 
-      // 2. With intervalMs in Node.js: ticks periodically and switches displayedItem at handoffMs
-      vi.setSystemTime(1_000_000)
+      // 2. With intervalMs + switchAt: 0.5 in Node.js: ticks periodically and switches frame.item at 50%
       const intervalItems: Array<{ at: number; uri: string | null }> = []
-      const intervalLoop = createPlaybackFrameLoop(
-        () => state,
+      const stopInterval = client.onFrame(
         (frame) => {
-          intervalItems.push({ at: frame.now - 1_000_000, uri: frame.displayedItem?.uri ?? null })
+          intervalItems.push({ at: frame.now - 1_000_000, uri: frame.item?.uri ?? null })
         },
-        { intervalMs: 1000 }
+        { intervalMs: 1000, switchAt: 0.5 }
       )
+
+      client.connect()
+      sockets[0].emit('open')
+      sockets[0].emit('message', {
+        data: JSON.stringify({ command: 'state', value: transitionState })
+      })
+
+      // Default switchAt: 0 immediately matches state.current (trackB)
+      expect(singleFrames).toEqual([trackB.uri])
+      // switchAt: 0.5 starts on trackA
       expect(intervalItems[0]).toEqual({ at: 0, uri: trackA.uri })
 
       vi.advanceTimersByTime(1000)
+      expect(singleFrames).toHaveLength(1)
       expect(intervalItems[1]).toEqual({ at: 1000, uri: trackA.uri })
 
-      // At t=2000ms (handoffMs), displayedItem automatically flips to trackB
+      // At t=2000ms (progress = 0.5), switchAt: 0.5 flips to trackB
       vi.advanceTimersByTime(1000)
       expect(intervalItems[2]).toEqual({ at: 2000, uri: trackB.uri })
 
       // Pausing stops the interval loop at 0% CPU
-      state = makeTrackState({ isPlaying: false, lastUpdatedAt: 1_002_500 })
-      vi.advanceTimersByTime(1000)
+      sockets[0].emit('message', {
+        data: JSON.stringify({
+          command: 'patch',
+          value: { isPlaying: false, lastUpdatedAt: 1_002_500 }
+        })
+      })
       const countAfterPause = intervalItems.length
       vi.advanceTimersByTime(5000)
       expect(intervalItems.length).toBe(countAfterPause)
 
-      intervalLoop.stop()
+      stopSingle()
+      stopInterval()
+      client.disconnect()
     } finally {
       globalThis.requestAnimationFrame = origRaf
       globalThis.cancelAnimationFrame = origCancelRaf
@@ -1048,11 +951,17 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
 
     for (const mod of [esm, cjs]) {
       expect(typeof mod.createSpotilocalClient).toBe('function')
-      expect(typeof mod.createPlaybackFrameLoop).toBe('function')
+      expect(typeof mod.getPlaybackFrame).toBe('function')
+      expect(typeof mod.getPositionMs).toBe('function')
+      expect(typeof mod.getProgress).toBe('function')
+      expect(typeof mod.evaluateCurve).toBe('function')
+      expect(typeof mod.getArtworkUrl).toBe('function')
+      expect(typeof mod.getDisplaySubtitle).toBe('function')
+      expect(typeof mod.getSpotifyUrl).toBe('function')
+      expect(typeof mod.parseSpotilocalMessage).toBe('function')
+      expect(typeof mod.applySpotilocalPatch).toBe('function')
       expect(typeof mod.fetchSpotilocalHealth).toBe('function')
       expect(typeof mod.fetchSpotilocalState).toBe('function')
-      expect(typeof mod.getDisplayedItem).toBe('function')
-      expect(typeof mod.getQueueTimeline).toBe('function')
       expect(mod.SPOTILOCAL_SCHEMA_VERSION).toBe(2)
 
       const sockets: Array<{ emit: (type: string, event?: unknown) => void }> = []
@@ -1092,7 +1001,435 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
       expect(received).toHaveLength(2)
       expect(received[0].isPlaying).toBe(true)
       expect(received[1].isPlaying).toBe(false)
+      expect(client.getFrame()?.isPlaying).toBe(false)
+      expect(typeof client.onFrame).toBe('function')
       client.disconnect()
+    }
+  })
+
+  it('builds minimal, truthful playback frames with getPlaybackFrame for normal, upcoming, active, completed, and null states', () => {
+    expect(getPlaybackFrame(null)).toBeNull()
+    expect(getPlaybackFrame(undefined)).toBeNull()
+
+    const trackA = makeTrackState().current!
+
+    // Normal track playback (no transition)
+    const normalState = makeTrackState({
+      isPlaying: true,
+      positionMs: 25_000,
+      durationMs: 100_000,
+      lastUpdatedAt: 1_000
+    })
+    const normalFrame = getPlaybackFrame(normalState, 26_000)
+    expect(normalFrame.isPlaying).toBe(true)
+    expect(normalFrame.item?.uri).toBe(trackA.uri)
+    expect(normalFrame.durationMs).toBe(100_000)
+    expect(normalFrame.positionMs).toBe(50_000)
+    expect(normalFrame.progress).toBeCloseTo(0.5, 4)
+    expect(normalFrame.transition).toBeNull()
+
+    // Upcoming transition still has frame.transition === null
+    const upcomingState = makeTrackState({
+      ...normalState,
+      transition: {
+        status: 'upcoming',
+        kind: 'mix',
+        startsAtMs: 90_000,
+        durationMs: 10_000,
+        handoffMs: 5_000,
+        from: trackA,
+        to: {
+          type: 'track',
+          uri: trackB.uri,
+          name: trackB.name,
+          isLocal: false,
+          isExplicit: null,
+          canvas: null,
+          images: null,
+          album: trackB.album,
+          artists: trackB.artists
+        },
+        curves: null
+      }
+    })
+    const upcomingFrame = getPlaybackFrame(upcomingState, 26_000)
+    expect(upcomingFrame.transition).toBeNull()
+
+    // Active transition exposes linear progress, handoff, per-deck progress, and raw curves
+    const rawCurves = {
+      volume: {
+        from: [
+          { x: 0, y: 1 },
+          { x: 1, y: 0 }
+        ],
+        to: [
+          { x: 0, y: 0 },
+          { x: 1, y: 1 }
+        ]
+      },
+      eqLow: null,
+      filter: null
+    }
+    const activeState = makeTrackState({
+      isPlaying: true,
+      lastUpdatedAt: 10_000,
+      positionMs: 0,
+      durationMs: 200_000,
+      current: trackB,
+      transition: {
+        status: 'active',
+        kind: 'mix',
+        elapsedMs: 0,
+        durationMs: 10_000,
+        handoffMs: 6_000,
+        from: trackA,
+        to: trackB,
+        fromTiming: { positionMs: 170_000, durationMs: 180_000, playbackSpeed: 1 },
+        toTiming: { positionMs: 0, durationMs: 200_000, playbackSpeed: 1 },
+        curves: rawCurves
+      }
+    })
+
+    // Default switchAt: 0 matches state.current (Track B) 1:1
+    const earlyDefault = getPlaybackFrame(activeState, 12_500)
+    expect(earlyDefault.item?.uri).toBe(trackB.uri)
+    expect(earlyDefault.positionMs).toBe(2_500)
+    expect(earlyDefault.durationMs).toBe(200_000)
+    expect(earlyDefault.progress).toBeCloseTo(2_500 / 200_000, 4)
+    expect(earlyDefault.transition).not.toBeNull()
+    expect(earlyDefault.transition!.kind).toBe('mix')
+    expect(earlyDefault.transition!.from.uri).toBe(trackA.uri)
+    expect(earlyDefault.transition!.to.uri).toBe(trackB.uri)
+    expect(earlyDefault.transition!.elapsedMs).toBe(2_500)
+    expect(earlyDefault.transition!.durationMs).toBe(10_000)
+    expect(earlyDefault.transition!.handoffMs).toBe(6_000)
+    expect(earlyDefault.transition!.handoffProgress).toBeCloseTo(0.6, 4)
+    expect(earlyDefault.transition!.progress).toBeCloseTo(0.25, 4)
+    expect(earlyDefault.transition!.fromPositionMs).toBe(172_500)
+    expect(earlyDefault.transition!.fromProgress).toBeCloseTo(172_500 / 180_000, 4)
+    expect(earlyDefault.transition!.toPositionMs).toBe(2_500)
+    expect(earlyDefault.transition!.toProgress).toBeCloseTo(2_500 / 200_000, 4)
+    expect(earlyDefault.transition!.curves).toBe(rawCurves)
+    expect(
+      evaluateCurve(earlyDefault.transition!.curves?.volume?.to, earlyDefault.transition!.progress)
+    ).toBeCloseTo(0.25, 4)
+
+    // Configurable switchAt: 0.6 holds Track A (and its timing) until 60% progress, then switches to Track B
+    const earlyHold = getPlaybackFrame(activeState, { switchAt: 0.6, now: 12_500 })
+    expect(earlyHold.item?.uri).toBe(trackA.uri)
+    expect(earlyHold.positionMs).toBe(172_500)
+    expect(earlyHold.durationMs).toBe(180_000)
+    expect(earlyHold.progress).toBeCloseTo(172_500 / 180_000, 4)
+
+    const switchedFrame = getPlaybackFrame(activeState, { switchAt: 0.6, now: 16_000 })
+    expect(switchedFrame.item?.uri).toBe(trackB.uri)
+    expect(switchedFrame.positionMs).toBe(6_000)
+    expect(switchedFrame.durationMs).toBe(200_000)
+    expect(switchedFrame.progress).toBeCloseTo(6_000 / 200_000, 4)
+
+    // Non-finite switchAt falls back cleanly to 0
+    expect(getPlaybackFrame(activeState, { switchAt: Number.NaN, now: 12_500 }).item?.uri).toBe(
+      trackB.uri
+    )
+
+    // Once elapsed >= durationMs, frame.transition flips to null and frame.item is trackB even for switchAt: 1
+    const finishedFrame = getPlaybackFrame(activeState, { switchAt: 1, now: 20_000 })
+    expect(finishedFrame.transition).toBeNull()
+    expect(finishedFrame.item?.uri).toBe(trackB.uri)
+
+    // Overflow handoffMs clamps handoffProgress to 1
+    const overflowHandoffState = makeTrackState({
+      ...activeState,
+      transition: {
+        ...activeState.transition!,
+        handoffMs: 99_999
+      }
+    })
+    expect(getPlaybackFrame(overflowHandoffState, 12_500).transition!.handoffProgress).toBe(1)
+
+    // Invalid durationMs is clamped to 0 safely
+    const badDuration = makeTrackState({ durationMs: Number.NaN, positionMs: 500 })
+    const badFrame = getPlaybackFrame(badDuration, 1_000_000)
+    expect(badFrame.durationMs).toBe(0)
+    expect(badFrame.progress).toBe(0)
+  })
+
+  it('supports client.onFrame and client.getFrame with clean disconnect pause, reconnect resume, and re-entrant disconnect', () => {
+    vi.useFakeTimers()
+    const origRaf = globalThis.requestAnimationFrame
+    const origCancelRaf = globalThis.cancelAnimationFrame
+    ;(globalThis as unknown as { requestAnimationFrame?: unknown }).requestAnimationFrame =
+      undefined
+    ;(globalThis as unknown as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = undefined
+    try {
+      vi.setSystemTime(10_000)
+      const sockets: FakeSocket[] = []
+      class FakeSocket implements SpotilocalWebSocketLike {
+        readyState = 1
+        listeners = new Map<string, Array<(arg?: unknown) => void>>()
+        constructor(public url: string) {
+          sockets.push(this)
+        }
+        close() {
+          this.readyState = 3
+        }
+        addEventListener(type: string, fn: (arg: never) => void) {
+          const list = this.listeners.get(type) ?? []
+          list.push(fn as (arg?: unknown) => void)
+          this.listeners.set(type, list)
+        }
+        emit(type: string, arg?: unknown) {
+          for (const fn of this.listeners.get(type) ?? []) fn(arg)
+        }
+      }
+
+      const client = createSpotilocalClient({
+        WebSocket: FakeSocket,
+        reconnect: false
+      })
+      expect(client.getFrame()).toBeNull()
+
+      const renders: string[] = []
+      const stop = client.onFrame(
+        (frame) => {
+          if (frame.transition) {
+            renders.push(
+              `transition:${frame.transition.from.name}->${frame.transition.to.name}@${frame.transition.progress.toFixed(2)}`
+            )
+          } else if (frame.item) {
+            renders.push(`track:${frame.item.name}@${frame.progress.toFixed(2)}`)
+          }
+        },
+        { intervalMs: 1_000 }
+      )
+
+      // Before connect/state, nothing has been emitted
+      expect(renders).toEqual([])
+
+      client.connect()
+      sockets[0].emit('open')
+
+      // 1. Track A plays -> renders track progress
+      const trackA = makeTrackState().current!
+      sockets[0].emit('message', {
+        data: JSON.stringify({
+          command: 'state',
+          value: makeTrackState({
+            isPlaying: true,
+            positionMs: 10_000,
+            durationMs: 100_000,
+            lastUpdatedAt: 10_000
+          })
+        })
+      })
+      expect(renders).toEqual(['track:Never Gonna Give You Up@0.10'])
+      expect(client.getFrame(15_000)?.progress).toBeCloseTo(0.15, 4)
+
+      // 2. Patch switches into an active 4s transition -> renders transition, then finishes into Track B
+      vi.setSystemTime(11_000)
+      sockets[0].emit('message', {
+        data: JSON.stringify({
+          command: 'patch',
+          value: {
+            lastUpdatedAt: 11_000,
+            positionMs: 0,
+            durationMs: 200_000,
+            current: trackB,
+            transition: {
+              status: 'active',
+              kind: 'crossfade',
+              elapsedMs: 0,
+              durationMs: 2_000,
+              handoffMs: 1_000,
+              from: trackA,
+              to: trackB,
+              fromTiming: { positionMs: 98_000, durationMs: 100_000, playbackSpeed: 1 },
+              toTiming: { positionMs: 0, durationMs: 200_000, playbackSpeed: 1 },
+              curves: null
+            }
+          }
+        })
+      })
+      expect(renders.at(-1)).toBe('transition:Never Gonna Give You Up->Track B@0.00')
+
+      vi.advanceTimersByTime(1_000)
+      expect(renders.at(-1)).toBe('transition:Never Gonna Give You Up->Track B@0.50')
+
+      // At t = +2000ms (elapsed === durationMs), automatically exits transition into Track B
+      vi.advanceTimersByTime(1_000)
+      expect(renders.at(-1)).toBe('track:Track B@0.01')
+
+      // 3. disconnect() cancels active interval timer cleanly (zero ticks while disconnected)
+      const countBeforeDisconnect = renders.length
+      client.disconnect()
+      expect(client.getFrame()).toBeNull()
+      vi.advanceTimersByTime(10_000)
+      expect(renders.length).toBe(countBeforeDisconnect)
+
+      // subscribe() while disconnected waits for fresh live state by default, unless replayStale: true
+      const subDefault: number[] = []
+      const unsubDefault = client.subscribe((s) => subDefault.push(s.positionMs))
+      expect(subDefault).toEqual([])
+      unsubDefault()
+
+      const subStale: number[] = []
+      const unsubStale = client.subscribe((s) => subStale.push(s.positionMs), { replayStale: true })
+      expect(subStale).toEqual([0])
+      unsubStale()
+
+      // Registering a new onFrame while disconnected with stale cached state must NOT fire or tick
+      const lateRenders: number[] = []
+      const stopLate = client.onFrame((f) => lateRenders.push(f.positionMs), { intervalMs: 500 })
+      vi.advanceTimersByTime(2_000)
+      expect(lateRenders).toEqual([])
+      stopLate()
+
+      // 4. Reconnecting does NOT emit stale cached state while connecting, and resumes once fresh state arrives
+      client.connect()
+      const connectingRenders: number[] = []
+      const stopWhileConnecting = client.onFrame((f) => connectingRenders.push(f.positionMs), {
+        intervalMs: 500
+      })
+      vi.advanceTimersByTime(2_000)
+      expect(connectingRenders).toEqual([])
+      stopWhileConnecting()
+
+      sockets[1].emit('open')
+      sockets[1].emit('message', {
+        data: JSON.stringify({
+          command: 'state',
+          value: makeTrackState({
+            isPlaying: true,
+            positionMs: 50_000,
+            durationMs: 100_000,
+            lastUpdatedAt: Date.now()
+          })
+        })
+      })
+      expect(renders.length).toBe(countBeforeDisconnect + 1)
+
+      // 4b. Unexpected socket close cancels active interval timers immediately and clears getFrame()
+      const countBeforeSocketDrop = renders.length
+      sockets[1].emit('close')
+      expect(client.getFrame()).toBeNull()
+      vi.advanceTimersByTime(10_000)
+      expect(renders.length).toBe(countBeforeSocketDrop)
+
+      // Reconnect again for step 5
+      client.connect()
+      sockets[2].emit('open')
+      sockets[2].emit('message', {
+        data: JSON.stringify({
+          command: 'state',
+          value: makeTrackState({
+            isPlaying: true,
+            positionMs: 60_000,
+            durationMs: 100_000,
+            lastUpdatedAt: Date.now()
+          })
+        })
+      })
+
+      // 5. Re-entrant disconnect() inside onFrame callback must NOT schedule another timer
+      let reentrantTicks = 0
+      const stopReentrant = client.onFrame(
+        () => {
+          reentrantTicks += 1
+          client.disconnect()
+        },
+        { intervalMs: 250 }
+      )
+      expect(reentrantTicks).toBe(1)
+      vi.advanceTimersByTime(2_000)
+      expect(reentrantTicks).toBe(1)
+      stopReentrant()
+
+      // 6. Calling unsubscribe stops permanently even across future reconnects
+      stop()
+      const countAfterStop = renders.length
+      client.connect()
+      sockets[3].emit('open')
+      sockets[3].emit('message', {
+        data: JSON.stringify({ command: 'state', value: makeTrackState() })
+      })
+      expect(renders.length).toBe(countAfterStop)
+      client.disconnect()
+    } finally {
+      globalThis.requestAnimationFrame = origRaf
+      globalThis.cancelAnimationFrame = origCancelRaf
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels browser requestAnimationFrame loops in client.onFrame on socket close and reconnects cleanly', () => {
+    const origRaf = globalThis.requestAnimationFrame
+    const origCancelRaf = globalThis.cancelAnimationFrame
+    let nextRafId = 1
+    const pendingRafs = new Map<number, () => void>()
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      const id = nextRafId++
+      pendingRafs.set(id, () => cb(0))
+      return id
+    }) as typeof requestAnimationFrame
+    globalThis.cancelAnimationFrame = ((id: number) => {
+      pendingRafs.delete(id)
+    }) as typeof cancelAnimationFrame
+
+    try {
+      const sockets: Array<{ emit: (type: string, arg?: unknown) => void }> = []
+      class FakeRafSocket implements SpotilocalWebSocketLike {
+        readyState = 1
+        private listeners = new Map<string, Array<(arg?: unknown) => void>>()
+        constructor(_url: string) {
+          sockets.push(this)
+        }
+        close() {
+          this.readyState = 3
+        }
+        addEventListener(type: string, fn: (arg: never) => void) {
+          const list = this.listeners.get(type) ?? []
+          list.push(fn as (arg?: unknown) => void)
+          this.listeners.set(type, list)
+        }
+        emit(type: string, arg?: unknown) {
+          for (const fn of this.listeners.get(type) ?? []) fn(arg)
+        }
+      }
+
+      const client = createSpotilocalClient({ WebSocket: FakeRafSocket, reconnect: false })
+      let frames = 0
+      const stop = client.onFrame(() => {
+        frames += 1
+      })
+
+      client.connect()
+      sockets[0].emit('open')
+      sockets[0].emit('message', {
+        data: JSON.stringify({ command: 'state', value: makeTrackState({ isPlaying: true }) })
+      })
+      expect(frames).toBe(1)
+      expect(pendingRafs.size).toBe(1)
+
+      // Unexpected socket drop cancels the queued rAF immediately
+      sockets[0].emit('close')
+      expect(pendingRafs.size).toBe(0)
+
+      // Reconnecting does not schedule rAF until fresh snapshot arrives
+      client.connect()
+      expect(pendingRafs.size).toBe(0)
+      sockets[1].emit('open')
+      sockets[1].emit('message', {
+        data: JSON.stringify({ command: 'state', value: makeTrackState({ isPlaying: true }) })
+      })
+      expect(frames).toBe(2)
+      expect(pendingRafs.size).toBe(1)
+
+      stop()
+      expect(pendingRafs.size).toBe(0)
+      client.disconnect()
+    } finally {
+      globalThis.requestAnimationFrame = origRaf
+      globalThis.cancelAnimationFrame = origCancelRaf
     }
   })
 })

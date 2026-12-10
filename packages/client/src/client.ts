@@ -1,4 +1,10 @@
-import { applySpotilocalPatch, parseSpotilocalMessage } from './helpers.js'
+import {
+  applySpotilocalPatch,
+  getPlaybackFrame,
+  parseSpotilocalMessage,
+  type SpotilocalPlaybackFrame,
+  type SpotilocalPlaybackFrameOptions
+} from './helpers.js'
 import {
   SPOTILOCAL_DEFAULT_PORT,
   SPOTILOCAL_SCHEMA_VERSION,
@@ -62,14 +68,167 @@ export interface SpotilocalClientOptions {
   onError?: (error: SpotilocalClientError) => void
 }
 
+export interface SpotilocalSubscribeOptions {
+  /**
+   * When `true`, immediately invokes the listener with the last cached state even
+   * while disconnected. Defaults to `false` (waits for a fresh live snapshot when disconnected;
+   * always replays immediately when connected with a live snapshot).
+   */
+  replayStale?: boolean
+}
+
+export interface SpotilocalOnFrameOptions {
+  /**
+   * Fixed polling interval in ms (e.g. `250` for Node.js scripts or hardware controllers
+   * where `requestAnimationFrame` is unavailable). When omitted, uses `requestAnimationFrame`
+   * in browsers and emits only on state changes in non-browser runtimes.
+   */
+  intervalMs?: number
+  /**
+   * Normalized `[0, 1]` point during an active transition at which `frame.item` and
+   * `frame.progress` switch from `from` to `to` (defaults to `0`, matching `state.current` 1:1).
+   */
+  switchAt?: number
+}
+
 export interface SpotilocalClient {
   connect(): void
   disconnect(): void
+  /** Latest received `SpotilocalState` snapshot (retains last cached state across disconnects), or `null`. */
   getState(): SpotilocalState | null
+  /**
+   * Compute a live playback frame (`item`, `progress`, `transition`, etc.) from the active live
+   * snapshot, or `null` when disconnected or before the first snapshot arrives.
+   */
+  getFrame(nowOrOptions?: number | SpotilocalPlaybackFrameOptions): SpotilocalPlaybackFrame | null
   getStatus(): SpotilocalConnectionStatus
-  subscribe(listener: (state: SpotilocalState) => void): () => void
+  /**
+   * Subscribe to discrete `SpotilocalState` updates. Replays immediately when connected with a
+   * live snapshot; pass `{ replayStale: true }` to also replay cached state while disconnected.
+   */
+  subscribe(
+    listener: (state: SpotilocalState) => void,
+    options?: SpotilocalSubscribeOptions
+  ): () => void
+  /**
+   * Subscribe to live playback frames (`item`, `progress`, `transition`).
+   * Runs at 60fps via `requestAnimationFrame` in browsers (or every `options.intervalMs` ms in Node.js),
+   * sleeps at 0% CPU when paused or disconnected, and returns an unsubscribe function.
+   */
+  onFrame(
+    listener: (frame: SpotilocalPlaybackFrame, state: SpotilocalState) => void,
+    options?: SpotilocalOnFrameOptions
+  ): () => void
   onStatusChange(listener: (status: SpotilocalConnectionStatus) => void): () => void
   onError(listener: (error: SpotilocalClientError) => void): () => void
+}
+
+interface InternalFrameLoop {
+  wake(): void
+  stop(): void
+}
+
+const createInternalFrameLoop = (
+  getState: () => SpotilocalState | null,
+  subscribe: (listener: () => void) => () => void,
+  onFrame: (frame: SpotilocalPlaybackFrame, state: SpotilocalState) => void,
+  options?: SpotilocalOnFrameOptions
+): InternalFrameLoop => {
+  const intervalMs =
+    typeof options?.intervalMs === 'number' &&
+    Number.isFinite(options.intervalMs) &&
+    options.intervalMs > 0
+      ? options.intervalMs
+      : null
+  const switchAt = options?.switchAt
+  let rafId: number | null = null
+  let timerId: ReturnType<typeof setTimeout> | null = null
+  let stopped = false
+
+  const emitOnce = (): SpotilocalState | null => {
+    const state = getState()
+    if (!state) {
+      return null
+    }
+    const now = Date.now()
+    const frame =
+      switchAt !== undefined
+        ? getPlaybackFrame(state, { switchAt, now })
+        : getPlaybackFrame(state, now)
+    try {
+      onFrame(frame, state)
+    } catch {
+      // Isolate consumer frame callback exceptions so one faulty frame cannot kill the loop.
+    }
+    return getState()
+  }
+
+  const cancel = () => {
+    if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId)
+    }
+    rafId = null
+    if (timerId !== null) {
+      clearTimeout(timerId)
+      timerId = null
+    }
+  }
+
+  const scheduleNext = (state: SpotilocalState | null) => {
+    if (
+      stopped ||
+      rafId !== null ||
+      timerId !== null ||
+      !state?.isPlaying ||
+      typeof state.lastUpdatedAt !== 'number' ||
+      !Number.isFinite(state.lastUpdatedAt)
+    ) {
+      return
+    }
+    if (intervalMs !== null) {
+      timerId = setTimeout(tick, intervalMs)
+    } else if (typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(tick)
+    }
+  }
+
+  const tick = () => {
+    rafId = null
+    timerId = null
+    if (stopped) {
+      return
+    }
+    const state = emitOnce()
+    scheduleNext(state)
+  }
+
+  let hasWoken = false
+  const wake = () => {
+    if (stopped) {
+      return
+    }
+    hasWoken = true
+    cancel()
+    const state = emitOnce()
+    scheduleNext(state)
+  }
+
+  const unsubscribe = subscribe(wake)
+  if (!hasWoken) {
+    wake()
+  }
+
+  return {
+    wake,
+    stop: () => {
+      if (stopped) {
+        return
+      }
+      stopped = true
+      cancel()
+      unsubscribe()
+    }
+  }
 }
 
 const decodeMessageData = (data: unknown): string | unknown => {
@@ -109,17 +268,25 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
   const stateListeners = new Set<(state: SpotilocalState) => void>()
   const statusListeners = new Set<(status: SpotilocalConnectionStatus) => void>()
   const errorListeners = new Set<(error: SpotilocalClientError) => void>()
+  const frameLoops = new Set<InternalFrameLoop>()
 
   if (options.onState) stateListeners.add(options.onState)
   if (options.onStatusChange) statusListeners.add(options.onStatusChange)
   if (options.onError) errorListeners.add(options.onError)
 
   let currentState: SpotilocalState | null = null
+  let hasLiveSnapshot = false
   let status: SpotilocalConnectionStatus = 'disconnected'
   let socket: SpotilocalWebSocketLike | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let attempt = 0
   let shouldStayConnected = false
+
+  const pauseFrameLoops = () => {
+    for (const loop of [...frameLoops]) {
+      loop.wake()
+    }
+  }
 
   const notifyListeners = <T>(listeners: Set<(value: T) => void>, value: T) => {
     for (const listener of [...listeners]) {
@@ -200,7 +367,7 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
     }
 
     socket = ws
-    let receivedSnapshot = false
+    hasLiveSnapshot = false
 
     ws.addEventListener('open', () => {
       if (socket !== ws) return
@@ -221,11 +388,11 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
         return
       }
       if (result.message.command === 'state') {
-        receivedSnapshot = true
+        hasLiveSnapshot = true
         currentState = result.message.value
         emitState(currentState)
       } else if (result.message.command === 'patch') {
-        if (!receivedSnapshot || !currentState) {
+        if (!hasLiveSnapshot || !currentState) {
           emitError(
             new SpotilocalClientError(
               'invalid_message',
@@ -247,6 +414,8 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
     ws.addEventListener('close', () => {
       if (socket !== ws) return
       socket = null
+      hasLiveSnapshot = false
+      pauseFrameLoops()
       setStatus('disconnected')
       scheduleReconnect()
     })
@@ -263,8 +432,10 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
 
   const disconnect = () => {
     shouldStayConnected = false
+    hasLiveSnapshot = false
     clearReconnectTimer()
     attempt = 0
+    pauseFrameLoops()
     const active = socket
     socket = null
     if (active) {
@@ -281,10 +452,12 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
     connect,
     disconnect,
     getState: () => currentState,
+    getFrame: (nowOrOptions) =>
+      getPlaybackFrame(hasLiveSnapshot ? currentState : null, nowOrOptions),
     getStatus: () => status,
-    subscribe: (listener) => {
+    subscribe: (listener, subscribeOptions) => {
       stateListeners.add(listener)
-      if (currentState) {
+      if (currentState && (hasLiveSnapshot || subscribeOptions?.replayStale)) {
         try {
           listener(currentState)
         } catch {
@@ -293,6 +466,24 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
       }
       return () => {
         stateListeners.delete(listener)
+      }
+    },
+    onFrame: (listener, frameOptions) => {
+      const loop = createInternalFrameLoop(
+        () => (hasLiveSnapshot ? currentState : null),
+        (stateListener) => {
+          stateListeners.add(stateListener)
+          return () => {
+            stateListeners.delete(stateListener)
+          }
+        },
+        listener,
+        frameOptions
+      )
+      frameLoops.add(loop)
+      return () => {
+        frameLoops.delete(loop)
+        loop.stop()
       }
     },
     onStatusChange: (listener) => {

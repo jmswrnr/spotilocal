@@ -17,9 +17,6 @@
         padding: 12px;
       }
       .card {
-        display: flex;
-        align-items: center;
-        gap: 14px;
         width: 460px;
         padding: 12px;
         border-radius: 14px;
@@ -35,6 +32,18 @@
       .card.visible {
         opacity: 1;
         transform: translateY(0);
+      }
+      .stage {
+        position: relative;
+        height: 68px;
+        overflow: hidden;
+      }
+      .track {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        gap: 14px;
       }
       .cover {
         width: 68px;
@@ -72,20 +81,32 @@
       }
       .fill {
         height: 100%;
-        width: 0%;
+        width: 100%;
         background: #1ed760;
         transform-origin: left center;
+        transform: scaleX(0);
       }
     </style>
   </head>
   <body>
     <div id="card" class="card">
-      <img id="cover" class="cover" alt="" />
-      <div class="meta">
-        <div id="title" class="title"></div>
-        <div id="subtitle" class="subtitle"></div>
-        <div class="bar"><div id="fill" class="fill"></div></div>
+      <div class="stage">
+        <div id="slotA" class="track">
+          <img class="cover" alt="" />
+          <div class="meta">
+            <div class="title"></div>
+            <div class="subtitle"></div>
+          </div>
+        </div>
+        <div id="slotB" class="track" style="opacity: 0">
+          <img class="cover" alt="" />
+          <div class="meta">
+            <div class="title"></div>
+            <div class="subtitle"></div>
+          </div>
+        </div>
       </div>
+      <div class="bar"><div id="fill" class="fill"></div></div>
     </div>
 
     <script type="module">
@@ -93,7 +114,6 @@
       // or an ESM CDN such as `https://esm.sh/@spotilocal/client`.
       import {
         createSpotilocalClient,
-        createPlaybackFrameLoop,
         getArtworkUrl,
         getDisplaySubtitle
       } from '../packages/client/dist/index.js'
@@ -102,46 +122,93 @@
       const port = Number(params.get('port')) || 24872
 
       const card = document.getElementById('card')
-      const cover = document.getElementById('cover')
-      const title = document.getElementById('title')
-      const subtitle = document.getElementById('subtitle')
       const fill = document.getElementById('fill')
 
-      let lastRenderedUri = null
+      const createSlot = (el) => ({
+        el,
+        cover: el.querySelector('.cover'),
+        title: el.querySelector('.title'),
+        subtitle: el.querySelector('.subtitle'),
+        lastKey: null
+      })
+
+      const slotA = createSlot(document.getElementById('slotA'))
+      const slotB = createSlot(document.getElementById('slotB'))
+
+      function updateSlot(slot, item) {
+        const subtitle = getDisplaySubtitle(item)
+        const artUrl = getArtworkUrl(item, 'medium')
+        const key = `${item.uri ?? ''}|${item.name ?? ''}|${subtitle}|${artUrl ?? ''}`
+        if (key === slot.lastKey) return
+        slot.lastKey = key
+        slot.title.textContent = item.name ?? ''
+        slot.subtitle.textContent = subtitle
+        if (artUrl) {
+          slot.cover.src = artUrl
+          slot.cover.style.visibility = 'visible'
+        } else {
+          slot.cover.removeAttribute('src')
+          slot.cover.style.visibility = 'hidden'
+        }
+      }
+
+      function renderTrack(item, progress) {
+        card.classList.add('visible')
+        updateSlot(slotA, item)
+        slotA.el.style.opacity = '1'
+        slotA.el.style.transform = 'translateY(0px)'
+        slotB.el.style.opacity = '0'
+        fill.style.transform = `scaleX(${progress})`
+      }
+
+      // Apply your own easing curve to the linear 0..1 transition progress.
+      const easeInOut = (t) => t * t * (3 - 2 * t)
+
+      function renderTransition(from, to, progress) {
+        const t = easeInOut(progress)
+        card.classList.add('visible')
+        updateSlot(slotA, from)
+        updateSlot(slotB, to)
+        slotA.el.style.opacity = String(1 - t)
+        slotA.el.style.transform = `translateY(${(-10 * t).toFixed(2)}px)`
+        slotB.el.style.opacity = String(t)
+        slotB.el.style.transform = `translateY(${(10 * (1 - t)).toFixed(2)}px)`
+        fill.style.transform = `scaleX(${progress})`
+      }
 
       const client = createSpotilocalClient({ port })
 
-      // Drives 60fps progress updates and switches `frame.displayedItem` at transition handoff.
-      const loop = createPlaybackFrameLoop(client, (frame, state) => {
-        const item = frame.displayedItem
-        const shouldShow = Boolean(state.isPlaying && item && item.type !== 'ad')
-        card.classList.toggle('visible', shouldShow)
-        if (!shouldShow || !item) {
+      const stopStatus = client.onStatusChange((status) => {
+        if (status !== 'connected') {
+          card.classList.remove('visible')
+        }
+      })
+
+      // 60fps requestAnimationFrame loop (sleeps at 0% CPU when paused or disconnected).
+      const stop = client.onFrame((frame) => {
+        if (!frame.isPlaying) {
+          card.classList.remove('visible')
           return
         }
 
-        const itemKey = `${item.uri ?? item.name}|${item.name}`
-        if (itemKey !== lastRenderedUri) {
-          lastRenderedUri = itemKey
-          title.textContent = item.name
-          subtitle.textContent = getDisplaySubtitle(item)
-          const artUrl = getArtworkUrl(item, 'medium')
-          if (artUrl) {
-            cover.src = artUrl
-            cover.style.visibility = 'visible'
-          } else {
-            cover.removeAttribute('src')
-            cover.style.visibility = 'hidden'
-          }
+        if (frame.transition) {
+          renderTransition(
+            frame.transition.from,
+            frame.transition.to,
+            frame.transition.progress
+          )
+        } else if (frame.item && frame.item.type !== 'ad') {
+          renderTrack(frame.item, frame.progress)
+        } else {
+          card.classList.remove('visible')
         }
-
-        fill.style.width = `${(frame.progress * 100).toFixed(2)}%`
       })
 
       client.connect()
 
       window.addEventListener('beforeunload', () => {
-        loop.stop()
+        stop()
+        stopStatus()
         client.disconnect()
       })
     </script>
