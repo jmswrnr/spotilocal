@@ -267,17 +267,19 @@ const appendStateQueryParams = (baseUrl: string, options: SpotilocalStateQueryOp
   }
   if (options.queue === true) {
     params.push(['queue', 'true'])
-  } else if (typeof options.queue === 'number' && Number.isFinite(options.queue) && options.queue > 0) {
-    params.push(['queue', String(Math.min(20, Math.floor(options.queue)))])
+  } else if (typeof options.queue === 'number' && Number.isFinite(options.queue)) {
+    const count = Math.min(20, Math.floor(options.queue))
+    if (count >= 1) {
+      params.push(['queue', String(count)])
+    }
   }
   if (options.previous === true) {
     params.push(['previous', 'true'])
-  } else if (
-    typeof options.previous === 'number' &&
-    Number.isFinite(options.previous) &&
-    options.previous > 0
-  ) {
-    params.push(['previous', String(Math.min(20, Math.floor(options.previous)))])
+  } else if (typeof options.previous === 'number' && Number.isFinite(options.previous)) {
+    const count = Math.min(20, Math.floor(options.previous))
+    if (count >= 1) {
+      params.push(['previous', String(count)])
+    }
   }
   if (params.length === 0) {
     return baseUrl
@@ -569,6 +571,21 @@ const resolveBaseUrl = (options: SpotilocalHttpOptions = {}): string => {
   return `http://${formatUrlHost(host)}:${port}`
 }
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const parseJsonResponse = async (response: Response, endpoint: string): Promise<unknown> => {
+  try {
+    return await response.json()
+  } catch (cause) {
+    throw new SpotilocalClientError(
+      'invalid_message',
+      `Spotilocal ${endpoint} returned invalid JSON`,
+      cause
+    )
+  }
+}
+
 export const fetchSpotilocalHealth = async (
   options: SpotilocalHttpOptions = {}
 ): Promise<SpotilocalHealthResponse> => {
@@ -584,12 +601,25 @@ export const fetchSpotilocalHealth = async (
       response.status
     )
   }
-  return (await response.json()) as SpotilocalHealthResponse
+  const json = await parseJsonResponse(response, '/health')
+  if (
+    !isRecord(json) ||
+    json.ok !== true ||
+    typeof json.version !== 'string' ||
+    typeof json.schemaVersion !== 'number' ||
+    typeof json.isPlaying !== 'boolean' ||
+    (json.isLoggedIn !== null && typeof json.isLoggedIn !== 'boolean')
+  ) {
+    throw new SpotilocalClientError(
+      'invalid_message',
+      'Spotilocal /health returned an invalid health payload'
+    )
+  }
+  return json as unknown as SpotilocalHealthResponse
 }
 
 export interface SpotilocalFetchStateOptions
-  extends SpotilocalHttpOptions,
-    SpotilocalStateQueryOptions {}
+  extends SpotilocalHttpOptions, SpotilocalStateQueryOptions {}
 
 export const fetchSpotilocalState = async (
   options: SpotilocalFetchStateOptions = {}
@@ -607,8 +637,14 @@ export const fetchSpotilocalState = async (
       response.status
     )
   }
-  const json = (await response.json()) as Record<string, unknown>
-  if (json?.schemaVersion !== SPOTILOCAL_SCHEMA_VERSION) {
+  const json = await parseJsonResponse(response, '/api/state')
+  if (!isRecord(json)) {
+    throw new SpotilocalClientError(
+      'invalid_message',
+      'Spotilocal /api/state returned a non-object payload'
+    )
+  }
+  if (json.schemaVersion !== SPOTILOCAL_SCHEMA_VERSION) {
     throw new SpotilocalClientError(
       'incompatible_version',
       `Spotilocal returned incompatible schemaVersion (expected ${SPOTILOCAL_SCHEMA_VERSION})`

@@ -11,7 +11,7 @@ describe('sanitizeUserSettingsPatch', () => {
   it('accepts valid boolean, textFormat, and webWidgetPort values and rejects invalid/unknown keys', () => {
     const patch = sanitizeUserSettingsPatch({
       saveTextFiles: true,
-      saveJsonFile: 'yes',
+      enableHistory: 'yes',
       webWidgetPort: 24872,
       textFormat: '{artist} - {track}',
       unknownKey: 'injected',
@@ -50,9 +50,9 @@ describe('sanitizeUserSettingsPatch', () => {
       dev_windowedMode: true
     })
 
-    const protoPayload = JSON.parse('{"__proto__":{"polluted":true},"saveJsonFile":true}')
+    const protoPayload = JSON.parse('{"__proto__":{"polluted":true},"enableHistory":true}')
     const sanitized = sanitizeUserSettingsPatch(protoPayload)
-    expect(sanitized).toEqual({ saveJsonFile: true })
+    expect(sanitized).toEqual({ enableHistory: true })
     expect(({} as Record<string, unknown>).polluted).toBeUndefined()
   })
 

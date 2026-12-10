@@ -42,7 +42,6 @@ import { closeWebWidget, initWebWidget } from './web-widget'
 import { resetPlaybackState } from './spotify/resolver'
 import { SpotifyConnectionWatchdog } from './spotify/connection-watchdog'
 import { clearHistory, flushPendingHistoryWrite } from './spotify/file-exports/history'
-import { flushPendingRecentTracksSave } from './spotify/loaders/recent-tracks'
 import { sanitizeUserSettingsPatch } from './settings-sanitize'
 import {
   classifySpotifyLoginResponse,
@@ -657,7 +656,12 @@ if (!gotTheLock) {
       if (!isLoggingOut) {
         const loginClassification = classifySpotifyLoginResponse(details)
         if (loginClassification !== null) {
-          applicationStore.setState({ isLoggedIn: loginClassification })
+          const wasLoggedIn = applicationStore.getState().isLoggedIn
+          if (loginClassification === false && wasLoggedIn === true) {
+            resetPlaybackState()
+          } else if (wasLoggedIn !== loginClassification) {
+            applicationStore.setState({ isLoggedIn: loginClassification })
+          }
         }
       }
       callback({ cancel: false, responseHeaders: details.responseHeaders })
@@ -1023,8 +1027,8 @@ if (!gotTheLock) {
         }
         const historyEnabled = applicationStore.getState().userSettings.enableHistory
         const detail = historyEnabled
-          ? 'This will permanently erase all saved playback history in Spotilocal_History.{json,txt,csv} and clear cached recent tracks. This cannot be undone.'
-          : 'This will permanently delete Spotilocal_History.{json,txt,csv} and clear cached recent tracks from disk. This cannot be undone.'
+          ? 'This will permanently erase all saved playback history in Spotilocal_History.{json,txt,csv} and clear session recent tracks. This cannot be undone.'
+          : 'This will permanently delete Spotilocal_History.{json,txt,csv} from disk and clear session recent tracks. This cannot be undone.'
         const { response } = await dialog.showMessageBox({
           type: 'warning',
           title: 'Delete All History',
@@ -1095,11 +1099,7 @@ if (!gotTheLock) {
       if (!hasFlushedOnQuit) {
         hasFlushedOnQuit = true
         event.preventDefault()
-        const flushPromise = Promise.allSettled([
-          flushPendingHistoryWrite(),
-          flushPendingRecentTracksSave(),
-          closeWebWidget()
-        ])
+        const flushPromise = Promise.allSettled([flushPendingHistoryWrite(), closeWebWidget()])
         const timeoutPromise = new Promise<void>((resolve) => {
           setTimeout(resolve, 1_500).unref?.()
         })

@@ -37,7 +37,6 @@ const makeSettingsState = (
     saveTextFiles: true,
     textFormat: '{track} - {artist}',
     emptyFilesWhenPaused: true,
-    saveJsonFile: false,
     enableHistory: false,
     enableWebWidget: true,
     webWidgetPort: 24872,

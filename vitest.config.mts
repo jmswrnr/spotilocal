@@ -1,5 +1,5 @@
 import { defineConfig } from 'vitest/config'
-import { define, shared } from './electron.vite.config'
+import { define, shared } from './electron.vite.config.mts'
 
 export default defineConfig({
   test: {

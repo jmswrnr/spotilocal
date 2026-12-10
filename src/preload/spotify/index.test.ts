@@ -190,6 +190,53 @@ describe('spotify preload boundary helpers', () => {
     })
   })
 
+  it('preserves strict FIFO arrival order when an uncompressed frame arrives while a gzip frame is decompressing', async () => {
+    const ipc = { send: vi.fn() }
+    const first = {
+      cluster: {
+        active_device_id: 'dev-1',
+        player_state: { timestamp: '1000', is_paused: false }
+      }
+    }
+    const second = {
+      cluster: {
+        active_device_id: 'dev-2',
+        player_state: { timestamp: '2000', is_paused: true }
+      }
+    }
+    const firstFrame = JSON.stringify({
+      type: 'message',
+      headers: { 'Transfer-Encoding': 'gzip' },
+      payloads: [gzipSync(Buffer.from(JSON.stringify(first), 'utf-8')).toString('base64')]
+    })
+    const secondFrame = JSON.stringify({
+      type: 'message',
+      payloads: [JSON.stringify(second)]
+    })
+
+    // Fire gzip frame then uncompressed frame synchronously back-to-back.
+    handleDealerMessageData(firstFrame, ipc)
+    handleDealerMessageData(secondFrame, ipc)
+
+    await vi.waitFor(() => {
+      expect(ipc.send).toHaveBeenCalledTimes(2)
+    })
+    expect(ipc.send).toHaveBeenNthCalledWith(
+      1,
+      'spotify-player-state',
+      first.cluster.player_state,
+      first.cluster,
+      'ws'
+    )
+    expect(ipc.send).toHaveBeenNthCalledWith(
+      2,
+      'spotify-player-state',
+      second.cluster.player_state,
+      second.cluster,
+      'ws'
+    )
+  })
+
   it('validates Spotify player location strictly for preload origin gating', () => {
     expect(isSpotifyPlayerLocation('https://open.spotify.com/')).toBe(true)
     expect(isSpotifyPlayerLocation('https://open.spotify.com/collection/tracks')).toBe(true)

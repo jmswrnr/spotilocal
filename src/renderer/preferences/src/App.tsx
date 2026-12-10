@@ -226,7 +226,7 @@ const DeleteHistoryButton = () => (
   <button
     type="button"
     className="item action danger"
-    title="Permanently deletes all saved playback history and recent tracks"
+    title="Permanently deletes all saved playback history and clears session recent tracks"
     onClick={() => {
       window.electron.ipcRenderer.send('clear-history')
     }}
@@ -443,7 +443,6 @@ export const App = () => {
     emptyFilesWhenPaused,
     saveTextFiles,
     textFormat,
-    saveJsonFile,
     saveSmallImage,
     saveMediumImage,
     saveLargeImage,
@@ -469,7 +468,6 @@ export const App = () => {
       emptyFilesWhenPaused: state?.userSettings.emptyFilesWhenPaused,
       saveTextFiles: state?.userSettings.saveTextFiles,
       textFormat: state?.userSettings.textFormat,
-      saveJsonFile: state?.userSettings.saveJsonFile,
       saveSmallImage: state?.userSettings.saveSmallImage,
       saveMediumImage: state?.userSettings.saveMediumImage,
       saveLargeImage: state?.userSettings.saveLargeImage,
@@ -920,15 +918,6 @@ export const App = () => {
                 }
               />
               <div className="section-divider" role="separator" />
-              <ToggleRow
-                label="JSON state"
-                checked={saveJsonFile}
-                onToggle={() =>
-                  window.electron.ipcRenderer.send('set-user-settings', {
-                    saveJsonFile: !saveJsonFile
-                  })
-                }
-              />
               <ToggleRow
                 label="Track history"
                 checked={enableHistory}

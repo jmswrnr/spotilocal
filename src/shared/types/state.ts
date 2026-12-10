@@ -89,7 +89,6 @@ export type UserSettings = {
   emptyFilesWhenPaused: boolean
   saveTextFiles: boolean
   textFormat: string
-  saveJsonFile: boolean
   saveSmallImage: boolean
   saveMediumImage: boolean
   saveLargeImage: boolean
@@ -157,5 +156,4 @@ export interface ApplicationState extends RemoteApplicationState {
   // Raw upcoming queue entries from the last player_state. Kept so the
   // exposed `queue` and upcoming transitions can be resolved without a network round-trip.
   queueNextTracks?: ContextTrack[]
-  queuePrevTracks?: ContextTrack[]
 }

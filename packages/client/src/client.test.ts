@@ -17,8 +17,11 @@ import {
   parseSpotilocalMessage,
   type SpotilocalCurrent,
   type SpotilocalState,
+  type SpotilocalWebSocketConstructor,
   type SpotilocalWebSocketLike
 } from './index'
+
+type FakeWsListener = (...args: never[]) => void
 
 const makeTrackState = (overrides: Partial<SpotilocalState> = {}): SpotilocalState => ({
   schemaVersion: SPOTILOCAL_SCHEMA_VERSION,
@@ -159,7 +162,7 @@ describe('createSpotilocalClient', () => {
 
     class FakeSocket implements SpotilocalWebSocketLike {
       readyState = 0
-      listeners = new Map<string, Array<(arg?: any) => void>>()
+      listeners = new Map<string, FakeWsListener[]>()
       constructor(public url: string) {
         sockets.push(this)
       }
@@ -167,14 +170,14 @@ describe('createSpotilocalClient', () => {
         this.readyState = 3
         this.emit('close')
       }
-      addEventListener(type: string, listener: (arg?: any) => void) {
+      addEventListener(type: string, listener: FakeWsListener) {
         const list = this.listeners.get(type) ?? []
         list.push(listener)
         this.listeners.set(type, list)
       }
-      emit(type: string, arg?: any) {
+      emit(type: string, arg?: unknown) {
         for (const fn of this.listeners.get(type) ?? []) {
-          fn(arg)
+          ;(fn as (event?: unknown) => void)(arg)
         }
       }
     }
@@ -182,7 +185,7 @@ describe('createSpotilocalClient', () => {
     const states: SpotilocalState[] = []
     const errors: SpotilocalClientError[] = []
     const client = createSpotilocalClient({
-      WebSocket: FakeSocket as any,
+      WebSocket: FakeSocket as SpotilocalWebSocketConstructor,
       reconnect: false,
       onState: (s) => states.push(s),
       onError: (e) => errors.push(e)
@@ -232,10 +235,14 @@ describe('HTTP helpers', () => {
       return new Response(JSON.stringify(v2), { status: 200 })
     })
 
-    const health = await fetchSpotilocalHealth({ fetch: mockFetch as any })
+    const health = await fetchSpotilocalHealth({
+      fetch: mockFetch as unknown as typeof globalThis.fetch
+    })
     expect(health.schemaVersion).toBe(2)
 
-    const state = await fetchSpotilocalState({ fetch: mockFetch as any })
+    const state = await fetchSpotilocalState({
+      fetch: mockFetch as unknown as typeof globalThis.fetch
+    })
     expect(state.current?.name).toBe('Never Gonna Give You Up')
   })
 })
@@ -397,29 +404,31 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
     expect(merged.current).toBe(initial.current)
 
     // createSpotilocalClient merges patch messages transparently
-    const sockets: any[] = []
+    const sockets: FakeWS[] = []
     class FakeWS implements SpotilocalWebSocketLike {
       readyState = 1
-      listeners = new Map<string, Array<(arg?: any) => void>>()
+      listeners = new Map<string, FakeWsListener[]>()
       constructor(public url: string) {
         sockets.push(this)
       }
       close() {
         this.readyState = 3
       }
-      addEventListener(type: string, fn: (arg?: any) => void) {
+      addEventListener(type: string, fn: FakeWsListener) {
         const list = this.listeners.get(type) ?? []
         list.push(fn)
         this.listeners.set(type, list)
       }
-      emit(type: string, arg?: any) {
-        for (const fn of this.listeners.get(type) ?? []) fn(arg)
+      emit(type: string, arg?: unknown) {
+        for (const fn of this.listeners.get(type) ?? []) {
+          ;(fn as (event?: unknown) => void)(arg)
+        }
       }
     }
 
     const errors: SpotilocalClientError[] = []
     const client = createSpotilocalClient({
-      WebSocket: FakeWS as any,
+      WebSocket: FakeWS as SpotilocalWebSocketConstructor,
       reconnect: false,
       onError: (e) => errors.push(e)
     })
@@ -504,30 +513,32 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
   it('isolates throwing listeners, preserves reconnect backoff, decodes binary frames, and requires fresh snapshot after reconnect', () => {
     vi.useFakeTimers()
     try {
-      const sockets: any[] = []
+      const sockets: FakeWS[] = []
       class FakeWS implements SpotilocalWebSocketLike {
         readyState = 1
-        listeners = new Map<string, Array<(arg?: any) => void>>()
+        listeners = new Map<string, FakeWsListener[]>()
         constructor(public url: string) {
           sockets.push(this)
         }
         close() {
           this.readyState = 3
         }
-        addEventListener(type: string, fn: (arg?: any) => void) {
+        addEventListener(type: string, fn: FakeWsListener) {
           const list = this.listeners.get(type) ?? []
           list.push(fn)
           this.listeners.set(type, list)
         }
-        emit(type: string, arg?: any) {
-          for (const fn of this.listeners.get(type) ?? []) fn(arg)
+        emit(type: string, arg?: unknown) {
+          for (const fn of this.listeners.get(type) ?? []) {
+            ;(fn as (event?: unknown) => void)(arg)
+          }
         }
       }
 
       const received: number[] = []
       const errors: SpotilocalClientError[] = []
       const client = createSpotilocalClient({
-        WebSocket: FakeWS as any,
+        WebSocket: FakeWS as SpotilocalWebSocketConstructor,
         reconnect: true,
         reconnectMinDelayMs: 500,
         reconnectMaxDelayMs: 2000,
@@ -575,11 +586,11 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
     const origCancelRaf = globalThis.cancelAnimationFrame
     try {
       // 1. Re-entrant disconnect() inside onStatusChange('connecting') must not open a leaked socket
-      const sockets: Array<{ closed: boolean; emit: (type: string, arg?: any) => void }> = []
+      const sockets: Array<{ closed: boolean; emit: (type: string, arg?: unknown) => void }> = []
       class FakeWS implements SpotilocalWebSocketLike {
         readyState = 1
         closed = false
-        listeners = new Map<string, Array<(arg?: any) => void>>()
+        listeners = new Map<string, FakeWsListener[]>()
         constructor(public url: string) {
           sockets.push(this)
         }
@@ -587,18 +598,20 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
           this.closed = true
           this.readyState = 3
         }
-        addEventListener(type: string, fn: (arg?: any) => void) {
+        addEventListener(type: string, fn: FakeWsListener) {
           const list = this.listeners.get(type) ?? []
           list.push(fn)
           this.listeners.set(type, list)
         }
-        emit(type: string, arg?: any) {
-          for (const fn of this.listeners.get(type) ?? []) fn(arg)
+        emit(type: string, arg?: unknown) {
+          for (const fn of this.listeners.get(type) ?? []) {
+            ;(fn as (event?: unknown) => void)(arg)
+          }
         }
       }
 
       const clientA = createSpotilocalClient({
-        WebSocket: FakeWS as any,
+        WebSocket: FakeWS as SpotilocalWebSocketConstructor,
         reconnectMinDelayMs: 0,
         reconnectMaxDelayMs: Number.NaN,
         onStatusChange: (status) => {
@@ -614,7 +627,7 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
       // 2. Re-entrant connect() inside onStatusChange('disconnected') must not schedule a duplicate reconnect socket
       let reconnectedOnce = false
       const clientB = createSpotilocalClient({
-        WebSocket: FakeWS as any,
+        WebSocket: FakeWS as SpotilocalWebSocketConstructor,
         reconnect: true,
         reconnectMinDelayMs: 100,
         onStatusChange: (status) => {
@@ -1128,7 +1141,10 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
     expect(earlyDefault.transition!.curves).toBe(rawCurves)
     expect(earlyDefault.transition!.effects).toBe(rawEffects)
     expect(
-      evaluateCurve(earlyDefault.transition!.effects?.roll?.timeMs?.from, earlyDefault.transition!.progress)
+      evaluateCurve(
+        earlyDefault.transition!.effects?.roll?.timeMs?.from,
+        earlyDefault.transition!.progress
+      )
     ).toBe(5517)
     expect(
       evaluateCurve(earlyDefault.transition!.curves?.volume?.to, earlyDefault.transition!.progress)
@@ -1516,9 +1532,56 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
       queue: 10,
       previous: true
     })
+    await fetchSpotilocalState({
+      fetch: fakeFetch,
+      queue: 0.5,
+      previous: 0.9
+    })
     expect(fetchedUrls[0]).toBe('http://127.0.0.1:24872/api/state')
     expect(fetchedUrls[1]).toBe(
       'http://127.0.0.1:24872/api/state?curves=true&queue=10&previous=true'
     )
+    expect(fetchedUrls[2]).toBe('http://127.0.0.1:24872/api/state')
+  })
+
+  it('wraps invalid JSON and rejects malformed payloads in fetchSpotilocalHealth and fetchSpotilocalState', async () => {
+    const badJsonFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw new SyntaxError('Unexpected token <')
+      }
+    })) as unknown as typeof globalThis.fetch
+
+    await expect(fetchSpotilocalHealth({ fetch: badJsonFetch })).rejects.toMatchObject({
+      name: 'SpotilocalClientError',
+      code: 'invalid_message'
+    })
+    await expect(fetchSpotilocalState({ fetch: badJsonFetch })).rejects.toMatchObject({
+      name: 'SpotilocalClientError',
+      code: 'invalid_message'
+    })
+
+    const badHealthShapeFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ status: 'alive' })
+    })) as unknown as typeof globalThis.fetch
+
+    await expect(fetchSpotilocalHealth({ fetch: badHealthShapeFetch })).rejects.toMatchObject({
+      name: 'SpotilocalClientError',
+      code: 'invalid_message'
+    })
+
+    const nonObjectStateFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ['not', 'an', 'object']
+    })) as unknown as typeof globalThis.fetch
+
+    await expect(fetchSpotilocalState({ fetch: nonObjectStateFetch })).rejects.toMatchObject({
+      name: 'SpotilocalClientError',
+      code: 'invalid_message'
+    })
   })
 })

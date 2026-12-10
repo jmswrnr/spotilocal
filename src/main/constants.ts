@@ -13,12 +13,13 @@ export const txtURILegacy = path.join(outputDirectory, `${filePrefix}_URI.txt`)
 export const txtArtist = path.join(outputDirectory, `${filePrefix}_Artist.txt`)
 export const txtAlbum = path.join(outputDirectory, `${filePrefix}_Album.txt`)
 export const txtMain = path.join(outputDirectory, `${filePrefix}.txt`)
-export const jsonOutput = path.join(outputDirectory, `${filePrefix}.json`)
+// Legacy output/cache files cleaned up on startup.
+export const jsonOutputLegacy = path.join(outputDirectory, `${filePrefix}.json`)
 
 export const historyJsonOutput = path.join(outputDirectory, `${filePrefix}_History.json`)
 export const historyTxtOutput = path.join(outputDirectory, `${filePrefix}_History.txt`)
 export const historyCsvOutput = path.join(outputDirectory, `${filePrefix}_History.csv`)
-export const recentTracksCachePath = path.join(app.getPath('userData'), 'recent-tracks.json')
+export const recentTracksCachePathLegacy = path.join(app.getPath('userData'), 'recent-tracks.json')
 
 export const imgOutputLegacy = path.join(outputDirectory, `${filePrefix}.png`)
 export const imgOutputSmall = path.join(outputDirectory, `${filePrefix}_Small.png`)
@@ -37,7 +38,6 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   emptyFilesWhenPaused: true,
   saveTextFiles: true,
   textFormat: DEFAULT_TEXT_FORMAT,
-  saveJsonFile: false,
   saveSmallImage: false,
   saveMediumImage: true,
   saveLargeImage: false,

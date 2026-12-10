@@ -548,4 +548,37 @@ describe('web-widget HTTP & WebSocket server', () => {
       expect(noOrigin.headers['access-control-allow-origin']).toBeUndefined()
     }
   })
+
+  it('resolves closeWebWidget immediately during in-flight port allocation without mutating settings or listening', async () => {
+    let resolvePort!: (port: number) => void
+    vi.doMock('get-port', () => ({
+      default: vi.fn(
+        () =>
+          new Promise<number>((resolve) => {
+            resolvePort = resolve
+          })
+      )
+    }))
+    try {
+      const { applicationStore } = await import('./state')
+      const { initWebWidget, closeWebWidget, getWebWidgetServer } = await import('./web-widget')
+      const listenSpy = vi.spyOn(getWebWidgetServer(), 'listen')
+
+      applicationStore.setState((s) => ({
+        userSettings: { ...s.userSettings, enableWebWidget: true, webWidgetPort: 0 }
+      }))
+
+      initWebWidget()
+      // closeWebWidget() while getPort() is still pending must resolve immediately (not hang)
+      await closeWebWidget()
+
+      // Resolving getPort() after shutdown must NOT persist webWidgetPort or start listening
+      resolvePort(24999)
+      await new Promise((r) => setTimeout(r, 10))
+      expect(applicationStore.getState().userSettings.webWidgetPort).toBe(0)
+      expect(listenSpy).not.toHaveBeenCalled()
+    } finally {
+      vi.doUnmock('get-port')
+    }
+  })
 })

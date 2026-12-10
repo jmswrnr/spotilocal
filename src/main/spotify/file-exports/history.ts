@@ -10,17 +10,74 @@ import { EOL } from 'node:os'
 import { formatArtists, formatName } from '@shared/utils'
 import { atomicDeleteFile, atomicWriteFile } from './atomic-write'
 import { logger } from '../../logger'
-import { clearRecentTracksFile } from '../loaders/recent-tracks'
+import { isSafeSpotifyKey } from '../image-url'
 import { isAdItem, resetPreviousTracker } from '../resolver'
 
 const HISTORY_WRITE_DEBOUNCE_MS = 250
 const MAX_HISTORY_ENTRIES = 50_000
 const CSV_FORMULA_PREFIX_RE = /^[=+\-@\t\r\n]/
 
+type FallbackHistoryMetadata = {
+  track: Track
+  album: Album
+  artists: Artist[]
+}
+
 let pendingHistoryTimer: ReturnType<typeof setTimeout> | null = null
+let activeHistoryWrite: Promise<void> | null = null
 let lastWrittenHistoryJson: string | undefined
 let historyGeneration = 0
 let historyWriteSeq = 0
+let cachedHistoryRef: ApplicationState['playbackHistory'] | null = null
+let cachedHistoryTrackUris: Set<string> = new Set()
+const fallbackHistoryMetadata = new Map<string, FallbackHistoryMetadata>()
+
+const extractFallbackHistoryMetadata = (
+  trackUri: string,
+  meta?: Record<string, string>
+): FallbackHistoryMetadata | null => {
+  const title = typeof meta?.title === 'string' ? meta.title.trim() : ''
+  if (!title) {
+    return null
+  }
+  const albumUri = isSafeSpotifyKey(meta?.album_uri) ? meta!.album_uri : `${trackUri}:album`
+  const albumName = typeof meta?.album_title === 'string' ? meta.album_title.trim() : ''
+  const artists: Artist[] = []
+  if (meta) {
+    const primaryName = typeof meta.artist_name === 'string' ? meta.artist_name.trim() : ''
+    const primaryUri = isSafeSpotifyKey(meta.artist_uri) ? meta.artist_uri : `${trackUri}:artist:0`
+    if (primaryName) {
+      artists.push({ uri: primaryUri, name: primaryName })
+    }
+    const indexed: Array<{ idx: number; uri: string; name: string }> = []
+    for (const [key, value] of Object.entries(meta)) {
+      const match = /^artist_name:(\d+)$/.exec(key)
+      if (match && typeof value === 'string' && value.trim()) {
+        const idx = Number(match[1])
+        const rawUri = meta[`artist_uri:${match[1]}`]
+        const uri = isSafeSpotifyKey(rawUri) ? rawUri : `${trackUri}:artist:${idx}`
+        indexed.push({ idx, uri, name: value.trim() })
+      }
+    }
+    indexed.sort((a, b) => a.idx - b.idx)
+    for (const item of indexed) {
+      artists.push({ uri: item.uri, name: item.name })
+    }
+  }
+  return {
+    track: {
+      uri: trackUri,
+      name: title,
+      albumUri,
+      artistUris: artists.map((artist) => artist.uri).filter((uri): uri is string => Boolean(uri))
+    },
+    album: {
+      uri: albumUri,
+      name: albumName
+    },
+    artists
+  }
+}
 
 const sanitizeCsvCell = (value: string): string =>
   CSV_FORMULA_PREFIX_RE.test(value) ? `'${value}` : value
@@ -41,21 +98,32 @@ const buildScopedHistoryPayload = (slice: {
 
   for (const entry of slice.history) {
     const track = ownGet(slice.trackMap, entry.trackUri)
-    if (!track) {
+    if (track) {
+      fallbackHistoryMetadata.delete(entry.trackUri)
+      trackMap[entry.trackUri] = track
+      if (track.uri !== entry.trackUri) {
+        trackMap[track.uri] = track
+      }
+      const album = ownGet(slice.albumMap, track.albumUri)
+      if (album) {
+        albumMap[track.albumUri] = album
+      }
+      for (const artistUri of track.artistUris) {
+        const artist = ownGet(slice.artistMap, artistUri)
+        if (artist) {
+          artistMap[artistUri] = artist
+        }
+      }
       continue
     }
-    trackMap[entry.trackUri] = track
-    if (track.uri !== entry.trackUri) {
-      trackMap[track.uri] = track
-    }
-    const album = ownGet(slice.albumMap, track.albumUri)
-    if (album) {
-      albumMap[track.albumUri] = album
-    }
-    for (const artistUri of track.artistUris) {
-      const artist = ownGet(slice.artistMap, artistUri)
-      if (artist) {
-        artistMap[artistUri] = artist
+    const fallback = fallbackHistoryMetadata.get(entry.trackUri)
+    if (fallback) {
+      trackMap[entry.trackUri] = fallback.track
+      albumMap[fallback.album.uri] = fallback.album
+      for (const artist of fallback.artists) {
+        if (artist.uri) {
+          artistMap[artist.uri] = artist
+        }
       }
     }
   }
@@ -178,6 +246,25 @@ const getHistorySlice = (state: ApplicationState) => ({
   latestPlaybackId: state.latestStoredPlaybackId
 })
 
+const startHistoryWrite = (
+  slice: {
+    trackMap: ApplicationState['trackMap']
+    albumMap: ApplicationState['albumMap']
+    artistMap: ApplicationState['artistMap']
+    history: ApplicationState['playbackHistory']
+    latestPlaybackId?: string
+  },
+  generation: number
+): Promise<void> => {
+  const promise = writeHistoryFiles(slice, generation).finally(() => {
+    if (activeHistoryWrite === promise) {
+      activeHistoryWrite = null
+    }
+  })
+  activeHistoryWrite = promise
+  return promise
+}
+
 const scheduleHistoryWrite = () => {
   cancelPendingHistoryWrite()
   const gen = historyGeneration
@@ -187,29 +274,32 @@ const scheduleHistoryWrite = () => {
     if (gen !== historyGeneration || !state.userSettings?.enableHistory) {
       return
     }
-    void writeHistoryFiles(getHistorySlice(state), gen)
+    void startHistoryWrite(getHistorySlice(state), gen)
   }, HISTORY_WRITE_DEBOUNCE_MS)
   pendingHistoryTimer.unref?.()
 }
 
 export const flushPendingHistoryWrite = async (): Promise<void> => {
-  if (pendingHistoryTimer === null) {
+  if (pendingHistoryTimer !== null) {
+    const gen = historyGeneration
+    cancelPendingHistoryWrite()
+    const state = applicationStore.getState()
+    if (gen !== historyGeneration || !state.userSettings?.enableHistory) {
+      return
+    }
+    await startHistoryWrite(getHistorySlice(state), gen)
     return
   }
-  const gen = historyGeneration
-  cancelPendingHistoryWrite()
-  const state = applicationStore.getState()
-  if (gen !== historyGeneration || !state.userSettings?.enableHistory) {
-    return
+  if (activeHistoryWrite !== null) {
+    await activeHistoryWrite
   }
-  await writeHistoryFiles(getHistorySlice(state), gen)
 }
 
 export const initializeHistoryFiles = () => {
   const state = applicationStore.getState()
   // Do not overwrite intact .txt/.csv files with empty history when JSON failed to parse at startup.
   if (state.userSettings?.enableHistory && !wasHistoryCorruptOnLoad()) {
-    void writeHistoryFiles(getHistorySlice(state), historyGeneration)
+    void startHistoryWrite(getHistorySlice(state), historyGeneration)
   }
 }
 
@@ -218,6 +308,9 @@ export const clearHistory = async () => {
   historyWriteSeq += 1
   cancelPendingHistoryWrite()
   lastWrittenHistoryJson = undefined
+  fallbackHistoryMetadata.clear()
+  cachedHistoryRef = null
+  cachedHistoryTrackUris = new Set()
 
   // Keep latestStoredPlaybackId synced to the currently-playing track's playbackId
   // so clearing history mid-song does not immediately re-record the current song.
@@ -229,8 +322,6 @@ export const clearHistory = async () => {
     latestStoredPlaybackId: currentPlaybackId
   })
 
-  await clearRecentTracksFile()
-
   if (!applicationStore.getState().userSettings.enableHistory) {
     await Promise.allSettled([
       atomicDeleteFile(historyJsonOutput),
@@ -240,17 +331,38 @@ export const clearHistory = async () => {
     applicationStore.setState({ hasHistoryFiles: detectHasHistoryFiles() })
   } else {
     const state = applicationStore.getState()
-    await writeHistoryFiles(getHistorySlice(state), historyGeneration)
+    await startHistoryWrite(getHistorySlice(state), historyGeneration)
   }
+}
+
+const getUniqueHistoryTrackUris = (history: ApplicationState['playbackHistory']): Set<string> => {
+  if (history === cachedHistoryRef) {
+    return cachedHistoryTrackUris
+  }
+  const next = new Set<string>()
+  for (const entry of history) {
+    next.add(entry.trackUri)
+  }
+  cachedHistoryRef = history
+  cachedHistoryTrackUris = next
+  return next
 }
 
 const didReferencedHistoryMetadataChange = (
   slice: ReturnType<typeof getHistorySlice>,
   prevSlice: ReturnType<typeof getHistorySlice>
 ): boolean => {
-  for (const entry of slice.history) {
-    const currTrack = ownGet(slice.trackMap, entry.trackUri)
-    const prevTrack = ownGet(prevSlice.trackMap, entry.trackUri)
+  if (
+    slice.trackMap === prevSlice.trackMap &&
+    slice.albumMap === prevSlice.albumMap &&
+    slice.artistMap === prevSlice.artistMap
+  ) {
+    return false
+  }
+  const uniqueTrackUris = getUniqueHistoryTrackUris(slice.history)
+  for (const trackUri of uniqueTrackUris) {
+    const currTrack = ownGet(slice.trackMap, trackUri)
+    const prevTrack = ownGet(prevSlice.trackMap, trackUri)
     if (currTrack !== prevTrack) {
       return true
     }
@@ -313,15 +425,26 @@ applicationStore.subscribe(
       slice.currentPlaybackId &&
       slice.currentPlaybackId !== slice.latestStoredPlaybackId
     ) {
-      // Prefer canonical requested_uri when the playing track is relinked in trackMap.
+      // Prefer canonical requested_uri (V2 GraphQL keys tracks under requested_uri without linked_from;
+      // V1 keys under both uri and linked_from.uri), unless trackMap only knows currentTrackUri.
       const state = applicationStore.getState()
       const requestedUri = slice.currentTrackMetadata?.requested_uri
-      const trackUri =
-        !Object.hasOwn(state.trackMap, slice.currentTrackUri) &&
-        requestedUri &&
-        Object.hasOwn(state.trackMap, requestedUri)
+      const validRequestedUri =
+        isSafeSpotifyKey(requestedUri) && requestedUri.startsWith('spotify:track:')
           ? requestedUri
+          : undefined
+      const trackUri =
+        validRequestedUri &&
+        (!Object.hasOwn(state.trackMap, slice.currentTrackUri) ||
+          Object.hasOwn(state.trackMap, validRequestedUri))
+          ? validRequestedUri
           : slice.currentTrackUri
+      if (!Object.hasOwn(state.trackMap, trackUri)) {
+        const fallback = extractFallbackHistoryMetadata(trackUri, slice.currentTrackMetadata)
+        if (fallback) {
+          fallbackHistoryMetadata.set(trackUri, fallback)
+        }
+      }
       applicationStore.setState(
         produce<ApplicationState>((draft) => {
           draft.latestStoredPlaybackId = slice.currentPlaybackId

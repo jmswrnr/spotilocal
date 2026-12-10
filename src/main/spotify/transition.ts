@@ -79,6 +79,8 @@ export const parseSpotifyCurve = (
     if (
       typeof seg?.start_point !== 'number' ||
       typeof seg?.end_point !== 'number' ||
+      !Number.isFinite(seg.start_point) ||
+      !Number.isFinite(seg.end_point) ||
       !Array.isArray(seg.fade_curve)
     ) {
       continue

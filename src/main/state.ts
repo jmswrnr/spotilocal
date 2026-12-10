@@ -19,7 +19,6 @@ import {
   historyTxtOutput
 } from './constants'
 import { loadHistoryJson } from './spotify/loaders/history'
-import { loadRecentTracks } from './spotify/loaders/recent-tracks'
 import { is } from '@electron-toolkit/utils'
 import { sanitizeUserSettingsPatch } from './settings-sanitize'
 import { logger } from './logger'
@@ -135,7 +134,7 @@ export const applicationStore = create<ApplicationState>()(
     current: null,
     transition: null,
     queue: [],
-    previous: loadRecentTracks(),
+    previous: [],
     isTransitionPreview: false,
     rawIsPlaying: false,
     rawPositionMs: 0,

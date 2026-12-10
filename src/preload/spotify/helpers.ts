@@ -196,6 +196,15 @@ const decompressBase64GzipJson = async (base64Payload: string): Promise<unknown>
   return JSON.parse(text)
 }
 
+let dealerDispatchChain: Promise<void> = Promise.resolve()
+let inFlightGzipPayloads = 0
+
+const enqueueDealerDispatch = (task: () => Promise<void> | void) => {
+  dealerDispatchChain = dealerDispatchChain.then(task).catch(() => {
+    // Never poison the dispatch queue if a single payload fails decompression or parsing.
+  })
+}
+
 export const handleDealerMessageData = (data: unknown, ipc: PreloadIpcSender): void => {
   if (typeof data !== 'string') {
     return
@@ -213,17 +222,36 @@ export const handleDealerMessageData = (data: unknown, ipc: PreloadIpcSender): v
 
     for (const payload of payloads) {
       if (isRecord(payload)) {
-        dispatchDealerClusterPayload(payload, ipc)
+        if (inFlightGzipPayloads > 0) {
+          enqueueDealerDispatch(() => dispatchDealerClusterPayload(payload, ipc))
+        } else {
+          dispatchDealerClusterPayload(payload, ipc)
+        }
       } else if (typeof payload === 'string') {
         if (isGzip) {
-          void decompressBase64GzipJson(payload)
-            .then((decoded) => dispatchDealerClusterPayload(decoded, ipc))
-            .catch(() => {})
+          inFlightGzipPayloads += 1
+          // Start decompression immediately while serializing IPC emission in strict arrival order.
+          const decodedPromise = decompressBase64GzipJson(payload)
+          enqueueDealerDispatch(async () => {
+            try {
+              const decoded = await decodedPromise
+              dispatchDealerClusterPayload(decoded, ipc)
+            } finally {
+              inFlightGzipPayloads = Math.max(0, inFlightGzipPayloads - 1)
+            }
+          })
         } else {
+          let parsed: unknown
           try {
-            dispatchDealerClusterPayload(JSON.parse(payload), ipc)
+            parsed = JSON.parse(payload)
           } catch {
             // Ignore non-JSON string payloads.
+            continue
+          }
+          if (inFlightGzipPayloads > 0) {
+            enqueueDealerDispatch(() => dispatchDealerClusterPayload(parsed, ipc))
+          } else {
+            dispatchDealerClusterPayload(parsed, ipc)
           }
         }
       }

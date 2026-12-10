@@ -57,11 +57,10 @@ Click **Open output folder** in Preferences to jump straight to where files are 
 | `Spotilocal_Small.png`                    | Off     | 64px cover art.                                                                                                                |
 | `Spotilocal_Medium.png`                   | On      | 300px cover art.                                                                                                               |
 | `Spotilocal_Large.png`                    | Off     | 640px cover art.                                                                                                               |
-| `Spotilocal.json`                         | Off     | Full playback state JSON (`schemaVersion: 2`).                                                                                 |
 | `Spotilocal_History.json`, `.csv`, `.txt` | Off     | Listening history for played tracks (up to 50,000 entries). CSV columns: `Track`, `Artists`, `Album`, `Time`.                  |
 
 > [!NOTE]
-> Ads always clear the text files and swap cover art to a 1px transparent PNG. When **Empty files when paused** is enabled (default), Spotilocal does the same while playback is paused. `Spotilocal.json` and the track history files are never emptied on pause or ads.
+> Ads always clear the text files and swap cover art to a 1px transparent PNG. When **Empty files when paused** is enabled (default), Spotilocal does the same while playback is paused. Track history files are never emptied on pause or ads.
 
 > [!IMPORTANT]
 > `Spotilocal_History.json` is the source file for track history. Deleting it while history is enabled will reset the `.csv` and `.txt` files on the next write. If `Spotilocal_History.json` is ever corrupted on disk, Spotilocal backs it up to a `.corrupt.<timestamp>.bak` file instead of overwriting intact `.csv` and `.txt` exports.
@@ -77,9 +76,8 @@ Open Preferences from the system tray (or menu bar on macOS). On Linux, Preferen
 | Cover art               | On (Medium) | Master toggle plus independent size chips for Small (64px), Medium (300px), and Large (640px).                                                                                                                          |
 | Text files              | On          | Writes `Spotilocal.txt`, `Spotilocal_Track.txt`, `Spotilocal_Artist.txt`, and `Spotilocal_Album.txt`. Includes a template editor with token buttons (`+Track`, `+Artist`, `+Album`, and line break) and a live preview. |
 | Empty files when paused | On          | Blanks text files and swaps cover art to a transparent pixel when paused.                                                                                                                                               |
-| JSON state              | Off         | Writes the live playback state object to `Spotilocal.json`.                                                                                                                                                             |
 | Track history           | Off         | Records played tracks to `Spotilocal_History.{json,csv,txt}`.                                                                                                                                                           |
-| Delete all history      | -           | Shown whenever history is enabled or history files exist on disk. Prompts for confirmation, then resets history files in place (or removes them if Track history is disabled) and clears cached recent tracks.          |
+| Delete all history      | -           | Shown whenever history is enabled or history files exist on disk. Prompts for confirmation, then resets history files in place (or removes them if Track history is disabled) and clears session recent tracks.         |
 | Open output folder      | -           | Opens the output directory in your file manager.                                                                                                                                                                        |
 
 ### Local server and widget
@@ -116,12 +114,12 @@ When enabled, the local server binds to `127.0.0.1` on the configured port (defa
 
 ### State overview
 
-`/api/state`, `Spotilocal.json`, and the WebSocket stream all publish the same `SpotilocalState` schema (`schemaVersion: 2`):
+`/api/state` and the WebSocket stream publish the same `SpotilocalState` schema (`schemaVersion: 2`):
 
 - Playback state: `isPlaying`, `isShuffling`, `repeatMode` (`"off"`, `"track"`, `"context"`), `positionMs`, `durationMs`, `playbackSpeed`, and clock-drift-adjusted `lastUpdatedAt`.
 - Current item (`current`): discriminated union on `type` (`"track"`, `"episode"`, `"chapter"`, `"ad"`, or `"unknown"`), including `isLocal` (decoded from `spotify:local:` URIs), `isExplicit`, multi-size `images`, and best-effort looping `canvas` video URLs (`.mp4`).
 - Context and device: active `context` (`{ uri, name }`) and best-effort Spotify Connect `device` (`name`, `type`, normalized `volume` in `0..1`, `supportsVolume`).
-- Queue and history: `queue` (up to 20 upcoming items, each with optional `transitionIn`) and `previous` (up to 20 recently played items, most-recent-first, persisted across restarts). Included in `Spotilocal.json`; opt-in on HTTP/WebSocket via `?queue=N` and `?previous=N`.
+- Queue and session recents: `queue` (up to 20 upcoming items, each with optional `transitionIn`) and `previous` (up to 20 recently played items from the current session, most-recent-first, kept in memory only). Opt-in on HTTP/WebSocket via `?queue=N` and `?previous=N`.
 - Transitions (`transition`): upcoming or active Spotify Mix (including Mix Editor previews) and Crossfade transitions, with per-deck timing anchors (`fromTiming`, `toTiming`), handoff timestamps, and opt-in (`?curves=true`) Mix `curves` (`volume`, `eqLow`, `eqMid`, `eqHigh`, `filter`, `filterResonance`, `noise`) and `effects` (`echo`, `delay`, `reverb`, `roll`).
 
 ## TypeScript client

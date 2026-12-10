@@ -1,4 +1,4 @@
-import { gt, lt, prerelease, valid } from 'semver'
+import { gt, gte, lt, prerelease, valid } from 'semver'
 import { logger } from './logger'
 
 const RELEASES_LATEST_URL = 'https://api.github.com/repos/jmswrnr/spotilocal/releases/latest'
@@ -6,6 +6,8 @@ const RELEASES_LIST_PAGE_SIZE = 20
 const RELEASES_LIST_URL = `https://api.github.com/repos/jmswrnr/spotilocal/releases?per_page=${RELEASES_LIST_PAGE_SIZE}`
 const UPDATE_CHECK_TIMEOUT_MS = 15_000
 export const DEFAULT_RELEASES_URL = 'https://github.com/jmswrnr/spotilocal/releases/latest'
+// Legacy 0.x releases (e.g. v0.1.1) predated cross-platform installers, latest.yml, and schemaVersion 2.
+export const MIN_COMPATIBLE_STABLE_VERSION = '1.0.0'
 
 type GitHubReleaseEntry = {
   tag_name?: unknown
@@ -46,13 +48,16 @@ const sanitizeReleaseHtmlUrl = (candidate: unknown): string => {
 }
 
 const isStableReleaseEntry = (entry: GitHubReleaseEntry, version: string): boolean =>
-  entry.draft !== true && entry.prerelease !== true && !prerelease(version)
+  entry.draft !== true &&
+  entry.prerelease !== true &&
+  !prerelease(version) &&
+  gte(version, MIN_COMPATIBLE_STABLE_VERSION)
 
 /**
  * Determine whether a candidate GitHub release is eligible for the active channel,
  * matching electron-updater's GitHubProvider rules:
- * - Stable (`allowPrerelease: false`): only non-prerelease tags.
- * - Beta (`allowPrerelease: true`): stable tags and `-beta.*` tags (ignores `alpha` and custom tags).
+ * - Stable (`allowPrerelease: false`): only compatible non-prerelease tags (`>= 1.0.0`).
+ * - Beta (`allowPrerelease: true`): compatible stable tags (`>= 1.0.0`) and `-beta.*` tags (ignores `alpha` and custom tags).
  */
 const isEligibleRelease = (
   entry: GitHubReleaseEntry,
@@ -64,10 +69,10 @@ const isEligibleRelease = (
   }
   const pre = prerelease(version)
   if (!allowPrerelease) {
-    return entry.prerelease !== true && !pre
+    return isStableReleaseEntry(entry, version)
   }
   if (!pre) {
-    return true
+    return entry.prerelease !== true && gte(version, MIN_COMPATIBLE_STABLE_VERSION)
   }
   return String(pre[0]) === 'beta'
 }

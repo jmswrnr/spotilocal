@@ -28,14 +28,10 @@ import {
   transitionEqual
 } from './transition'
 import { spotifyImageToUrl } from './image-url'
-import {
-  clearRecentTracksFile,
-  PREVIOUS_LIMIT,
-  scheduleSaveRecentTracks
-} from './loaders/recent-tracks'
 
-// Upcoming tracks are capped so the exposed payload stays bounded.
+// Upcoming and session-recent tracks are capped so the exposed payload stays bounded.
 const QUEUE_LIMIT = 20
+const PREVIOUS_LIMIT = 20
 // Fallback timeout so an unresolvable track URI never wedges JSON/WS publishing.
 const UNHEALTHY_FALLBACK_MS = 2_000
 // Seeking by more than 2.5s within the same playbackId cancels an active transition.
@@ -623,6 +619,43 @@ const historyItemEqual = (a: SpotilocalHistoryItem, b: SpotilocalHistoryItem): b
 const historyEqual = (a: SpotilocalHistoryItem[], b: SpotilocalHistoryItem[]): boolean =>
   a.length === b.length && a.every((entry, index) => historyItemEqual(entry, b[index]))
 
+const enrichPreviousItem = (
+  state: ApplicationState,
+  item: SpotilocalHistoryItem
+): SpotilocalHistoryItem => {
+  if (item.type !== 'track' || item.isLocal) {
+    return item
+  }
+  const track = ownGet(state.trackMap, item.uri)
+  const album = track ? ownGet(state.albumMap, track.albumUri) : undefined
+  const canvas = resolveCanvasUrl(state, item.uri, track) ?? item.canvas
+  if (!track || !album) {
+    return canvas !== item.canvas ? { ...item, canvas } : item
+  }
+  const artists = track.artistUris
+    .map((artistUri) => ownGet(state.artistMap, artistUri))
+    .filter((artist): artist is Artist => Boolean(artist))
+  const enriched: SpotilocalHistoryItem = {
+    type: 'track',
+    uri: track.uri,
+    name: track.name,
+    isLocal: false,
+    isExplicit: typeof track.explicit === 'boolean' ? track.explicit : item.isExplicit,
+    canvas,
+    images:
+      ownGet(state.imageUriUrlMap, track.uri) ??
+      (item.uri !== track.uri ? ownGet(state.imageUriUrlMap, item.uri) : undefined) ??
+      item.images,
+    album: {
+      uri: album.uri,
+      name: album.name,
+      images: ownGet(state.imageUriUrlMap, album.uri) ?? item.album?.images ?? null
+    },
+    artists: artists.length > 0 ? artists : item.artists
+  }
+  return historyItemEqual(item, enriched) ? item : enriched
+}
+
 const queueItemEqual = (a: SpotilocalQueueItem, b: SpotilocalQueueItem): boolean =>
   historyItemEqual(a, b) && queueTransitionEqual(a.transitionIn, b.transitionIn)
 
@@ -735,7 +768,6 @@ export const resetPreviousTracker = () => {
 export const resetPlaybackState = () => {
   clearTransitionTimers()
   clearUnhealthyTimer()
-  void clearRecentTracksFile()
   activeTransition = null
   lastCommittedOutgoing = null
   lastPreviewOutgoing = null
@@ -800,7 +832,6 @@ export const resetPlaybackState = () => {
       queue: [],
       previous: [],
       queueNextTracks: undefined,
-      queuePrevTracks: undefined,
       resolvedForTrackUri: undefined,
       trackMap: retainedTrackMap,
       albumMap: retainedAlbumMap,
@@ -1156,7 +1187,8 @@ const resolveCurrentState = (state: ApplicationState) => {
       })
     }
 
-    // 4. Maintain Spotilocal-tracked `previous[]` whenever the exposed current item changes.
+    // 4. Maintain in-memory session `previous[]` whenever the exposed current item changes,
+    // and passively enrich existing entries if track metadata or Canvas arrives after a fast skip.
     let nextPrevious = state.previous
     if (exposedCurrent && !waitingForIncomingTrack && !state.isTransitionPreview) {
       const isSamePlaybackLateRelink =
@@ -1170,12 +1202,24 @@ const resolveCurrentState = (state: ApplicationState) => {
         const entry = currentToHistoryItem(lastExposedCurrent)
         if (entry && state.previous[0]?.uri !== entry.uri) {
           nextPrevious = [entry, ...state.previous].slice(0, PREVIOUS_LIMIT)
-          scheduleSaveRecentTracks(nextPrevious)
         }
       }
       lastExposedCurrent = exposedCurrent
       lastExposedPlaybackId = state.currentPlaybackId
       lastExposedRawUri = state.currentTrackUri
+    }
+    if (nextPrevious.length > 0) {
+      let enrichedAny = false
+      const enrichedList = nextPrevious.map((item) => {
+        const nextItem = enrichPreviousItem(state, item)
+        if (nextItem !== item) {
+          enrichedAny = true
+        }
+        return nextItem
+      })
+      if (enrichedAny) {
+        nextPrevious = enrichedList
+      }
     }
 
     // 5. Update outgoing snapshot when resolved (so the next transition has accurate outgoing metadata).

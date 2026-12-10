@@ -68,9 +68,7 @@ const parseListLimit = (raw: string | null): number => {
   return Math.min(MAX_OPT_IN_LIST_LIMIT, Math.floor(parsed))
 }
 
-export const parseStateQueryOptions = (
-  searchParams: URLSearchParams
-): StateProjectionOptions => {
+export const parseStateQueryOptions = (searchParams: URLSearchParams): StateProjectionOptions => {
   const transitions = searchParams.get('transitions')?.trim().toLowerCase() !== 'false'
   const curves = transitions && searchParams.get('curves')?.trim().toLowerCase() === 'true'
   const queue = parseListLimit(searchParams.get('queue'))
@@ -150,9 +148,7 @@ export const projectUserState = (
     const sliced = state.queue.slice(0, options.queue)
     const mapped = options.transitions ? sliced : sliced.map(stripQueueTransition)
     queue =
-      prevProjected && arrayShallowEqual(prevProjected.queue, mapped)
-        ? prevProjected.queue
-        : mapped
+      prevProjected && arrayShallowEqual(prevProjected.queue, mapped) ? prevProjected.queue : mapped
   }
 
   let previous: SpotilocalHistoryItem[]
@@ -166,11 +162,7 @@ export const projectUserState = (
         : sliced
   }
 
-  if (
-    transition === state.transition &&
-    queue === state.queue &&
-    previous === state.previous
-  ) {
+  if (transition === state.transition && queue === state.queue && previous === state.previous) {
     return state
   }
 
@@ -353,8 +345,10 @@ if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
   app.use(express.static(join(__dirname, '../renderer')))
 }
 
+let isAllocatingPort = false
 let isStartingServer = false
 let isClosingServer = false
+let unsubscribeWidgetSettings: (() => void) | null = null
 
 server.on('error', (err: NodeJS.ErrnoException) => {
   isStartingServer = false
@@ -501,7 +495,8 @@ const broadcastStateUpdate = (nextState: UserExposedState) => {
       subscription.options,
       subscription.lastProjected
     )
-    const isInitializedClient = initializedClients.has(client) && Boolean(subscription.lastProjected)
+    const isInitializedClient =
+      initializedClients.has(client) && Boolean(subscription.lastProjected)
     const clientPatch = isInitializedClient
       ? diffUserState(subscription.lastProjected!, nextProjected)
       : null
@@ -576,25 +571,37 @@ const resolveCurrentState = async (
     return
   }
 
-  if (!enableWebWidget || isStartingServer || isClosingServer) {
+  if (
+    !isInitialized ||
+    !enableWebWidget ||
+    isAllocatingPort ||
+    isStartingServer ||
+    isClosingServer
+  ) {
     return
   }
 
   if (webWidgetPort <= 0) {
-    isStartingServer = true
+    isAllocatingPort = true
     try {
       const newPort = await getPort({ port: [SPOTILOCAL_DEFAULT_PORT] })
-      isStartingServer = false
+      isAllocatingPort = false
+      if (!isInitialized) {
+        return
+      }
       const latest = applicationStore.getState()
       if (latest.userSettings.webWidgetPort <= 0) {
         applicationStore.setState((current) => ({
           userSettings: { ...current.userSettings, webWidgetPort: newPort }
         }))
-      } else if (isInitialized) {
+      } else {
         void resolveCurrentState(latest)
       }
     } catch (error) {
-      isStartingServer = false
+      isAllocatingPort = false
+      if (!isInitialized) {
+        return
+      }
       logger.error('web-widget', 'Failed to allocate web widget port', error)
       applicationStore.setState({ webWidgetPortError: true })
     }
@@ -623,13 +630,16 @@ export const initWebWidget = () => {
     return
   }
   isInitialized = true
-  applicationStore.subscribe(
+  unsubscribeWidgetSettings = applicationStore.subscribe(
     (state) => ({
       enableWebWidget: state.userSettings.enableWebWidget,
       webWidgetPort: state.userSettings.webWidgetPort,
       webWidgetPortError: state.webWidgetPortError
     }),
     (slice, prevSlice) => {
+      if (!isInitialized) {
+        return
+      }
       void resolveCurrentState(
         {
           userSettings: {
@@ -650,6 +660,10 @@ export const initWebWidget = () => {
 
 export const closeWebWidget = (): Promise<void> => {
   isInitialized = false
+  if (unsubscribeWidgetSettings) {
+    unsubscribeWidgetSettings()
+    unsubscribeWidgetSettings = null
+  }
   clearInterval(heartbeatInterval)
   if (!server.listening) {
     if (isStartingServer) {

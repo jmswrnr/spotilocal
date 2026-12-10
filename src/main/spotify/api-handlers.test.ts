@@ -18,8 +18,7 @@ test('Handle Spotify player state update', async () => {
   applicationStore.setState({
     userSettings: {
       ...DEFAULT_USER_SETTINGS,
-      emptyFilesWhenPaused: false,
-      saveJsonFile: false
+      emptyFilesWhenPaused: false
     }
   })
   handleSpotifyPlayerState({
@@ -76,7 +75,7 @@ describe('Handle Spotify track data', async () => {
       const { handleSpotifyTrackDataV1: handleSpotifyTrackData, handleSpotifyPlayerState } =
         await import('./api-handlers')
       const { applicationStore } = await import('../state')
-      handleSpotifyTrackData(trackData as any)
+      handleSpotifyTrackData(trackData)
       applicationStore.setState({
         userSettings: DEFAULT_USER_SETTINGS
       })
@@ -97,7 +96,7 @@ describe('Handle Spotify track data', async () => {
     await import('./index')
     const { handleSpotifyTrackDataV1: handleSpotifyTrackData } = await import('./api-handlers')
     const { applicationStore } = await import('../state')
-    handleSpotifyTrackData(trackData as any)
+    handleSpotifyTrackData(trackData)
     applicationStore.setState({
       userSettings: DEFAULT_USER_SETTINGS
     })
@@ -182,7 +181,7 @@ describe('player_state source ordering and proto3 edge cases', () => {
       const { handleSpotifyTrackDataV1, handleSpotifyPlayerState } = await import('./api-handlers')
       const { applicationStore } = await import('../state')
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
 
       // Initial WS update at server timestamp 5000
       handleSpotifyPlayerState(
@@ -258,7 +257,7 @@ describe('player_state source ordering and proto3 edge cases', () => {
       const { handleSpotifyTrackDataV1, handleSpotifyPlayerState } = await import('./api-handlers')
       const { applicationStore } = await import('../state')
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
 
       // Empty idle player_state (proto3 omits false booleans) must NOT report isPlaying: true
       handleSpotifyPlayerState({ timestamp: '100' }, undefined, 'http')
@@ -319,7 +318,7 @@ describe('player_state source ordering and proto3 edge cases', () => {
         await import('./api-handlers')
       const { applicationStore } = await import('../state')
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
 
       // Establish active state with queue, shuffle, repeat, context, device
       handleSpotifyPlayerState(
@@ -472,7 +471,7 @@ describe('player_state source ordering and proto3 edge cases', () => {
         await import('./api-handlers')
       const { applicationStore } = await import('../state')
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
 
       // Establish active playing state at server timestamp 1000
       handleSpotifyPlayerState(
@@ -536,6 +535,66 @@ describe('player_state source ordering and proto3 edge cases', () => {
       expect(applicationStore.getState().isPlaying).toBe(false)
       expect(applicationStore.getState().device).toBeNull()
       expect(applicationStore.getState().serverLastUpdatedAt).toBe(9000)
+    }
+  )
+
+  spotiTest(
+    'deduplicates identical canvas updates and bounds metadata caches while pinning active and history tracks',
+    async () => {
+      await import('./index')
+      const { handleSpotifyCanvasData, handleSpotifyTrackDataV1 } = await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      // 1. Canvas deduplication avoids redundant store updates
+      const canvasPayload = {
+        __typename: 'Track' as const,
+        uri: 'spotify:track:pinned-current',
+        canvas: {
+          fileId: 'f1',
+          type: 'VIDEO_LOOPING_RANDOM' as const,
+          uri: 'spotify:canvas:1',
+          url: 'https://canvaz.scdn.co/c1.mp4'
+        }
+      }
+      handleSpotifyCanvasData(canvasPayload)
+      const mapBefore = applicationStore.getState().canvasMap
+      handleSpotifyCanvasData(canvasPayload)
+      expect(applicationStore.getState().canvasMap).toBe(mapBefore)
+
+      // 2. Pin active & history tracks, then push >2,250 tracks to trigger bounded eviction
+      applicationStore.setState({
+        currentTrackUri: 'spotify:track:pinned-current',
+        playbackHistory: [{ trackUri: 'spotify:track:pinned-history', timestamp: 1000 }]
+      })
+      const batch = [
+        {
+          uri: 'spotify:track:pinned-current',
+          name: 'Pinned Current',
+          album: { uri: 'spotify:album:pinned-current', name: 'Album Current' },
+          artists: [{ uri: 'spotify:artist:pinned-current', name: 'Artist Current' }]
+        },
+        {
+          uri: 'spotify:track:pinned-history',
+          name: 'Pinned History',
+          album: { uri: 'spotify:album:pinned-history', name: 'Album History' },
+          artists: [{ uri: 'spotify:artist:pinned-history', name: 'Artist History' }]
+        },
+        ...Array.from({ length: 2_300 }, (_, i) => ({
+          uri: `spotify:track:bulk-${i}`,
+          name: `Bulk ${i}`,
+          album: { uri: `spotify:album:bulk-${i}`, name: `Bulk Album ${i}` },
+          artists: [{ uri: `spotify:artist:bulk-${i}`, name: `Bulk Artist ${i}` }]
+        }))
+      ]
+      handleSpotifyTrackDataV1(batch)
+
+      const state = applicationStore.getState()
+      expect(Object.keys(state.trackMap).length).toBeLessThanOrEqual(2_002)
+      expect(state.trackMap['spotify:track:pinned-current']).toBeDefined()
+      expect(state.trackMap['spotify:track:pinned-history']).toBeDefined()
+      expect(state.albumMap['spotify:album:pinned-history']).toBeDefined()
+      expect(state.artistMap['spotify:artist:pinned-history']).toBeDefined()
+      expect(state.trackMap['spotify:track:bulk-0']).toBeUndefined()
     }
   )
 })

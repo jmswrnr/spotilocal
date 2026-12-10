@@ -22,13 +22,12 @@ describe('User settings', async () => {
           applicationStore.setState({
             userSettings: {
               ...DEFAULT_USER_SETTINGS,
-              emptyFilesWhenPaused: false,
-              saveJsonFile: false
+              emptyFilesWhenPaused: false
             }
           })
 
           vi.clearAllMocks()
-          handleSpotifyTrackData(trackData as any)
+          handleSpotifyTrackData(trackData)
           handleSpotifyPlayerState(state1337TrackPaused)
 
           await expected1337TrackFileWrites()
@@ -43,12 +42,11 @@ describe('User settings', async () => {
         applicationStore.setState({
           userSettings: {
             ...DEFAULT_USER_SETTINGS,
-            emptyFilesWhenPaused: false,
-            saveJsonFile: false
+            emptyFilesWhenPaused: false
           }
         })
 
-        handleSpotifyTrackData(trackData as any)
+        handleSpotifyTrackData(trackData)
         handleSpotifyPlayerState(state1337TrackPlaying)
         vi.clearAllMocks()
         handleSpotifyPlayerState({
@@ -68,12 +66,11 @@ describe('User settings', async () => {
         applicationStore.setState({
           userSettings: {
             ...DEFAULT_USER_SETTINGS,
-            emptyFilesWhenPaused: true,
-            saveJsonFile: false
+            emptyFilesWhenPaused: true
           }
         })
 
-        handleSpotifyTrackData(trackData as any)
+        handleSpotifyTrackData(trackData)
         handleSpotifyPlayerState({
           timestamp: '1719432114603',
           is_paused: false,
@@ -105,13 +102,12 @@ describe('User settings', async () => {
           userSettings: {
             ...DEFAULT_USER_SETTINGS,
             saveTextFiles: true,
-            textFormat: '{artist} | {track} ({album})\\nNow Playing',
-            saveJsonFile: false
+            textFormat: '{artist} | {track} ({album})\\nNow Playing'
           }
         })
 
         vi.clearAllMocks()
-        handleSpotifyTrackData(trackData as any)
+        handleSpotifyTrackData(trackData)
         handleSpotifyPlayerState(state1337TrackPlaying)
 
         await vi.waitFor(() => {
@@ -153,13 +149,12 @@ describe('User settings', async () => {
             saveTextFiles: false,
             saveSmallImage: false,
             saveMediumImage: false,
-            saveLargeImage: false,
-            saveJsonFile: false
+            saveLargeImage: false
           }
         })
 
         vi.clearAllMocks()
-        handleSpotifyTrackData(trackData as any)
+        handleSpotifyTrackData(trackData)
         handleSpotifyPlayerState(state1337TrackPlaying)
 
         expect(fs.writeFile).not.toBeCalled()

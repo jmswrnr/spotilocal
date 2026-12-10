@@ -169,6 +169,106 @@ const trackEqual = (a: Track | undefined, b: Track): boolean =>
 const imagesEqual = (a: Images | undefined, b: Images): boolean =>
   Boolean(a && a.small === b.small && a.medium === b.medium && a.large === b.large)
 
+const MAX_TRACK_CACHE = 2_000
+const MAX_ALBUM_CACHE = 2_000
+const MAX_ARTIST_CACHE = 4_000
+const MAX_IMAGE_CACHE = 2_000
+const MAX_CANVAS_CACHE = 1_000
+const CACHE_PRUNE_HYSTERESIS = 250
+
+const pruneRecord = <T>(
+  record: Record<string, T>,
+  maxEntries: number,
+  pinned: Set<string>
+): void => {
+  const keys = Object.keys(record)
+  if (keys.length <= maxEntries + CACHE_PRUNE_HYSTERESIS) {
+    return
+  }
+  let remaining = keys.length
+  for (const key of keys) {
+    if (remaining <= maxEntries) {
+      break
+    }
+    if (pinned.has(key)) {
+      continue
+    }
+    delete record[key]
+    remaining -= 1
+  }
+}
+
+const pruneMetadataCaches = (state: ApplicationState): void => {
+  const needsTrackPrune =
+    Object.keys(state.trackMap).length > MAX_TRACK_CACHE + CACHE_PRUNE_HYSTERESIS
+  const needsAlbumPrune =
+    Object.keys(state.albumMap).length > MAX_ALBUM_CACHE + CACHE_PRUNE_HYSTERESIS
+  const needsArtistPrune =
+    Object.keys(state.artistMap).length > MAX_ARTIST_CACHE + CACHE_PRUNE_HYSTERESIS
+  const needsImagePrune =
+    Object.keys(state.imageUriUrlMap).length > MAX_IMAGE_CACHE + CACHE_PRUNE_HYSTERESIS
+  const needsCanvasPrune =
+    Object.keys(state.canvasMap).length > MAX_CANVAS_CACHE + CACHE_PRUNE_HYSTERESIS
+
+  if (
+    !needsTrackPrune &&
+    !needsAlbumPrune &&
+    !needsArtistPrune &&
+    !needsImagePrune &&
+    !needsCanvasPrune
+  ) {
+    return
+  }
+
+  const pinnedTracks = new Set<string>()
+  const pinnedAlbums = new Set<string>()
+  const pinnedArtists = new Set<string>()
+  const pinnedImages = new Set<string>()
+
+  const pinTrackUri = (uri: string | undefined) => {
+    if (!uri) return
+    pinnedTracks.add(uri)
+    pinnedImages.add(uri)
+    const track = Object.hasOwn(state.trackMap, uri) ? state.trackMap[uri] : undefined
+    if (track) {
+      pinnedTracks.add(track.uri)
+      pinnedImages.add(track.uri)
+      if (track.linkedFromUri) {
+        pinnedTracks.add(track.linkedFromUri)
+      }
+      pinnedAlbums.add(track.albumUri)
+      pinnedImages.add(track.albumUri)
+      for (const artistUri of track.artistUris) {
+        pinnedArtists.add(artistUri)
+      }
+    }
+  }
+
+  pinTrackUri(state.currentTrackUri)
+  pinTrackUri(state.currentTrackMetadata?.requested_uri)
+  if (state.current && state.current.type === 'track') {
+    pinTrackUri(state.current.uri)
+  }
+  if (state.queueNextTracks) {
+    for (const item of state.queueNextTracks) {
+      pinTrackUri(item.uri)
+      pinTrackUri(item.metadata?.requested_uri)
+    }
+  }
+  for (const item of state.previous) {
+    pinTrackUri(item.uri)
+  }
+  for (const entry of state.playbackHistory) {
+    pinTrackUri(entry.trackUri)
+  }
+
+  if (needsTrackPrune) pruneRecord(state.trackMap, MAX_TRACK_CACHE, pinnedTracks)
+  if (needsAlbumPrune) pruneRecord(state.albumMap, MAX_ALBUM_CACHE, pinnedAlbums)
+  if (needsArtistPrune) pruneRecord(state.artistMap, MAX_ARTIST_CACHE, pinnedArtists)
+  if (needsImagePrune) pruneRecord(state.imageUriUrlMap, MAX_IMAGE_CACHE, pinnedImages)
+  if (needsCanvasPrune) pruneRecord(state.canvasMap, MAX_CANVAS_CACHE, pinnedTracks)
+}
+
 export const handleSpotifyTrackDataV1 = (tracks: TrackDataV1[] | undefined) => {
   if (!tracks || !Array.isArray(tracks)) {
     return
@@ -283,6 +383,7 @@ export const handleSpotifyTrackDataV1 = (tracks: TrackDataV1[] | undefined) => {
           }
         }
       }
+      pruneMetadataCaches(state)
     })
   )
 }
@@ -298,9 +399,22 @@ export const handleSpotifyCanvasData = (data: CanvasData) => {
     return
   }
 
+  const currentMap = applicationStore.getState().canvasMap
+  const existing = Object.hasOwn(currentMap, data.uri) ? currentMap[data.uri] : undefined
+  if (
+    existing &&
+    existing.url === data.canvas.url &&
+    existing.uri === data.canvas.uri &&
+    existing.fileId === data.canvas.fileId &&
+    existing.type === data.canvas.type
+  ) {
+    return
+  }
+
   applicationStore.setState(
     produce<ApplicationState>((state) => {
       state.canvasMap[data.uri] = data.canvas
+      pruneMetadataCaches(state)
     })
   )
 }
@@ -520,11 +634,6 @@ export const handleSpotifyPlayerState = (
       } else if (nextTrackUri) {
         state.queueNextTracks = []
       }
-      if (Array.isArray(player_state.prev_tracks)) {
-        state.queuePrevTracks = player_state.prev_tracks as ContextTrack[]
-      } else if (nextTrackUri) {
-        state.queuePrevTracks = []
-      }
 
       if (state.currentTrackUri && meta) {
         const small = spotifyImageToUrl(meta.image_small_url)
@@ -541,6 +650,7 @@ export const handleSpotifyPlayerState = (
             : undefined
           if (!imagesEqual(existingImages, images)) {
             state.imageUriUrlMap[state.currentTrackUri] = images
+            pruneMetadataCaches(state)
           }
         }
       }

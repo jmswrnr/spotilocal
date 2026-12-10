@@ -95,7 +95,7 @@ describe('History Exporter', () => {
       vi.setSystemTime(new Date(TS_13))
       const { handleSpotifyPlayerState, handleSpotifyTrackDataV1: handleSpotifyTrackData } =
         await import('../api-handlers')
-      handleSpotifyTrackData(trackData as any)
+      handleSpotifyTrackData(trackData)
       handleSpotifyPlayerState({
         ...state1337TrackPlaying,
         playback_id: 'playback1'
@@ -125,7 +125,7 @@ describe('History Exporter', () => {
       vi.setSystemTime(new Date(TS_13))
       const { handleSpotifyPlayerState, handleSpotifyTrackDataV1: handleSpotifyTrackData } =
         await import('../api-handlers')
-      handleSpotifyTrackData(trackData as any)
+      handleSpotifyTrackData(trackData)
       handleSpotifyPlayerState({
         ...state1337TrackPlaying,
         playback_id: 'playback1'
@@ -151,7 +151,7 @@ describe('History Exporter', () => {
         const { handleSpotifyPlayerState, handleSpotifyTrackDataV1: handleSpotifyTrackData } =
           await import('../api-handlers')
         const { clearHistory } = await import('./history')
-        handleSpotifyTrackData(trackData as any)
+        handleSpotifyTrackData(trackData)
         handleSpotifyPlayerState({
           ...state1337TrackPlaying,
           playback_id: 'playback1'
@@ -261,7 +261,7 @@ describe('History Updater', () => {
       expect(applicationStore.getState().playbackHistory).toStrictEqual([])
 
       // Pausing and playing the same track does not add duplicate
-      handleSpotifyTrackData(trackData as any)
+      handleSpotifyTrackData(trackData)
       handleSpotifyPlayerState({
         ...state1337TrackPlaying,
         playback_id: 'playback1'
@@ -343,7 +343,7 @@ describe('History Updater', () => {
           })
       )
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
       handleSpotifyPlayerState({
         ...state1337TrackPlaying,
         playback_id: 'pb-race-1'
@@ -390,7 +390,7 @@ describe('History Updater', () => {
   )
 
   spotiTest(
-    'resetPlaybackState on logout preserves saved history files/metadata and deletes recent-tracks.json',
+    'resetPlaybackState on logout preserves saved history files/metadata and clears session previous[]',
     async ({ trackData, state1337TrackPlaying }) => {
       vi.setSystemTime(new Date(TS_13))
 
@@ -407,7 +407,7 @@ describe('History Updater', () => {
         }
       })
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
       handleSpotifyPlayerState({
         ...state1337TrackPlaying,
         playback_id: 'pb-logout-1'
@@ -441,10 +441,125 @@ describe('History Updater', () => {
         .mocked(fs.writeFile)
         .mock.calls.filter(([filePath]) => String(filePath).includes('Spotilocal_History'))
       expect(historyWrites).toHaveLength(0)
+    }
+  )
 
-      // recent-tracks.json must be deleted from disk on logout
-      const unlinkPaths = vi.mocked(fs.unlink).mock.calls.map(([p]) => String(p))
-      expect(unlinkPaths.some((p) => p.endsWith('recent-tracks.json'))).toBe(true)
+  spotiTest(
+    'records relinked V2 tracks under requested_uri before trackMap populates and exports metadata-fallback tracks',
+    async () => {
+      vi.setSystemTime(new Date(TS_13))
+
+      await import('../index')
+      const { applicationStore } = await import('../../state')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } = await import('../api-handlers')
+
+      applicationStore.setState({
+        userSettings: {
+          ...DEFAULT_USER_SETTINGS,
+          enableHistory: true
+        }
+      })
+
+      // 1. Relinked track starts BEFORE V2 GraphQL returns -> should record under requested_uri
+      handleSpotifyPlayerState({
+        timestamp: '1719432114603',
+        is_paused: false,
+        playback_id: 'pb-relink-v2',
+        track: {
+          uri: 'spotify:track:regional-alias',
+          metadata: {
+            requested_uri: 'spotify:track:canonical-v2',
+            title: 'Fallback Title',
+            album_title: 'Fallback Album',
+            artist_name: 'Fallback Artist'
+          }
+        }
+      })
+
+      expect(applicationStore.getState().playbackHistory[0]?.trackUri).toBe(
+        'spotify:track:canonical-v2'
+      )
+
+      // Even before V2 resolves, fallback metadata writes cleanly to .txt and .csv
+      await vi.advanceTimersByTimeAsync(300)
+      expect(fs.writeFile).toHaveBeenCalledWith(
+        expect.stringContaining('Spotilocal_History.txt'),
+        'Fallback Title - Fallback Artist',
+        'utf-8'
+      )
+
+      // 2. V2 GraphQL lands later keyed under requested_uri -> enriches and re-exports history
+      vi.clearAllMocks()
+      handleSpotifyTrackDataV2([
+        {
+          uri: 'spotify:track:canonical-v2',
+          name: 'Canonical V2 Track',
+          albumOfTrack: { uri: 'spotify:album:v2', name: 'Canonical V2 Album' },
+          artists: {
+            items: [{ uri: 'spotify:artist:v2', profile: { name: 'Canonical V2 Artist' } }]
+          }
+        }
+      ])
+
+      await vi.advanceTimersByTimeAsync(300)
+      expect(fs.writeFile).toHaveBeenCalledWith(
+        expect.stringContaining('Spotilocal_History.txt'),
+        'Canonical V2 Track - Canonical V2 Artist',
+        'utf-8'
+      )
+    }
+  )
+
+  spotiTest(
+    'flushPendingHistoryWrite awaits an already in-flight write after the debounce timer has fired',
+    async ({ trackData, state1337TrackPlaying }) => {
+      vi.setSystemTime(new Date(TS_13))
+
+      await import('../index')
+      const { applicationStore } = await import('../../state')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV1 } = await import('../api-handlers')
+      const { flushPendingHistoryWrite } = await import('./history')
+
+      let releaseWrite!: () => void
+
+      applicationStore.setState({
+        userSettings: {
+          ...DEFAULT_USER_SETTINGS,
+          enableHistory: true
+        }
+      })
+      handleSpotifyTrackDataV1(trackData)
+      handleSpotifyPlayerState({
+        ...state1337TrackPlaying,
+        playback_id: 'pb-inflight-1'
+      })
+
+      // Pause the debounced Spotilocal_History.json write while it is in flight
+      let pausedHistoryWrite = false
+      vi.mocked(fs.writeFile).mockImplementation(async (filePath) => {
+        if (!pausedHistoryWrite && String(filePath).includes('Spotilocal_History.json')) {
+          pausedHistoryWrite = true
+          await new Promise<void>((resolve) => {
+            releaseWrite = resolve
+          })
+        }
+      })
+
+      // Advance past debounce so writeHistoryFiles starts and pauses on fs.writeFile
+      await vi.advanceTimersByTimeAsync(260)
+      expect(pausedHistoryWrite).toBe(true)
+
+      let flushed = false
+      const flushPromise = flushPendingHistoryWrite().then(() => {
+        flushed = true
+      })
+      await Promise.resolve()
+      expect(flushed).toBe(false)
+
+      releaseWrite()
+      await flushPromise
+      expect(flushed).toBe(true)
+      vi.mocked(fs.writeFile).mockReset()
     }
   )
 })

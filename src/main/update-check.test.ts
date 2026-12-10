@@ -237,4 +237,61 @@ describe('checkForGithubUpdate (stable & beta channels)', () => {
       hasStableRelease: null
     })
   })
+
+  it('ignores legacy 0.x stable releases (e.g. v0.1.1) for hasStableRelease and beta-to-stable downgrades', async () => {
+    const legacyOnlyList = mockJsonResponse([
+      {
+        tag_name: 'v1.0.0-beta.0',
+        html_url: 'https://github.com/jmswrnr/spotilocal/releases/tag/v1.0.0-beta.0',
+        draft: false,
+        prerelease: true
+      },
+      {
+        tag_name: 'v0.1.1',
+        html_url: 'https://github.com/jmswrnr/spotilocal/releases/tag/v0.1.1',
+        draft: false,
+        prerelease: false
+      }
+    ])
+
+    const betaRes = await checkForGithubUpdate({
+      currentVersion: '1.0.0-beta.0',
+      allowPrerelease: true,
+      fetchImpl: legacyOnlyList
+    })
+    expect(betaRes).toEqual({
+      ok: true,
+      isUpdateAvailable: false,
+      latestVersion: '1.0.0-beta.0',
+      releaseUrl: null,
+      hasStableRelease: false
+    })
+
+    const legacyLatest = {
+      tag_name: 'v0.1.1',
+      html_url: 'https://github.com/jmswrnr/spotilocal/releases/tag/v0.1.1',
+      draft: false,
+      prerelease: false
+    }
+    const forcedDowngrade = await checkForGithubUpdate({
+      currentVersion: '1.0.0-beta.0',
+      allowPrerelease: false,
+      allowDowngrade: true,
+      fetchImpl: mockJsonResponse(legacyLatest)
+    })
+    expect(forcedDowngrade).toEqual({
+      ok: true,
+      isUpdateAvailable: false,
+      latestVersion: null,
+      releaseUrl: null,
+      hasStableRelease: false
+    })
+
+    expect(
+      await checkHasStableRelease({
+        currentVersion: '1.0.0-beta.0',
+        fetchImpl: mockJsonResponse(legacyLatest)
+      })
+    ).toBe(false)
+  })
 })

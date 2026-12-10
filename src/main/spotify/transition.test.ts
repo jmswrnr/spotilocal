@@ -243,6 +243,28 @@ describe('Mix curve parsing & handoff estimation', () => {
     )
     expect(estimateHandoffRatio(earlyCurves)).toBeCloseTo(0.2, 2)
   })
+
+  spotiTest('rejects non-finite curve segment bounds cleanly', () => {
+    expect(
+      parseSpotifyCurve(
+        JSON.stringify([
+          {
+            start_point: Number.NaN,
+            end_point: 1,
+            fade_curve: [
+              { x: 0, y: 0 },
+              { x: 1, y: 1 }
+            ]
+          }
+        ])
+      )
+    ).toBeNull()
+    expect(
+      parseSpotifyCurve(
+        '[{"start_point":null,"end_point":1,"fade_curve":[{"x":0,"y":0},{"x":1,"y":1}]}]'
+      )
+    ).toBeNull()
+  })
 })
 
 describe('Mix & Crossfade transition lifecycle', () => {
@@ -268,7 +290,7 @@ describe('Mix & Crossfade transition lifecycle', () => {
         }
       })
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
 
       // 1. Track A playing -> upcoming Mix transition immediately exposed
       handleSpotifyPlayerState({
@@ -387,7 +409,7 @@ describe('Mix & Crossfade transition lifecycle', () => {
       const { handleSpotifyTrackDataV1, handleSpotifyPlayerState } = await import('./api-handlers')
       const { applicationStore } = await import('../state')
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
       handleSpotifyPlayerState({
         timestamp: '1000000',
         is_paused: false,
@@ -468,7 +490,7 @@ describe('Mix & Crossfade transition lifecycle', () => {
       const { handleSpotifyTrackDataV1, handleSpotifyPlayerState } = await import('./api-handlers')
       const { applicationStore } = await import('../state')
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
 
       // 1. Track A with 5000ms Crossfade (meta.duration=174880, duration=169880)
       handleSpotifyPlayerState({
@@ -559,7 +581,7 @@ describe('Mix & Crossfade transition lifecycle', () => {
       })
 
       // Load ONLY track 1337 first (888 is NOT in trackMap yet!)
-      handleSpotifyTrackDataV1([trackData[0]] as any)
+      handleSpotifyTrackDataV1([trackData[0]])
       handleSpotifyPlayerState({
         timestamp: '3000000',
         is_paused: false,
@@ -594,7 +616,7 @@ describe('Mix & Crossfade transition lifecycle', () => {
 
       // 90ms later Track B metadata arrives -> publishes `current = Track B` AND `transition = active` atomically!
       vi.advanceTimersByTime(90)
-      handleSpotifyTrackDataV1([trackData[1]] as any)
+      handleSpotifyTrackDataV1([trackData[1]])
       const state = applicationStore.getState()
       expect(state.isStateHealthy).toBe(true)
       expect(state.current?.uri).toBe('spotify:track:888')
@@ -646,7 +668,7 @@ describe('Mix & Crossfade transition lifecycle', () => {
       const { applicationStore } = await import('../state')
       const { handleSpotifyPlayerState, handleSpotifyTrackDataV1 } = await import('./api-handlers')
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
       handleSpotifyTrackDataV1([
         {
           uri: 'spotify:track:999',
@@ -752,7 +774,7 @@ describe('Mix & Crossfade transition lifecycle', () => {
       const { handleSpotifyTrackDataV1, handleSpotifyPlayerState } = await import('./api-handlers')
       const { applicationStore } = await import('../state')
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
       handleSpotifyPlayerState({
         timestamp: '1000000',
         is_paused: false,
@@ -829,7 +851,7 @@ describe('Mix & Crossfade transition lifecycle', () => {
       const { handleSpotifyTrackDataV1, handleSpotifyPlayerState } = await import('./api-handlers')
       const { applicationStore } = await import('../state')
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
 
       // 1. Track A at 0:10 (far from 227120 fade-out) manually skipped to Track B with fade_in_start_time=0 -> NO fake Mix
       handleSpotifyPlayerState({
@@ -939,7 +961,7 @@ describe('Mix & Crossfade transition lifecycle', () => {
       const { resetPlaybackState } = await import('./resolver')
       const { applicationStore } = await import('../state')
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
       handleSpotifyPlayerState({
         timestamp: '6000000',
         is_paused: false,
@@ -1000,7 +1022,7 @@ describe('Mix & Crossfade transition lifecycle', () => {
 
       // Track metadata for requested_uri ('spotify:track:888') arrives late -> current.uri upgrades
       // from 'spotify:track:playing-id' to 'spotify:track:888' WITHOUT pushing a ghost entry into previous[]
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
       const state = applicationStore.getState()
       expect(state.current?.uri).toBe('spotify:track:888')
       expect(state.previous).toHaveLength(0)
@@ -1037,7 +1059,7 @@ describe('Mix & Crossfade transition lifecycle', () => {
           })
         ).toBe(0.5)
 
-        handleSpotifyTrackDataV1([trackData[0]] as any) // only Track A cached initially
+        handleSpotifyTrackDataV1([trackData[0]]) // only Track A cached initially
 
         // Track A with short 1000ms crossfade
         handleSpotifyPlayerState({
@@ -1064,7 +1086,7 @@ describe('Mix & Crossfade transition lifecycle', () => {
         // Advance past the 1000ms crossfade end BEFORE UNHEALTHY_FALLBACK_MS (2000ms)
         await vi.advanceTimersByTimeAsync(1100)
         // Now Track B metadata arrives at t + 1100ms -> must NOT re-detect an expired active transition
-        handleSpotifyTrackDataV1([trackData[1]] as any)
+        handleSpotifyTrackDataV1([trackData[1]])
         expect(applicationStore.getState().transition).toBeNull()
 
         // Test combined scrub + resume during an active paused crossfade
@@ -1167,25 +1189,74 @@ describe('Mix & Crossfade transition lifecycle', () => {
       const { parseTransitionCurves, parseTransitionEffects } = await import('./transition')
       const outMeta: Record<string, string> = {
         'audio.fade_out_curves': JSON.stringify([
-          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 1 }, { x: 1, y: 0 }] }
+          {
+            start_point: 0,
+            end_point: 1,
+            fade_curve: [
+              { x: 0, y: 1 },
+              { x: 1, y: 0 }
+            ]
+          }
         ]),
         'audio.fade_out_eq_mid_gain_curves': JSON.stringify([
-          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 0.5 }, { x: 1, y: 0.2 }] }
+          {
+            start_point: 0,
+            end_point: 1,
+            fade_curve: [
+              { x: 0, y: 0.5 },
+              { x: 1, y: 0.2 }
+            ]
+          }
         ]),
         'audio.fade_out_eq_high_gain_curves': JSON.stringify([
-          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 0.5 }, { x: 1, y: 0.2 }] }
+          {
+            start_point: 0,
+            end_point: 1,
+            fade_curve: [
+              { x: 0, y: 0.5 },
+              { x: 1, y: 0.2 }
+            ]
+          }
         ]),
         'audio.fade_out_filter_resonance_curves': JSON.stringify([
-          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 0.5 }, { x: 1, y: 0.5 }] }
+          {
+            start_point: 0,
+            end_point: 1,
+            fade_curve: [
+              { x: 0, y: 0.5 },
+              { x: 1, y: 0.5 }
+            ]
+          }
         ]),
         'audio.fade_out_noise_color_curves': JSON.stringify([
-          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 0.5 }, { x: 1, y: 0.83 }] }
+          {
+            start_point: 0,
+            end_point: 1,
+            fade_curve: [
+              { x: 0, y: 0.5 },
+              { x: 1, y: 0.83 }
+            ]
+          }
         ]),
         'audio.fade_out_echo_dry_wet_curves': JSON.stringify([
-          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 0 }, { x: 1, y: 0.5 }] }
+          {
+            start_point: 0,
+            end_point: 1,
+            fade_curve: [
+              { x: 0, y: 0 },
+              { x: 1, y: 0.5 }
+            ]
+          }
         ]),
         'audio.fade_out_echo_feedback_curves': JSON.stringify([
-          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 0.67 }, { x: 1, y: 0.67 }] }
+          {
+            start_point: 0,
+            end_point: 1,
+            fade_curve: [
+              { x: 0, y: 0.67 },
+              { x: 1, y: 0.67 }
+            ]
+          }
         ]),
         'audio.fade_out_echo_delay_time_curves': JSON.stringify([
           {
@@ -1198,19 +1269,54 @@ describe('Mix & Crossfade transition lifecycle', () => {
           }
         ]),
         'audio.fade_out_delay_dry_wet_curves': JSON.stringify([
-          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 0 }, { x: 1, y: 0.5 }] }
+          {
+            start_point: 0,
+            end_point: 1,
+            fade_curve: [
+              { x: 0, y: 0 },
+              { x: 1, y: 0.5 }
+            ]
+          }
         ]),
         'audio.fade_out_delay_delay_time_curves': JSON.stringify([
-          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 172.41 }, { x: 1, y: 172.41 }] }
+          {
+            start_point: 0,
+            end_point: 1,
+            fade_curve: [
+              { x: 0, y: 172.41 },
+              { x: 1, y: 172.41 }
+            ]
+          }
         ]),
         'audio.fade_out_reverb_dry_wet_curves': JSON.stringify([
-          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 0 }, { x: 1, y: 0.5 }] }
+          {
+            start_point: 0,
+            end_point: 1,
+            fade_curve: [
+              { x: 0, y: 0 },
+              { x: 1, y: 0.5 }
+            ]
+          }
         ]),
         'audio.fade_out_reverb_decay_time_curves': JSON.stringify([
-          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 7260 }, { x: 1, y: 7260 }] }
+          {
+            start_point: 0,
+            end_point: 1,
+            fade_curve: [
+              { x: 0, y: 7260 },
+              { x: 1, y: 7260 }
+            ]
+          }
         ]),
         'audio.fade_out_roll_time_curves': JSON.stringify([
-          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 5517 }, { x: 1, y: 5517 }] }
+          {
+            start_point: 0,
+            end_point: 1,
+            fade_curve: [
+              { x: 0, y: 5517 },
+              { x: 1, y: 5517 }
+            ]
+          }
         ])
       }
 
@@ -1239,7 +1345,7 @@ describe('Mix & Crossfade transition lifecycle', () => {
       const { handleSpotifyTrackDataV1, handleSpotifyPlayerState } = await import('./api-handlers')
       const { applicationStore } = await import('../state')
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
 
       // 1. Normal Track A playing first
       handleSpotifyPlayerState({
@@ -1260,7 +1366,14 @@ describe('Mix & Crossfade transition lifecycle', () => {
         ...BLEND_OUT_META,
         is_transition_preview: 'true',
         'audio.fade_out_roll_time_curves': JSON.stringify([
-          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 5517 }, { x: 1, y: 5517 }] }
+          {
+            start_point: 0,
+            end_point: 1,
+            fade_curve: [
+              { x: 0, y: 5517 },
+              { x: 1, y: 5517 }
+            ]
+          }
         ])
       }
       const previewInMeta = {

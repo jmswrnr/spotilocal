@@ -310,7 +310,8 @@ button.item:hover {
 }
 
 button.item:disabled {
-  opacity: 0.6;
+  opacity: 0.45;
+  cursor: default;
 }
 
 button.item:disabled:hover {
@@ -344,11 +345,6 @@ button.item:disabled:hover {
 .copied .icon {
   color: var(--green) !important;
   font-weight: 500;
-}
-
-button.item:disabled {
-  opacity: 0.45;
-  pointer-events: none;
 }
 
 .item input.port-input {

@@ -115,7 +115,7 @@ describe('Cover Art Sizes', async () => {
             saveLargeImage: true
           }
         })
-        handleSpotifyTrackData(trackData as any)
+        handleSpotifyTrackData(trackData)
         handleSpotifyPlayerState(state1337TrackPlaying)
         await Promise.all([
           vi.waitFor(() => {
@@ -152,7 +152,7 @@ describe('Cover Art Sizes', async () => {
           saveLargeImage: true
         }
       })
-      handleSpotifyTrackData(trackData as any)
+      handleSpotifyTrackData(trackData)
       handleSpotifyPlayerState(state1337TrackPlaying)
       await Promise.all([
         vi.waitFor(() => {
@@ -191,7 +191,7 @@ describe('Cover Art Sizes', async () => {
       }
     })
     vi.clearAllMocks()
-    handleSpotifyTrackData(trackData as any)
+    handleSpotifyTrackData(trackData)
     handleSpotifyPlayerState(state1337TrackPlaying)
     await Promise.all([
       vi.waitFor(() => {
@@ -217,7 +217,7 @@ describe('Cover Art Sizes', async () => {
       }
     })
     vi.clearAllMocks()
-    handleSpotifyTrackData(trackData as any)
+    handleSpotifyTrackData(trackData)
     handleSpotifyPlayerState(state1337TrackPlaying)
     await Promise.all([
       vi.waitFor(() => {
@@ -243,7 +243,7 @@ describe('Cover Art Sizes', async () => {
       }
     })
     vi.clearAllMocks()
-    handleSpotifyTrackData(trackData as any)
+    handleSpotifyTrackData(trackData)
     handleSpotifyPlayerState(state1337TrackPlaying)
     await Promise.all([
       vi.waitFor(() => {
@@ -273,7 +273,7 @@ describe('Cover Art Sizes', async () => {
         }
       })
 
-      handleSpotifyTrackDataV1([trackData[0]] as any)
+      handleSpotifyTrackDataV1([trackData[0]])
       handleSpotifyPlayerState(state1337TrackPlaying)
       await vi.waitFor(() => {
         expect(fs.writeFile).toBeCalledWith(
@@ -295,7 +295,7 @@ describe('Cover Art Sizes', async () => {
 
       // Metadata arrives, but fetchImage fails -> writes transparent1px (no stale Track A art)
       vi.spyOn(fetchMod, 'fetchImage').mockRejectedValueOnce(new Error('CDN 503'))
-      handleSpotifyTrackDataV1([trackData[1]] as any)
+      handleSpotifyTrackDataV1([trackData[1]])
       await vi.waitFor(() => {
         expect(fs.writeFile).toBeCalledWith(
           path.join('/mocked-output/dir/Output/', 'Spotilocal_Medium.png'),
@@ -352,7 +352,7 @@ describe('Cover Art Sizes', async () => {
             })
         )
 
-      handleSpotifyTrackDataV1([trackData[0]] as any)
+      handleSpotifyTrackDataV1([trackData[0]])
       // Request #1 starts for Track A
       handleSpotifyPlayerState(state1337TrackPlaying)
       // Pause blanks cover, then resume starts Request #2 for the same URL

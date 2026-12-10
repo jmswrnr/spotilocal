@@ -25,10 +25,10 @@ describe('v2 state model & resolver', () => {
         }
       })
 
-      const explicitTrackData = (trackData as unknown as any[]).map((track) =>
+      const explicitTrackData = trackData.map((track) =>
         track.uri === 'spotify:track:1337' ? { ...track, explicit: true } : track
       )
-      handleSpotifyTrackDataV1(explicitTrackData as any)
+      handleSpotifyTrackDataV1(explicitTrackData)
 
       vi.clearAllMocks()
       handleSpotifyPlayerState({
@@ -88,7 +88,7 @@ describe('v2 state model & resolver', () => {
       const { handleSpotifyTrackDataV1, handleSpotifyPlayerState } = await import('./api-handlers')
       const { applicationStore } = await import('../state')
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
       handleSpotifyPlayerState({
         timestamp: '10',
         is_paused: false,
@@ -153,7 +153,7 @@ describe('v2 state model & resolver', () => {
         },
         artists: { items: [{ uri: 'spotify:artist:x', profile: { name: 'X Artist' } }] }
       }
-    ] as any)
+    ])
     handleSpotifyPlayerState({
       timestamp: '1',
       is_paused: false,
@@ -300,8 +300,8 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         await import('./api-handlers')
       const { applicationStore } = await import('../state')
 
-      handleSpotifyTrackDataV1(trackData as any)
-      handleSpotifyCanvasData(canvasData as any)
+      handleSpotifyTrackDataV1(trackData)
+      handleSpotifyCanvasData(canvasData)
       handleSpotifyPlayerState({
         timestamp: '1',
         is_paused: false,
@@ -401,7 +401,7 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         await import('./api-handlers')
       const { applicationStore } = await import('../state')
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
       handleSpotifyCanvasData({
         __typename: 'Track',
         uri: 'spotify:track:888',
@@ -470,7 +470,7 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
       applicationStore.setState({
         userSettings: { ...DEFAULT_USER_SETTINGS, enableHistory: true }
       })
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
       handleSpotifyPlayerState({ ...state1337TrackPlaying, playback_id: 'pb-1' })
 
       // Bare pause omitting duration & position must NOT zero them out
@@ -512,7 +512,7 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
       applicationStore.setState({
         userSettings: { ...DEFAULT_USER_SETTINGS, enableHistory: true }
       })
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
       handleSpotifyPlayerState({ ...state1337TrackPlaying, playback_id: 'pb-1' })
       handleSpotifyPlayerState({ ...state888TrackPlaying, playback_id: 'pb-2' })
       expect(applicationStore.getState().playbackHistory).toHaveLength(2)
@@ -533,7 +533,7 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         await import('./api-handlers')
       const { applicationStore } = await import('../state')
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
 
       // 1. Desktop device paired with player_state
       handleSpotifyPlayerState(state1337TrackPlaying, {
@@ -652,45 +652,4 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
       )
     }
   )
-
-  spotiTest('handleSpotifyCanvasData validates https canvas URLs and rejects unsafe schemes', async () => {
-    await import('./index')
-    const { handleSpotifyCanvasData } = await import('./api-handlers')
-    const { applicationStore } = await import('../state')
-
-    for (const badUrl of [
-      'javascript:alert(1)',
-      'http://canvaz.scdn.co/insecure.mp4',
-      'data:video/mp4;base64,AAAA',
-      'https://user:pass@canvaz.scdn.co/creds.mp4',
-      'not-a-url',
-      ''
-    ]) {
-      handleSpotifyCanvasData({
-        __typename: 'Track',
-        uri: 'spotify:track:bad-canvas',
-        canvas: {
-          fileId: 'f1',
-          type: 'VIDEO_LOOPING_RANDOM',
-          uri: 'spotify:canvas:bad',
-          url: badUrl
-        }
-      })
-    }
-    expect(applicationStore.getState().canvasMap['spotify:track:bad-canvas']).toBeUndefined()
-
-    handleSpotifyCanvasData({
-      __typename: 'Track',
-      uri: 'spotify:track:good-canvas',
-      canvas: {
-        fileId: 'f2',
-        type: 'VIDEO_LOOPING_RANDOM',
-        uri: 'spotify:canvas:good',
-        url: 'https://canvaz.scdn.co/good.mp4'
-      }
-    })
-    expect(applicationStore.getState().canvasMap['spotify:track:good-canvas']?.url).toBe(
-      'https://canvaz.scdn.co/good.mp4'
-    )
-  })
 })

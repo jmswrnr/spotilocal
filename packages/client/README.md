@@ -168,7 +168,7 @@ const state = await fetchSpotilocalState({ curves: true, queue: 5, previous: 5 }
 
 Both accept `{ baseUrl?, host?, port?, fetch?, signal? }` and throw `SpotilocalClientError` on HTTP errors (`fetchSpotilocalState` also validates `schemaVersion` and accepts the opt-in `{ transitions?, curves?, queue?, previous? }` query options).
 
-### Bring your own WebSocket (or `Spotilocal.json`)
+### Bring your own WebSocket
 
 Every export in `@spotilocal/client/helpers` works directly on raw `SpotilocalState` — no `createSpotilocalClient` required. Spotilocal sends `{ command: 'state', value: SpotilocalState }` on connect followed by `{ command: 'patch', value: Partial<SpotilocalState> }` diffs (pass `?patches=false` for full snapshots):
 

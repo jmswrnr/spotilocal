@@ -1,8 +1,9 @@
 import { expect, test, vi } from 'vitest'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import type { CanvasData, TrackDataV1 } from '../spotify/api-handlers'
 
-const trackData = [
+const trackData: TrackDataV1[] = [
   {
     uri: 'spotify:track:1337',
     name: '1337 Track',
@@ -68,7 +69,7 @@ const trackData = [
       uri: 'spotify:track:1234'
     }
   }
-] as const
+]
 
 const state1337TrackPaused = {
   timestamp: '1719432114603',
@@ -103,7 +104,7 @@ const state888TrackPlaying = {
   }
 } as const
 
-const canvasData = {
+const canvasData: CanvasData = {
   __typename: 'Track',
   uri: 'spotify:track:1337',
   canvas: {
@@ -112,7 +113,7 @@ const canvasData = {
     uri: 'spotify:canvas:1337',
     url: 'https://canvas-url-1337.mp4'
   }
-} as const
+}
 
 const expectBlankTextFilesWrites = async () => {
   expect(fs.writeFile).toBeCalledWith(path.join('/mocked-output/dir/Output/', 'Spotilocal.txt'), '')
@@ -220,14 +221,28 @@ vi.mock('@fast-csv/format', () => ({
   writeToString: vi.fn().mockResolvedValue('Track,Artists,Album,Time')
 }))
 
-export const spotiTest = test.extend({
+export const spotiTest = test.extend<{
+  expected1337TrackFileWrites: typeof expected1337TrackFileWrites
+  expectBlankTextFilesWrites: typeof expectBlankTextFilesWrites
+  trackData: TrackDataV1[]
+  canvasData: CanvasData
+  state1337TrackPaused: typeof state1337TrackPaused
+  state1337TrackPlaying: typeof state1337TrackPlaying
+  state888TrackPaused: typeof state888TrackPaused
+  state888TrackPlaying: typeof state888TrackPlaying
+}>({
   // eslint-disable-next-line no-empty-pattern
-  expected1337TrackFileWrites: (async ({}, use) =>
-    use(expected1337TrackFileWrites)) as typeof expected1337TrackFileWrites,
+  expected1337TrackFileWrites: async ({}, use) => {
+    await use(expected1337TrackFileWrites)
+  },
   // eslint-disable-next-line no-empty-pattern
-  expectBlankTextFilesWrites: (async ({}, use) =>
-    use(expectBlankTextFilesWrites)) as typeof expectBlankTextFilesWrites,
-  trackData,
+  expectBlankTextFilesWrites: async ({}, use) => {
+    await use(expectBlankTextFilesWrites)
+  },
+  // eslint-disable-next-line no-empty-pattern
+  trackData: async ({}, use) => {
+    await use(trackData)
+  },
   canvasData,
   state1337TrackPaused,
   state1337TrackPlaying,

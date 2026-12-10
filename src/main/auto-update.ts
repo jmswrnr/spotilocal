@@ -1,9 +1,13 @@
 import { app, autoUpdater as electronAutoUpdater } from 'electron'
 import electronUpdater, { type AppUpdater } from 'electron-updater'
-import { gt, lt, prerelease, valid } from 'semver'
+import { gt, gte, lt, prerelease, valid } from 'semver'
 import type { ApplicationState } from '@shared/types/state'
 import { applicationStore } from './state'
-import { checkForGithubUpdate, checkHasStableRelease } from './update-check'
+import {
+  checkForGithubUpdate,
+  checkHasStableRelease,
+  MIN_COMPATIBLE_STABLE_VERSION
+} from './update-check'
 import { logger } from './logger'
 
 // Full in-app self-update is only wired for the packaged Windows NSIS build:
@@ -50,7 +54,7 @@ const isVersionAllowedForChannel = (version: string | null): boolean => {
   }
   const pre = prerelease(version)
   if (!pre) {
-    return true
+    return gte(version, MIN_COMPATIBLE_STABLE_VERSION)
   }
   return shouldAllowPrerelease() && String(pre[0]) === 'beta'
 }

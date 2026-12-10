@@ -12,7 +12,8 @@ type OverlayView =
   | { mode: 'track'; item: SpotilocalCurrent }
   | { mode: 'transition'; from: SpotilocalCurrent; to: SpotilocalCurrent }
 
-const itemKey = (item: SpotilocalCurrent) => `${item.type}:${item.uri ?? item.name}:${item.name}`
+const itemKey = (item: SpotilocalCurrent) =>
+  `${item.type}:${item.uri ?? item.name}:${item.name}:${getDisplaySubtitle(item)}:${getArtworkUrl(item, 'large') ?? ''}`
 const easeInOut = (t: number) => t * t * (3 - 2 * t)
 
 /**

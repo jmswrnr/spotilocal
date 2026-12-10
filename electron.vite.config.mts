@@ -1,12 +1,17 @@
-import { resolve } from 'path'
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'electron-vite'
 import react from '@vitejs/plugin-react'
 
-import { version } from './package.json'
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const { version } = JSON.parse(
+  readFileSync(new URL('./package.json', import.meta.url), 'utf-8')
+) as { version: string }
 
 if (process.env.CI) {
   // Monkey-patch process.stdout methods to prevent clearLine errors in CI
-  //because of [vite:isolate-entries] plugin
+  // because of [vite:isolate-entries] plugin
   console.log('Monkey-patching process.stdout methods to prevent clearLine errors in CI')
   if (!process.stdout.clearLine) {
     process.stdout.clearLine = () => true
@@ -37,10 +42,10 @@ export const define = {
 export const shared = {
   resolve: {
     alias: {
-      '@shared': resolve('src/shared'),
-      '@spotilocal/client/helpers': resolve('packages/client/src/helpers.ts'),
-      '@spotilocal/client/types': resolve('packages/client/src/types.ts'),
-      '@spotilocal/client': resolve('packages/client/src/index.ts')
+      '@shared': resolve(__dirname, 'src/shared'),
+      '@spotilocal/client/helpers': resolve(__dirname, 'packages/client/src/helpers.ts'),
+      '@spotilocal/client/types': resolve(__dirname, 'packages/client/src/types.ts'),
+      '@spotilocal/client': resolve(__dirname, 'packages/client/src/index.ts')
     }
   }
 }

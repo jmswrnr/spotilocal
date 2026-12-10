@@ -26,7 +26,7 @@ describe('Text and Album File Exports (ads, episodes, chapters, local files)', (
         }
       })
 
-      handleSpotifyTrackDataV1(trackData as any)
+      handleSpotifyTrackDataV1(trackData)
       handleSpotifyPlayerState(state1337TrackPlaying)
       await Promise.resolve()
       await Promise.resolve()

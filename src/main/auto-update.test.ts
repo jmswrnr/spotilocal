@@ -54,6 +54,7 @@ vi.mock('electron-updater', () => ({
 }))
 
 vi.mock('./update-check', () => ({
+  MIN_COMPATIBLE_STABLE_VERSION: '1.0.0',
   checkForGithubUpdate: (...args: unknown[]) => mockCheckForGithubUpdate(...args),
   checkHasStableRelease: (...args: unknown[]) => mockCheckHasStableRelease(...args)
 }))
@@ -488,6 +489,32 @@ describe('auto-update orchestration', () => {
       const { applicationStore } = await import('./state')
       expect(applicationStore.getState().userSettings.receiveBetaUpdates).toBeNull()
       expect(applicationStore.getState().hasStableRelease).toBe(true)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('rejects legacy 0.x stable downgrades in self-updater even if allowDowngrade is active', async () => {
+    setPlatform('win32')
+    mockDiskStore = { receiveBetaUpdates: false }
+    vi.stubGlobal('__VERSION__', '1.0.0-beta.0')
+    try {
+      mockCheckHasStableRelease.mockResolvedValueOnce(true)
+      mockCheckForUpdates.mockResolvedValue({
+        isUpdateAvailable: true,
+        updateInfo: { version: '0.1.1' }
+      })
+
+      const { initAutoUpdate } = await import('./auto-update')
+      const { applicationStore } = await import('./state')
+      initAutoUpdate()
+      await vi.waitFor(() => {
+        expect(applicationStore.getState().hasStableRelease).toBe(true)
+      })
+
+      fakeAutoUpdater.emit('update-available', { version: '0.1.1' })
+      expect(applicationStore.getState().isUpdateAvailable).toBe(false)
+      expect(mockDownloadUpdate).not.toHaveBeenCalled()
     } finally {
       vi.unstubAllGlobals()
     }

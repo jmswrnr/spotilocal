@@ -4,7 +4,6 @@ import { is } from '@electron-toolkit/utils'
 const BOOLEAN_USER_SETTING_KEYS: ReadonlyArray<keyof UserSettings> = [
   'emptyFilesWhenPaused',
   'saveTextFiles',
-  'saveJsonFile',
   'saveSmallImage',
   'saveMediumImage',
   'saveLargeImage',
