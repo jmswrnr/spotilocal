@@ -110,9 +110,9 @@ When enabled, the local server binds to `127.0.0.1` on the configured port (defa
 | Endpoint       | Protocol  | Description                                                                                                                                                                                                                         |
 | -------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/web-widget/` | HTTP GET  | Built-in OBS browser source widget.                                                                                                                                                                                                 |
-| `/api/state`   | HTTP GET  | Current `SpotilocalState` JSON snapshot (`schemaVersion: 2`).                                                                                                                                                                       |
+| `/api/state`   | HTTP GET  | Current `SpotilocalState` JSON snapshot (`schemaVersion: 2`). Supports opt-in query params: `?queue=5` (`true` → `5`, `0..20`, default `0`), `?previous=5` (alias `?history=5`, default `0`), `?curves=true` (Mix curves & effects, default `false`), `?transitions=false` (default `true`). |
 | `/health`      | HTTP GET  | JSON status: `{ ok, version, schemaVersion, isLoggedIn, isPlaying }`.                                                                                                                                                               |
-| `/`            | WebSocket | Live state stream. Sends an initial `{ "command": "state", "value": ... }` message, then shallow top-level `{ "command": "patch", "value": ... }` updates. Pass `?patches=false` to receive full `state` snapshots on every change. |
+| `/`            | WebSocket | Live state stream. Sends an initial `{ "command": "state", "value": ... }` message, then shallow top-level `{ "command": "patch", "value": ... }` diffs. Accepts the same opt-in query params as `/api/state` plus `?patches=false` for full snapshots. |
 
 ### State overview
 
@@ -121,8 +121,8 @@ When enabled, the local server binds to `127.0.0.1` on the configured port (defa
 - Playback state: `isPlaying`, `isShuffling`, `repeatMode` (`"off"`, `"track"`, `"context"`), `positionMs`, `durationMs`, `playbackSpeed`, and clock-drift-adjusted `lastUpdatedAt`.
 - Current item (`current`): discriminated union on `type` (`"track"`, `"episode"`, `"chapter"`, `"ad"`, or `"unknown"`), including `isLocal` (decoded from `spotify:local:` URIs), `isExplicit`, multi-size `images`, and best-effort looping `canvas` video URLs (`.mp4`).
 - Context and device: active `context` (`{ uri, name }`) and best-effort Spotify Connect `device` (`name`, `type`, normalized `volume` in `0..1`, `supportsVolume`).
-- Queue and history: `queue` (up to 20 upcoming items, each with optional `transitionIn`) and `previous` (up to 20 recently played items, most-recent-first, persisted across restarts).
-- Transitions (`transition`): upcoming or active Spotify Mix and Crossfade transitions, with per-deck timing anchors (`fromTiming`, `toTiming`), handoff timestamps, and best-effort Mix curves (`volume`, `eqLow`, `filter`).
+- Queue and history: `queue` (up to 20 upcoming items, each with optional `transitionIn`) and `previous` (up to 20 recently played items, most-recent-first, persisted across restarts). Included in `Spotilocal.json`; opt-in on HTTP/WebSocket via `?queue=N` and `?previous=N`.
+- Transitions (`transition`): upcoming or active Spotify Mix (including Mix Editor previews) and Crossfade transitions, with per-deck timing anchors (`fromTiming`, `toTiming`), handoff timestamps, and opt-in (`?curves=true`) Mix `curves` (`volume`, `eqLow`, `eqMid`, `eqHigh`, `filter`, `filterResonance`, `noise`) and `effects` (`echo`, `delay`, `reverb`, `roll`).
 
 ## TypeScript client
 

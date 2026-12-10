@@ -8,7 +8,12 @@ import {
   SpotilocalTransition,
   SpotilocalTransitionCurveChannel,
   SpotilocalTransitionCurves,
+  SpotilocalTransitionDelayEffect,
+  SpotilocalTransitionEchoEffect,
+  SpotilocalTransitionEffects,
   SpotilocalTransitionKind,
+  SpotilocalTransitionReverbEffect,
+  SpotilocalTransitionRollEffect,
   SpotilocalUpcomingTransition
 } from '@shared/types/state'
 import { evaluateCurve } from '@spotilocal/client/helpers'
@@ -47,9 +52,14 @@ export const parseNumericMeta = (
 
 /**
  * Flatten Spotify's stringified segment array (`start_point`/`end_point`/`fade_curve`)
- * into a deduplicated, normalized `[0..1]` polyline directly usable for SVG/canvas/interpolation.
+ * into a deduplicated polyline with normalized `x` in `[0..1]`.
+ * By default `y` is clamped to `[0..1]`; pass `{ clampY: false }` for millisecond-valued
+ * DSP curves (`delay_time`, `decay_time`, `roll_time`).
  */
-export const parseSpotifyCurve = (raw?: string): SpotilocalCurvePoint[] | null => {
+export const parseSpotifyCurve = (
+  raw?: string,
+  options?: { clampY?: boolean }
+): SpotilocalCurvePoint[] | null => {
   if (!raw || typeof raw !== 'string') {
     return null
   }
@@ -63,6 +73,7 @@ export const parseSpotifyCurve = (raw?: string): SpotilocalCurvePoint[] | null =
     return null
   }
 
+  const clampY = options?.clampY !== false
   const rawPoints: SpotilocalCurvePoint[] = []
   for (const seg of segments as RawSpotifyCurveSegment[]) {
     if (
@@ -76,11 +87,17 @@ export const parseSpotifyCurve = (raw?: string): SpotilocalCurvePoint[] | null =
     const end = clamp01(seg.end_point)
     const span = Math.max(0, end - start)
     for (const pt of seg.fade_curve) {
-      if (typeof pt?.x !== 'number' || typeof pt?.y !== 'number') {
+      if (
+        typeof pt?.x !== 'number' ||
+        typeof pt?.y !== 'number' ||
+        !Number.isFinite(pt.x) ||
+        !Number.isFinite(pt.y) ||
+        (!clampY && pt.y < 0)
+      ) {
         continue
       }
       const x = round4(clamp01(start + clamp01(pt.x) * span))
-      const y = round4(clamp01(pt.y))
+      const y = round4(clampY ? clamp01(pt.y) : pt.y)
       const prev = rawPoints[rawPoints.length - 1]
       if (prev && prev.x === x && prev.y === y) {
         continue
@@ -117,10 +134,11 @@ export const parseSpotifyCurve = (raw?: string): SpotilocalCurvePoint[] | null =
 
 const buildChannel = (
   fromRaw?: string,
-  toRaw?: string
+  toRaw?: string,
+  options?: { clampY?: boolean }
 ): SpotilocalTransitionCurveChannel | null => {
-  const from = parseSpotifyCurve(fromRaw)
-  const to = parseSpotifyCurve(toRaw)
+  const from = parseSpotifyCurve(fromRaw, options)
+  const to = parseSpotifyCurve(toRaw, options)
   if (!from && !to) {
     return null
   }
@@ -131,25 +149,139 @@ export const parseTransitionCurves = (
   outMeta?: Record<string, string>,
   inMeta?: Record<string, string>
 ): SpotilocalTransitionCurves | null => {
-  const volume = buildChannel(outMeta?.['audio.fade_out_curves'], inMeta?.['audio.fade_in_curves'])
-  const eqLow = buildChannel(
-    outMeta?.['audio.fade_out_eq_low_gain_curves'],
-    inMeta?.['audio.fade_in_eq_low_gain_curves']
-  )
-  const filter = buildChannel(
-    outMeta?.['audio.fade_out_filter_cutoff_curves'],
-    inMeta?.['audio.fade_in_filter_cutoff_curves']
-  )
+  const curves: SpotilocalTransitionCurves = {}
+  const entries: Array<[keyof SpotilocalTransitionCurves, string, string]> = [
+    ['volume', 'audio.fade_out_curves', 'audio.fade_in_curves'],
+    ['eqLow', 'audio.fade_out_eq_low_gain_curves', 'audio.fade_in_eq_low_gain_curves'],
+    ['eqMid', 'audio.fade_out_eq_mid_gain_curves', 'audio.fade_in_eq_mid_gain_curves'],
+    ['eqHigh', 'audio.fade_out_eq_high_gain_curves', 'audio.fade_in_eq_high_gain_curves'],
+    ['filter', 'audio.fade_out_filter_cutoff_curves', 'audio.fade_in_filter_cutoff_curves'],
+    [
+      'filterResonance',
+      'audio.fade_out_filter_resonance_curves',
+      'audio.fade_in_filter_resonance_curves'
+    ],
+    ['noise', 'audio.fade_out_noise_color_curves', 'audio.fade_in_noise_color_curves']
+  ]
 
-  if (!volume && !eqLow && !filter) {
-    return null
+  let hasAny = false
+  for (const [field, outKey, inKey] of entries) {
+    const channel = buildChannel(outMeta?.[outKey], inMeta?.[inKey])
+    if (channel) {
+      curves[field] = channel
+      hasAny = true
+    }
   }
-  return { volume, eqLow, filter }
+
+  return hasAny ? curves : null
+}
+
+export const parseTransitionEffects = (
+  outMeta?: Record<string, string>,
+  inMeta?: Record<string, string>
+): SpotilocalTransitionEffects | null => {
+  const effects: SpotilocalTransitionEffects = {}
+  let hasAny = false
+
+  const echo: SpotilocalTransitionEchoEffect = {}
+  const echoDryWet = buildChannel(
+    outMeta?.['audio.fade_out_echo_dry_wet_curves'],
+    inMeta?.['audio.fade_in_echo_dry_wet_curves']
+  )
+  const echoSendLevel = buildChannel(
+    outMeta?.['audio.fade_out_echo_send_level_curves'],
+    inMeta?.['audio.fade_in_echo_send_level_curves']
+  )
+  const echoFeedback = buildChannel(
+    outMeta?.['audio.fade_out_echo_feedback_curves'],
+    inMeta?.['audio.fade_in_echo_feedback_curves']
+  )
+  const echoDelayTimeMs = buildChannel(
+    outMeta?.['audio.fade_out_echo_delay_time_curves'],
+    inMeta?.['audio.fade_in_echo_delay_time_curves'],
+    { clampY: false }
+  )
+  if (echoDryWet) echo.dryWet = echoDryWet
+  if (echoSendLevel) echo.sendLevel = echoSendLevel
+  if (echoFeedback) echo.feedback = echoFeedback
+  if (echoDelayTimeMs) echo.delayTimeMs = echoDelayTimeMs
+  if (Object.keys(echo).length > 0) {
+    effects.echo = echo
+    hasAny = true
+  }
+
+  const delay: SpotilocalTransitionDelayEffect = {}
+  const delayDryWet = buildChannel(
+    outMeta?.['audio.fade_out_delay_dry_wet_curves'],
+    inMeta?.['audio.fade_in_delay_dry_wet_curves']
+  )
+  const delayTimeMs = buildChannel(
+    outMeta?.['audio.fade_out_delay_delay_time_curves'],
+    inMeta?.['audio.fade_in_delay_delay_time_curves'],
+    { clampY: false }
+  )
+  if (delayDryWet) delay.dryWet = delayDryWet
+  if (delayTimeMs) delay.delayTimeMs = delayTimeMs
+  if (Object.keys(delay).length > 0) {
+    effects.delay = delay
+    hasAny = true
+  }
+
+  const reverb: SpotilocalTransitionReverbEffect = {}
+  const reverbDryWet = buildChannel(
+    outMeta?.['audio.fade_out_reverb_dry_wet_curves'],
+    inMeta?.['audio.fade_in_reverb_dry_wet_curves']
+  )
+  const reverbSendLevel = buildChannel(
+    outMeta?.['audio.fade_out_reverb_send_level_curves'],
+    inMeta?.['audio.fade_in_reverb_send_level_curves']
+  )
+  const reverbRoomSize = buildChannel(
+    outMeta?.['audio.fade_out_reverb_room_size_curves'],
+    inMeta?.['audio.fade_in_reverb_room_size_curves']
+  )
+  const reverbBrightness = buildChannel(
+    outMeta?.['audio.fade_out_reverb_brightness_curves'],
+    inMeta?.['audio.fade_in_reverb_brightness_curves']
+  )
+  const reverbDamping = buildChannel(
+    outMeta?.['audio.fade_out_reverb_damping_curves'],
+    inMeta?.['audio.fade_in_reverb_damping_curves']
+  )
+  const reverbDecayTimeMs = buildChannel(
+    outMeta?.['audio.fade_out_reverb_decay_time_curves'],
+    inMeta?.['audio.fade_in_reverb_decay_time_curves'],
+    { clampY: false }
+  )
+  if (reverbDryWet) reverb.dryWet = reverbDryWet
+  if (reverbSendLevel) reverb.sendLevel = reverbSendLevel
+  if (reverbRoomSize) reverb.roomSize = reverbRoomSize
+  if (reverbBrightness) reverb.brightness = reverbBrightness
+  if (reverbDamping) reverb.damping = reverbDamping
+  if (reverbDecayTimeMs) reverb.decayTimeMs = reverbDecayTimeMs
+  if (Object.keys(reverb).length > 0) {
+    effects.reverb = reverb
+    hasAny = true
+  }
+
+  const roll: SpotilocalTransitionRollEffect = {}
+  const rollTimeMs = buildChannel(
+    outMeta?.['audio.fade_out_roll_time_curves'],
+    inMeta?.['audio.fade_in_roll_time_curves'],
+    { clampY: false }
+  )
+  if (rollTimeMs) {
+    roll.timeMs = rollTimeMs
+    effects.roll = roll
+    hasAny = true
+  }
+
+  return hasAny ? effects : null
 }
 
 /**
  * Estimate the normalized `[0, 1]` crossover point where incoming audio energy
- * overtakes outgoing audio energy across volume, low-EQ, and filter curves.
+ * overtakes outgoing audio energy across volume, EQ, and filter curves.
  * Defaults cleanly to `0.5` when curves are absent or symmetric.
  */
 export const estimateHandoffRatio = (curves: SpotilocalTransitionCurves | null): number => {
@@ -159,17 +291,23 @@ export const estimateHandoffRatio = (curves: SpotilocalTransitionCurves | null):
   const steps = 100
   let firstTie: number | null = null
   let firstStrict: number | null = null
+  const hasEqMid = Boolean(curves.eqMid)
+  const hasEqHigh = Boolean(curves.eqHigh)
   for (let i = 0; i <= steps; i++) {
     const t = i / steps
     const vOut = evaluateCurve(curves.volume?.from, t) ?? 1 - t
     const vIn = evaluateCurve(curves.volume?.to, t) ?? t
     const eqOut = evaluateCurve(curves.eqLow?.from, t) ?? 0.5
     const eqIn = evaluateCurve(curves.eqLow?.to, t) ?? 0.5
+    const eqMidOut = hasEqMid ? (evaluateCurve(curves.eqMid?.from, t) ?? 0.5) : 0
+    const eqMidIn = hasEqMid ? (evaluateCurve(curves.eqMid?.to, t) ?? 0.5) : 0
+    const eqHighOut = hasEqHigh ? (evaluateCurve(curves.eqHigh?.from, t) ?? 0.5) : 0
+    const eqHighIn = hasEqHigh ? (evaluateCurve(curves.eqHigh?.to, t) ?? 0.5) : 0
     const fltOut = evaluateCurve(curves.filter?.from, t) ?? 0.5
     const fltIn = evaluateCurve(curves.filter?.to, t) ?? 0.5
 
-    const energyOut = vOut * (0.4 + eqOut + fltOut)
-    const energyIn = vIn * (0.4 + eqIn + fltIn)
+    const energyOut = vOut * (0.4 + eqOut + eqMidOut + eqHighOut + fltOut)
+    const energyIn = vIn * (0.4 + eqIn + eqMidIn + eqHighIn + fltIn)
     if (firstTie === null && energyIn >= energyOut) {
       firstTie = t
     }
@@ -269,7 +407,14 @@ export const buildQueueTransitionIn = (params: {
     isTransitionPreview
   } = params
 
-  if (repeatMode === 'track' || isTransitionPreview || !prevItem || prevItem.type === 'ad') {
+  if (repeatMode === 'track' || !prevItem || prevItem.type === 'ad') {
+    return null
+  }
+  const currIsPreview = currMetadata?.is_transition_preview === 'true'
+  if (isTransitionPreview && (!isHead || !currIsPreview)) {
+    return null
+  }
+  if (!isTransitionPreview && currIsPreview) {
     return null
   }
 
@@ -299,8 +444,9 @@ export const buildQueueTransitionIn = (params: {
     }
   }
 
-  // 2. Regular Crossfade: global player setting (skip non-tracks, local files, Mix-trimmed tracks, and consecutive same-album tracks).
+  // 2. Regular Crossfade: global player setting (skip non-tracks, local files, Mix-trimmed tracks, previews, and consecutive same-album tracks).
   if (
+    !isTransitionPreview &&
     inferredCrossfadeMs !== null &&
     isCrossfadeEligibleTrack(prevItem) &&
     isCrossfadeEligibleTrack(currItem) &&
@@ -368,7 +514,6 @@ export const buildUpcomingTransition = (params: {
   if (
     !current ||
     current.type === 'ad' ||
-    isTransitionPreview ||
     repeatMode === 'track' ||
     !nextItem ||
     !nextItem.name ||
@@ -376,8 +521,12 @@ export const buildUpcomingTransition = (params: {
   ) {
     return null
   }
+  const nextIsPreview = nextMetadata?.is_transition_preview === 'true'
+  if (isTransitionPreview !== nextIsPreview) {
+    return null
+  }
 
-  // 1. Mix mode: next_tracks[0] carries `audio.fade_overlap` (and optional curves).
+  // 1. Mix mode: next_tracks[0] carries `audio.fade_overlap` (and optional curves/effects).
   const mixOverlapMs = parseNumericMeta(nextMetadata, 'audio.fade_overlap')
   if (
     mixOverlapMs !== null &&
@@ -390,6 +539,7 @@ export const buildUpcomingTransition = (params: {
     const startsAtMs =
       fadeOutStartMs !== null && fadeOutStartMs > 0 ? fadeOutStartMs : currentDurationMs
     const curves = parseTransitionCurves(currentMetadata, nextMetadata)
+    const effects = parseTransitionEffects(currentMetadata, nextMetadata)
     const handoffRatio = estimateHandoffRatio(curves)
     return {
       status: 'upcoming',
@@ -399,12 +549,14 @@ export const buildUpcomingTransition = (params: {
       handoffMs: Math.round(mixOverlapMs * handoffRatio),
       from: current,
       to: nextItem,
-      curves
+      curves,
+      effects
     }
   }
 
   // 2. Regular Crossfade: Spotify truncates player_state.duration by the crossfade length.
   if (
+    !isTransitionPreview &&
     isCrossfadeEligibleTrack(current) &&
     isCrossfadeEligibleTrack(nextItem) &&
     !hasMixMetadata(currentMetadata) &&
@@ -420,7 +572,8 @@ export const buildUpcomingTransition = (params: {
         handoffMs: Math.round(diffMs * 0.5),
         from: current,
         to: nextItem,
-        curves: null
+        curves: null,
+        effects: null
       }
     }
   }
@@ -449,6 +602,7 @@ export type DetectedTransition = {
   handoffMs: number
   initialElapsedMs: number
   curves: SpotilocalTransitionCurves | null
+  effects: SpotilocalTransitionEffects | null
   fromTiming: SpotilocalDeckTiming
 }
 
@@ -481,8 +635,7 @@ export const detectIncomingTransition = (params: {
     !outgoing ||
     !outgoing.isPlaying ||
     !incomingIsPlaying ||
-    outgoing.isPreview ||
-    isTransitionPreview ||
+    Boolean(outgoing.isPreview) !== Boolean(isTransitionPreview) ||
     repeatMode === 'track' ||
     outgoing.current.type !== 'track'
   ) {
@@ -530,6 +683,7 @@ export const detectIncomingTransition = (params: {
       expectedOutgoingPos >= fadeOutStartMs - MIX_END_TOLERANCE_MS
     ) {
       const curves = parseTransitionCurves(outgoing.metadata, incomingMetadata)
+      const effects = parseTransitionEffects(outgoing.metadata, incomingMetadata)
       const handoffRatio = estimateHandoffRatio(curves)
       const fadeOutDurationMs =
         parseNumericMeta(outgoing.metadata, 'audio.fade_out_duration') ?? mixOverlapMs
@@ -540,6 +694,7 @@ export const detectIncomingTransition = (params: {
         handoffMs: Math.round(mixOverlapMs * handoffRatio),
         initialElapsedMs,
         curves,
+        effects,
         fromTiming: {
           positionMs: Math.min(
             fromDurationMs,
@@ -554,6 +709,7 @@ export const detectIncomingTransition = (params: {
 
   // 2. Regular Crossfade: non-local tracks without Mix metadata, outgoing reached truncated duration, incoming enters near 0ms.
   if (
+    !isTransitionPreview &&
     !outgoing.current.isLocal &&
     !hasMixMetadata(outgoing.metadata) &&
     !hasMixMetadata(incomingMetadata) &&
@@ -577,6 +733,7 @@ export const detectIncomingTransition = (params: {
           handoffMs: Math.round(crossfadeMs * 0.5),
           initialElapsedMs,
           curves: null,
+          effects: null,
           fromTiming: {
             positionMs: Math.min(
               fromDurationMs,
@@ -603,8 +760,8 @@ const curvePointsEqual = (
 }
 
 const curveChannelEqual = (
-  a: SpotilocalTransitionCurveChannel | null,
-  b: SpotilocalTransitionCurveChannel | null
+  a: SpotilocalTransitionCurveChannel | null | undefined,
+  b: SpotilocalTransitionCurveChannel | null | undefined
 ): boolean => {
   if (a === b) return true
   if (!a || !b) return false
@@ -620,7 +777,37 @@ export const transitionCurvesEqual = (
   return (
     curveChannelEqual(a.volume, b.volume) &&
     curveChannelEqual(a.eqLow, b.eqLow) &&
-    curveChannelEqual(a.filter, b.filter)
+    curveChannelEqual(a.eqMid, b.eqMid) &&
+    curveChannelEqual(a.eqHigh, b.eqHigh) &&
+    curveChannelEqual(a.filter, b.filter) &&
+    curveChannelEqual(a.filterResonance, b.filterResonance) &&
+    curveChannelEqual(a.noise, b.noise)
+  )
+}
+
+const channelRecordEqual = (
+  a: Record<string, SpotilocalTransitionCurveChannel | undefined> | undefined,
+  b: Record<string, SpotilocalTransitionCurveChannel | undefined> | undefined
+): boolean => {
+  if (a === b) return true
+  if (!a || !b) return false
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  return keysA.every((k) => curveChannelEqual(a[k], b[k]))
+}
+
+export const transitionEffectsEqual = (
+  a: SpotilocalTransitionEffects | null,
+  b: SpotilocalTransitionEffects | null
+): boolean => {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (
+    channelRecordEqual(a.echo, b.echo) &&
+    channelRecordEqual(a.delay, b.delay) &&
+    channelRecordEqual(a.reverb, b.reverb) &&
+    channelRecordEqual(a.roll, b.roll)
   )
 }
 
@@ -642,7 +829,8 @@ export const transitionEqual = (
     a.durationMs !== b.durationMs ||
     a.handoffMs !== b.handoffMs ||
     !currentEq(a.from, b.from) ||
-    !transitionCurvesEqual(a.curves, b.curves)
+    !transitionCurvesEqual(a.curves, b.curves) ||
+    !transitionEffectsEqual(a.effects, b.effects)
   ) {
     return false
   }

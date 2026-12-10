@@ -20,7 +20,13 @@ export interface DualDeckVisualSnapshot {
       volume: number | null
       progress: number
       eqLow: number | null
+      eqMid: number | null
+      eqHigh: number | null
       filter: number | null
+      noise: number | null
+      echoDryWet: number | null
+      reverbDryWet: number | null
+      rollTimeMs: number | null
     }
     to: {
       item: SpotilocalCurrent
@@ -28,7 +34,10 @@ export interface DualDeckVisualSnapshot {
       volume: number | null
       progress: number
       eqLow: number | null
+      eqMid: number | null
+      eqHigh: number | null
       filter: number | null
+      noise: number | null
     }
   } | null
   /** Current track (`state.current`). */
@@ -65,7 +74,7 @@ export function mountMixDualDeckController(
   onRender: (snapshot: DualDeckVisualSnapshot) => void,
   port = 24872
 ): () => void {
-  const client = createSpotilocalClient({ port })
+  const client = createSpotilocalClient({ port, curves: true, queue: 10 })
 
   let cachedState: SpotilocalState | null = null
   let cachedSetlist: string[] = []
@@ -91,7 +100,13 @@ export function mountMixDualDeckController(
               volume: evaluateCurve(t.curves?.volume?.from, t.progress),
               progress: t.fromProgress,
               eqLow: evaluateCurve(t.curves?.eqLow?.from, t.progress),
-              filter: evaluateCurve(t.curves?.filter?.from, t.progress)
+              eqMid: evaluateCurve(t.curves?.eqMid?.from, t.progress),
+              eqHigh: evaluateCurve(t.curves?.eqHigh?.from, t.progress),
+              filter: evaluateCurve(t.curves?.filter?.from, t.progress),
+              noise: evaluateCurve(t.curves?.noise?.from, t.progress),
+              echoDryWet: evaluateCurve(t.effects?.echo?.dryWet?.from, t.progress),
+              reverbDryWet: evaluateCurve(t.effects?.reverb?.dryWet?.from, t.progress),
+              rollTimeMs: evaluateCurve(t.effects?.roll?.timeMs?.from, t.progress)
             },
             to: {
               item: t.to,
@@ -99,7 +114,10 @@ export function mountMixDualDeckController(
               volume: evaluateCurve(t.curves?.volume?.to, t.progress),
               progress: t.toProgress,
               eqLow: evaluateCurve(t.curves?.eqLow?.to, t.progress),
-              filter: evaluateCurve(t.curves?.filter?.to, t.progress)
+              eqMid: evaluateCurve(t.curves?.eqMid?.to, t.progress),
+              eqHigh: evaluateCurve(t.curves?.eqHigh?.to, t.progress),
+              filter: evaluateCurve(t.curves?.filter?.to, t.progress),
+              noise: evaluateCurve(t.curves?.noise?.to, t.progress)
             }
           }
         : null,

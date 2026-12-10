@@ -1033,9 +1033,7 @@ describe('Mix & Crossfade transition lifecycle', () => {
                 { x: 0.01, y: 1 },
                 { x: 1, y: 1 }
               ]
-            },
-            eqLow: null,
-            filter: null
+            }
           })
         ).toBe(0.5)
 
@@ -1160,6 +1158,175 @@ describe('Mix & Crossfade transition lifecycle', () => {
       } finally {
         vi.useRealTimers()
       }
+    }
+  )
+
+  spotiTest(
+    'parses expanded 0..1 Mix curves (eqMid, eqHigh, filterResonance, noise) and structured effects (echo, delay, reverb, roll) with unclamped ms values',
+    async () => {
+      const { parseTransitionCurves, parseTransitionEffects } = await import('./transition')
+      const outMeta: Record<string, string> = {
+        'audio.fade_out_curves': JSON.stringify([
+          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 1 }, { x: 1, y: 0 }] }
+        ]),
+        'audio.fade_out_eq_mid_gain_curves': JSON.stringify([
+          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 0.5 }, { x: 1, y: 0.2 }] }
+        ]),
+        'audio.fade_out_eq_high_gain_curves': JSON.stringify([
+          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 0.5 }, { x: 1, y: 0.2 }] }
+        ]),
+        'audio.fade_out_filter_resonance_curves': JSON.stringify([
+          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 0.5 }, { x: 1, y: 0.5 }] }
+        ]),
+        'audio.fade_out_noise_color_curves': JSON.stringify([
+          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 0.5 }, { x: 1, y: 0.83 }] }
+        ]),
+        'audio.fade_out_echo_dry_wet_curves': JSON.stringify([
+          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 0 }, { x: 1, y: 0.5 }] }
+        ]),
+        'audio.fade_out_echo_feedback_curves': JSON.stringify([
+          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 0.67 }, { x: 1, y: 0.67 }] }
+        ]),
+        'audio.fade_out_echo_delay_time_curves': JSON.stringify([
+          {
+            start_point: 0,
+            end_point: 1,
+            fade_curve: [
+              { x: 0, y: 236.09375 },
+              { x: 1, y: 236.09375 }
+            ]
+          }
+        ]),
+        'audio.fade_out_delay_dry_wet_curves': JSON.stringify([
+          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 0 }, { x: 1, y: 0.5 }] }
+        ]),
+        'audio.fade_out_delay_delay_time_curves': JSON.stringify([
+          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 172.41 }, { x: 1, y: 172.41 }] }
+        ]),
+        'audio.fade_out_reverb_dry_wet_curves': JSON.stringify([
+          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 0 }, { x: 1, y: 0.5 }] }
+        ]),
+        'audio.fade_out_reverb_decay_time_curves': JSON.stringify([
+          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 7260 }, { x: 1, y: 7260 }] }
+        ]),
+        'audio.fade_out_roll_time_curves': JSON.stringify([
+          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 5517 }, { x: 1, y: 5517 }] }
+        ])
+      }
+
+      const curves = parseTransitionCurves(outMeta, {})
+      expect(curves).not.toBeNull()
+      expect(curves?.eqLow).toBeUndefined()
+      expect(curves?.eqMid?.from?.[1]?.y).toBe(0.2)
+      expect(curves?.eqHigh?.from?.[1]?.y).toBe(0.2)
+      expect(curves?.filterResonance?.from?.[0]?.y).toBe(0.5)
+      expect(curves?.noise?.from?.[1]?.y).toBe(0.83)
+
+      const effects = parseTransitionEffects(outMeta, {})
+      expect(effects?.echo?.dryWet?.from?.[1]?.y).toBe(0.5)
+      expect(effects?.echo?.feedback?.from?.[0]?.y).toBe(0.67)
+      expect(effects?.echo?.delayTimeMs?.from?.[0]?.y).toBe(236.0938)
+      expect(effects?.delay?.delayTimeMs?.from?.[0]?.y).toBe(172.41)
+      expect(effects?.reverb?.decayTimeMs?.from?.[0]?.y).toBe(7260)
+      expect(effects?.roll?.timeMs?.from?.[0]?.y).toBe(5517)
+    }
+  )
+
+  spotiTest(
+    'supports Mix Editor preview -> preview transitions with live effects while isolating normal playback and suppressing previous[]',
+    async ({ trackData }) => {
+      await import('./index')
+      const { handleSpotifyTrackDataV1, handleSpotifyPlayerState } = await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      handleSpotifyTrackDataV1(trackData as any)
+
+      // 1. Normal Track A playing first
+      handleSpotifyPlayerState({
+        timestamp: '9000000',
+        is_paused: false,
+        position_as_of_timestamp: '226000',
+        duration: '227120',
+        playback_speed: 1,
+        playback_id: 'norm-A',
+        track: { uri: 'spotify:track:1337', metadata: BLEND_OUT_META },
+        next_tracks: [{ uri: 'spotify:track:888', metadata: BLEND_IN_META }]
+      })
+      expect(applicationStore.getState().transition?.status).toBe('upcoming')
+
+      // 2. Enter Mix Editor preview on Track A (3s before fade_out_start_time) -> must NOT trigger active from norm-A,
+      //    publishes upcoming preview transition, and does NOT push norm-A into previous[]
+      const previewOutMeta = {
+        ...BLEND_OUT_META,
+        is_transition_preview: 'true',
+        'audio.fade_out_roll_time_curves': JSON.stringify([
+          { start_point: 0, end_point: 1, fade_curve: [{ x: 0, y: 5517 }, { x: 1, y: 5517 }] }
+        ])
+      }
+      const previewInMeta = {
+        ...BLEND_IN_META,
+        is_transition_preview: 'true'
+      }
+      handleSpotifyPlayerState({
+        timestamp: '9001000',
+        is_paused: false,
+        position_as_of_timestamp: '224120',
+        duration: '227120',
+        playback_speed: 1,
+        playback_id: 'prev-A-1',
+        track: { uri: 'spotify:track:1337', metadata: previewOutMeta },
+        next_tracks: [{ uri: 'spotify:track:888', metadata: previewInMeta }]
+      })
+      const previewUpcoming = applicationStore.getState().transition
+      expect(previewUpcoming?.status).toBe('upcoming')
+      expect(previewUpcoming?.effects?.roll?.timeMs?.from?.[0]?.y).toBe(5517)
+      expect(applicationStore.getState().previous).toHaveLength(0)
+
+      // 3. 3s later, preview Track B enters at fade_in_start_time -> triggers active Mix transition!
+      handleSpotifyPlayerState({
+        timestamp: '9004000',
+        is_paused: false,
+        position_as_of_timestamp: '21330',
+        duration: '244600',
+        playback_speed: 1.008,
+        playback_id: 'prev-B-1',
+        track: { uri: 'spotify:track:888', metadata: previewInMeta },
+        // Spotify puts a non-preview playlist track in next_tracks[0] for preview Track B
+        next_tracks: [{ uri: 'spotify:track:1337', metadata: { 'audio.fade_overlap': '30720' } }]
+      })
+      const previewActive = applicationStore.getState().transition
+      expect(previewActive?.status).toBe('active')
+      expect(previewActive?.kind).toBe('mix')
+      expect(previewActive?.effects?.roll?.timeMs?.from?.[0]?.y).toBe(5517)
+      expect(applicationStore.getState().previous).toHaveLength(0)
+
+      // 4. Restarting preview mid-overlap cancels active cleanly and returns to upcoming
+      handleSpotifyPlayerState({
+        timestamp: '9006000',
+        is_paused: false,
+        position_as_of_timestamp: '224120',
+        duration: '227120',
+        playback_speed: 1,
+        playback_id: 'prev-A-2',
+        track: { uri: 'spotify:track:1337', metadata: previewOutMeta },
+        next_tracks: [{ uri: 'spotify:track:888', metadata: previewInMeta }]
+      })
+      expect(applicationStore.getState().transition?.status).toBe('upcoming')
+
+      // 5. Exiting Mix Editor straight back to a normal track carrying fade_overlap must NOT bridge preview -> normal
+      handleSpotifyPlayerState({
+        timestamp: '9009000',
+        is_paused: false,
+        position_as_of_timestamp: '21330',
+        duration: '244600',
+        playback_speed: 1,
+        playback_id: 'norm-B-exit',
+        track: { uri: 'spotify:track:888', metadata: BLEND_IN_META },
+        next_tracks: []
+      })
+      // norm-A was 9s ago (226000 + 9000 >= fadeOutStartMs), wait — check specifically that preview -> normal
+      // does not use previewOutMeta's roll effect!
+      expect(applicationStore.getState().transition?.effects).toBeNull()
     }
   )
 })

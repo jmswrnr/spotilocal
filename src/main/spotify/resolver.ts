@@ -13,6 +13,7 @@ import {
   SpotilocalQueueItemType,
   SpotilocalTransition,
   SpotilocalTransitionCurves,
+  SpotilocalTransitionEffects,
   SpotilocalTransitionKind,
   Track
 } from '@shared/types/state'
@@ -637,6 +638,7 @@ type ActiveTransitionController = {
   durationMs: number
   handoffMs: number
   curves: SpotilocalTransitionCurves | null
+  effects: SpotilocalTransitionEffects | null
   from: SpotilocalCurrent
   to: SpotilocalCurrent | null
   fromTiming: SpotilocalDeckTiming
@@ -656,6 +658,7 @@ let unhealthyFallbackTimer: ReturnType<typeof setTimeout> | null = null
 let unhealthyFallbackUri: string | undefined
 let unhealthyTimedOutUri: string | undefined
 let lastCommittedOutgoing: OutgoingTrackSnapshot | null = null
+let lastPreviewOutgoing: OutgoingTrackSnapshot | null = null
 let completedTransitionKey: string | undefined
 let lastExposedCurrent: SpotilocalCurrent | null = null
 let lastExposedPlaybackId: string | undefined
@@ -705,6 +708,7 @@ export const resetTransitionState = () => {
   clearUnhealthyTimer()
   activeTransition = null
   lastCommittedOutgoing = null
+  lastPreviewOutgoing = null
   completedTransitionKey = undefined
   unhealthyTimedOutUri = undefined
   if (applicationStore.getState().transition !== null) {
@@ -734,6 +738,7 @@ export const resetPlaybackState = () => {
   void clearRecentTracksFile()
   activeTransition = null
   lastCommittedOutgoing = null
+  lastPreviewOutgoing = null
   completedTransitionKey = undefined
   unhealthyTimedOutUri = undefined
   resetPreviousTracker()
@@ -825,7 +830,8 @@ const buildActiveTransitionPayload = (
     to: ctrl.to,
     fromTiming: { ...ctrl.fromTiming },
     toTiming: { ...ctrl.toTiming },
-    curves: ctrl.curves
+    curves: ctrl.curves,
+    effects: ctrl.effects
   }
 }
 
@@ -859,15 +865,17 @@ const resolveCurrentState = (state: ApplicationState) => {
         activeTransition = null
         if (!state.currentTrackUri) {
           lastCommittedOutgoing = null
+          lastPreviewOutgoing = null
         } else if (finished.to) {
+          const prevOutgoing = finished.isPreview ? lastPreviewOutgoing : lastCommittedOutgoing
           const matchingOutgoing =
-            lastCommittedOutgoing &&
+            prevOutgoing &&
             ((finished.playbackId !== undefined &&
-              lastCommittedOutgoing.playbackId === finished.playbackId) ||
-              lastCommittedOutgoing.rawTrackUri === finished.trackUri)
-              ? lastCommittedOutgoing
+              prevOutgoing.playbackId === finished.playbackId) ||
+              prevOutgoing.rawTrackUri === finished.trackUri)
+              ? prevOutgoing
               : null
-          lastCommittedOutgoing = {
+          const nextOutgoing: OutgoingTrackSnapshot = {
             playbackId: finished.playbackId,
             rawTrackUri: finished.trackUri,
             current: finished.to,
@@ -881,6 +889,13 @@ const resolveCurrentState = (state: ApplicationState) => {
             metadata: finished.metadata ?? matchingOutgoing?.metadata,
             isPreview: finished.isPreview
           }
+          if (finished.isPreview) {
+            lastPreviewOutgoing = nextOutgoing
+          } else {
+            lastCommittedOutgoing = nextOutgoing
+          }
+        } else if (finished.isPreview) {
+          lastPreviewOutgoing = null
         } else {
           lastCommittedOutgoing = null
         }
@@ -1019,17 +1034,21 @@ const resolveCurrentState = (state: ApplicationState) => {
     }
 
     // 2. If no active transition is running, detect whether a new Mix/Crossfade transition started.
-    if (!activeTransition && state.currentTrackUri && lastCommittedOutgoing) {
+    // Isolate Mix Editor previews from normal playback so entering/exiting the editor never bridges tracks.
+    const candidateOutgoing = state.isTransitionPreview
+      ? lastPreviewOutgoing
+      : lastCommittedOutgoing
+    if (!activeTransition && state.currentTrackUri && candidateOutgoing) {
       const incomingPlaybackKey = makePlaybackKey(state.currentPlaybackId, state.currentTrackUri)
       const isNewPlayback =
-        state.currentPlaybackId !== undefined && lastCommittedOutgoing.playbackId !== undefined
-          ? state.currentPlaybackId !== lastCommittedOutgoing.playbackId
+        state.currentPlaybackId !== undefined && candidateOutgoing.playbackId !== undefined
+          ? state.currentPlaybackId !== candidateOutgoing.playbackId
           : state.currentTrackUri !==
-            (lastCommittedOutgoing.rawTrackUri ?? lastCommittedOutgoing.current.uri)
+            (candidateOutgoing.rawTrackUri ?? candidateOutgoing.current.uri)
 
       if (isNewPlayback && incomingPlaybackKey !== completedTransitionKey) {
         const detected = detectIncomingTransition({
-          outgoing: lastCommittedOutgoing,
+          outgoing: candidateOutgoing,
           incomingPlaybackId: state.currentPlaybackId,
           incomingTrackUri: state.currentTrackUri,
           incomingPositionMs: state.rawPositionMs,
@@ -1049,7 +1068,8 @@ const resolveCurrentState = (state: ApplicationState) => {
             durationMs: detected.durationMs,
             handoffMs: detected.handoffMs,
             curves: detected.curves,
-            from: lastCommittedOutgoing.current,
+            effects: detected.effects,
+            from: candidateOutgoing.current,
             to: resolvedCurrent,
             fromTiming: detected.fromTiming,
             toTiming: {
@@ -1163,8 +1183,9 @@ const resolveCurrentState = (state: ApplicationState) => {
       // Bare pause / empty track update: clear playing outgoing state so a later track start
       // cannot extrapolate elapsed time across a long pause and falsely trigger a transition.
       lastCommittedOutgoing = null
-    } else if (!waitingForIncomingTrack && exposedCurrent && !state.isTransitionPreview) {
-      lastCommittedOutgoing = {
+      lastPreviewOutgoing = null
+    } else if (!waitingForIncomingTrack && exposedCurrent) {
+      const snapshot: OutgoingTrackSnapshot = {
         playbackId: state.currentPlaybackId,
         rawTrackUri: state.currentTrackUri,
         current: exposedCurrent,
@@ -1176,7 +1197,13 @@ const resolveCurrentState = (state: ApplicationState) => {
         lastUpdatedAt: state.lastUpdatedAt,
         serverLastUpdatedAt: state.serverLastUpdatedAt,
         metadata: state.currentTrackMetadata,
-        isPreview: false
+        isPreview: state.isTransitionPreview
+      }
+      if (state.isTransitionPreview) {
+        lastPreviewOutgoing = snapshot
+      } else {
+        lastCommittedOutgoing = snapshot
+        lastPreviewOutgoing = null
       }
     }
 

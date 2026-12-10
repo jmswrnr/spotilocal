@@ -9,6 +9,7 @@ import {
   type SpotilocalServerMessage,
   type SpotilocalState,
   type SpotilocalTransitionCurves,
+  type SpotilocalTransitionEffects,
   type SpotilocalTransitionKind
 } from './types.js'
 
@@ -107,7 +108,7 @@ export const getProgress = (
 }
 
 /**
- * Evaluate a normalized Spotify Mix polyline curve (`x` in `[0, 1]`, `y` in `[0, 1]`) at `progress`.
+ * Evaluate a Spotify Mix polyline curve (`x` in `[0, 1]`) at `progress`.
  * Returns `null` when `points` is null or empty.
  */
 export const evaluateCurve = (
@@ -179,8 +180,10 @@ export type SpotilocalActiveTransitionFrame = {
   toPositionMs: number
   /** Normalized `[0, 1]` playback progress for `to` (Track B). */
   toProgress: number
-  /** Raw Spotify Mix curves (`volume`, `eqLow`, `filter`) for `evaluateCurve`, or `null` for plain crossfade. */
+  /** Normalized `[0..1]` Spotify Mix curves (`volume`, `eqLow`, `eqMid`, `eqHigh`, `filter`, `filterResonance`, `noise`), or `null` if unavailable / not opted in. */
   curves: SpotilocalTransitionCurves | null
+  /** Structured Spotify Mix DSP effects (`echo`, `delay`, `reverb`, `roll`), or `null` if unavailable / not opted in. */
+  effects: SpotilocalTransitionEffects | null
 }
 
 export type SpotilocalPlaybackFrame = {
@@ -314,7 +317,8 @@ export function getPlaybackFrame(
         fromProgress: fromDeck.progress,
         toPositionMs: toDeck.positionMs,
         toProgress: toDeck.progress,
-        curves: active.curves
+        curves: active.curves ?? null,
+        effects: active.effects ?? null
       }
 
       if (switchAt > 0 && transitionProgress < switchAt) {

@@ -301,7 +301,8 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
           album: trackB.album,
           artists: trackB.artists
         },
-        curves: null
+        curves: null,
+        effects: null
       }
     })
 
@@ -329,7 +330,8 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
         to: trackB,
         fromTiming: { positionMs: 227_120, durationMs: 242_120, playbackSpeed: 1 },
         toTiming: { positionMs: 21_330, durationMs: 280_890, playbackSpeed: 0.948 },
-        curves: null
+        curves: null,
+        effects: null
       }
     })
 
@@ -712,7 +714,8 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
             to: trackB,
             fromTiming: { positionMs: 0, durationMs: 1000, playbackSpeed: 1 },
             toTiming: { positionMs: 0, durationMs: 1000, playbackSpeed: 1 },
-            curves: null
+            curves: null,
+            effects: null
           }
         }),
         Number.NaN
@@ -733,7 +736,8 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
             to: trackB,
             fromTiming: { positionMs: 0, durationMs: 1000, playbackSpeed: 1 },
             toTiming: { positionMs: 0, durationMs: 1000, playbackSpeed: 1 },
-            curves: null
+            curves: null,
+            effects: null
           }
         }),
         Number.NaN
@@ -863,7 +867,8 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
           to: trackB,
           fromTiming: { positionMs: 170_000, durationMs: 180_000, playbackSpeed: 1 },
           toTiming: { positionMs: 0, durationMs: 200_000, playbackSpeed: 1 },
-          curves: null
+          curves: null,
+          effects: null
         }
       })
 
@@ -1049,13 +1054,14 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
           album: trackB.album,
           artists: trackB.artists
         },
-        curves: null
+        curves: null,
+        effects: null
       }
     })
     const upcomingFrame = getPlaybackFrame(upcomingState, 26_000)
     expect(upcomingFrame.transition).toBeNull()
 
-    // Active transition exposes linear progress, handoff, per-deck progress, and raw curves
+    // Active transition exposes linear progress, handoff, per-deck progress, curves, and effects
     const rawCurves = {
       volume: {
         from: [
@@ -1066,9 +1072,18 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
           { x: 0, y: 0 },
           { x: 1, y: 1 }
         ]
-      },
-      eqLow: null,
-      filter: null
+      }
+    }
+    const rawEffects = {
+      roll: {
+        timeMs: {
+          from: [
+            { x: 0, y: 5517 },
+            { x: 1, y: 5517 }
+          ],
+          to: null
+        }
+      }
     }
     const activeState = makeTrackState({
       isPlaying: true,
@@ -1086,7 +1101,8 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
         to: trackB,
         fromTiming: { positionMs: 170_000, durationMs: 180_000, playbackSpeed: 1 },
         toTiming: { positionMs: 0, durationMs: 200_000, playbackSpeed: 1 },
-        curves: rawCurves
+        curves: rawCurves,
+        effects: rawEffects
       }
     })
 
@@ -1110,6 +1126,10 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
     expect(earlyDefault.transition!.toPositionMs).toBe(2_500)
     expect(earlyDefault.transition!.toProgress).toBeCloseTo(2_500 / 200_000, 4)
     expect(earlyDefault.transition!.curves).toBe(rawCurves)
+    expect(earlyDefault.transition!.effects).toBe(rawEffects)
+    expect(
+      evaluateCurve(earlyDefault.transition!.effects?.roll?.timeMs?.from, earlyDefault.transition!.progress)
+    ).toBe(5517)
     expect(
       evaluateCurve(earlyDefault.transition!.curves?.volume?.to, earlyDefault.transition!.progress)
     ).toBeCloseTo(0.25, 4)
@@ -1431,5 +1451,74 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
       globalThis.requestAnimationFrame = origRaf
       globalThis.cancelAnimationFrame = origCancelRaf
     }
+  })
+
+  it('serializes opt-in query params (transitions, curves, queue, previous) on WebSocket and HTTP /api/state URLs', async () => {
+    const openedUrls: string[] = []
+    class UrlCaptureSocket {
+      readyState = 0
+      constructor(url: string) {
+        openedUrls.push(url)
+      }
+      close = vi.fn()
+      addEventListener = vi.fn()
+    }
+
+    // Default options keep clean URLs with no extra query params
+    const defaultClient = createSpotilocalClient({
+      WebSocket: UrlCaptureSocket,
+      reconnect: false
+    })
+    defaultClient.connect()
+    defaultClient.disconnect()
+    expect(openedUrls[0]).toBe('ws://127.0.0.1:24872')
+
+    // Opt-in options append query params cleanly (and clamp numeric limits to 20)
+    const fullClient = createSpotilocalClient({
+      WebSocket: UrlCaptureSocket,
+      reconnect: false,
+      curves: true,
+      queue: true,
+      previous: 50
+    })
+    fullClient.connect()
+    fullClient.disconnect()
+    expect(openedUrls[1]).toBe('ws://127.0.0.1:24872/?curves=true&queue=true&previous=20')
+
+    // transitions: false disables curves param and preserves existing custom URL params
+    const minimalClient = createSpotilocalClient({
+      url: 'ws://127.0.0.1:24872/?patches=false',
+      WebSocket: UrlCaptureSocket,
+      reconnect: false,
+      transitions: false,
+      curves: true,
+      queue: 3
+    })
+    minimalClient.connect()
+    minimalClient.disconnect()
+    expect(openedUrls[2]).toBe('ws://127.0.0.1:24872/?patches=false&transitions=false&queue=3')
+
+    // fetchSpotilocalState forwards opt-in query params to /api/state
+    const fetchedUrls: string[] = []
+    const fakeFetch = vi.fn(async (input: RequestInfo | URL) => {
+      fetchedUrls.push(String(input))
+      return {
+        ok: true,
+        status: 200,
+        json: async () => makeTrackState()
+      } as unknown as Response
+    })
+
+    await fetchSpotilocalState({ fetch: fakeFetch })
+    await fetchSpotilocalState({
+      fetch: fakeFetch,
+      curves: true,
+      queue: 10,
+      previous: true
+    })
+    expect(fetchedUrls[0]).toBe('http://127.0.0.1:24872/api/state')
+    expect(fetchedUrls[1]).toBe(
+      'http://127.0.0.1:24872/api/state?curves=true&queue=10&previous=true'
+    )
   })
 })

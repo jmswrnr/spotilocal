@@ -151,9 +151,49 @@ export type SpotilocalTransitionCurveChannel = {
 }
 
 export type SpotilocalTransitionCurves = {
-  volume: SpotilocalTransitionCurveChannel | null
-  eqLow: SpotilocalTransitionCurveChannel | null
-  filter: SpotilocalTransitionCurveChannel | null
+  volume?: SpotilocalTransitionCurveChannel
+  eqLow?: SpotilocalTransitionCurveChannel
+  eqMid?: SpotilocalTransitionCurveChannel
+  eqHigh?: SpotilocalTransitionCurveChannel
+  filter?: SpotilocalTransitionCurveChannel
+  filterResonance?: SpotilocalTransitionCurveChannel
+  noise?: SpotilocalTransitionCurveChannel
+}
+
+export type SpotilocalTransitionEchoEffect = {
+  dryWet?: SpotilocalTransitionCurveChannel
+  sendLevel?: SpotilocalTransitionCurveChannel
+  feedback?: SpotilocalTransitionCurveChannel
+  /** Delay time polyline in milliseconds (not clamped to `[0, 1]`). */
+  delayTimeMs?: SpotilocalTransitionCurveChannel
+}
+
+export type SpotilocalTransitionDelayEffect = {
+  dryWet?: SpotilocalTransitionCurveChannel
+  /** Delay time polyline in milliseconds (not clamped to `[0, 1]`). */
+  delayTimeMs?: SpotilocalTransitionCurveChannel
+}
+
+export type SpotilocalTransitionReverbEffect = {
+  dryWet?: SpotilocalTransitionCurveChannel
+  sendLevel?: SpotilocalTransitionCurveChannel
+  roomSize?: SpotilocalTransitionCurveChannel
+  brightness?: SpotilocalTransitionCurveChannel
+  damping?: SpotilocalTransitionCurveChannel
+  /** Reverb decay time polyline in milliseconds (not clamped to `[0, 1]`). */
+  decayTimeMs?: SpotilocalTransitionCurveChannel
+}
+
+export type SpotilocalTransitionRollEffect = {
+  /** Loop/beat-roll length polyline in milliseconds (not clamped to `[0, 1]`). */
+  timeMs?: SpotilocalTransitionCurveChannel
+}
+
+export type SpotilocalTransitionEffects = {
+  echo?: SpotilocalTransitionEchoEffect
+  delay?: SpotilocalTransitionDelayEffect
+  reverb?: SpotilocalTransitionReverbEffect
+  roll?: SpotilocalTransitionRollEffect
 }
 
 export type SpotilocalTransitionKind = 'mix' | 'crossfade'
@@ -181,12 +221,22 @@ export type SpotilocalUpcomingTransition = {
   /** Upcoming item that will fade in (Track B, from `queue[0]`). */
   to: SpotilocalHistoryItem
   /**
-   * Flattened normalized `[0..1]` Mix curves grouped by effect, or `null` for plain crossfade.
+   * Flattened normalized `[0..1]` Mix curves grouped by channel (`volume`, `eqLow`, `eqMid`,
+   * `eqHigh`, `filter`, `filterResonance`, `noise`), or `null` when unavailable or when the
+   * client did not opt in (`?curves=true`).
    *
    * @remarks Best-effort: derived from Spotify Mix metadata and may be `null`
    * if Spotify changes or omits curve data.
    */
   curves: SpotilocalTransitionCurves | null
+  /**
+   * Structured Spotify Mix DSP effects (`echo`, `delay`, `reverb`, `roll`), or `null` when
+   * unavailable or when the client did not opt in (`?curves=true`).
+   *
+   * @remarks Best-effort: derived from Spotify Mix metadata and may be `null`
+   * if Spotify changes or omits effect data.
+   */
+  effects: SpotilocalTransitionEffects | null
 }
 
 export type SpotilocalActiveTransition = {
@@ -207,12 +257,22 @@ export type SpotilocalActiveTransition = {
   /** Live playback timing anchor for `to` (Track B), anchored to `state.lastUpdatedAt`. */
   toTiming: SpotilocalDeckTiming
   /**
-   * Flattened normalized `[0..1]` Mix curves grouped by effect, or `null` for plain crossfade.
+   * Flattened normalized `[0..1]` Mix curves grouped by channel (`volume`, `eqLow`, `eqMid`,
+   * `eqHigh`, `filter`, `filterResonance`, `noise`), or `null` when unavailable or when the
+   * client did not opt in (`?curves=true`).
    *
    * @remarks Best-effort: derived from Spotify Mix metadata and may be `null`
    * if Spotify changes or omits curve data.
    */
   curves: SpotilocalTransitionCurves | null
+  /**
+   * Structured Spotify Mix DSP effects (`echo`, `delay`, `reverb`, `roll`), or `null` when
+   * unavailable or when the client did not opt in (`?curves=true`).
+   *
+   * @remarks Best-effort: derived from Spotify Mix metadata and may be `null`
+   * if Spotify changes or omits effect data.
+   */
+  effects: SpotilocalTransitionEffects | null
 }
 
 export type SpotilocalTransition = SpotilocalUpcomingTransition | SpotilocalActiveTransition

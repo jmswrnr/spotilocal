@@ -54,27 +54,38 @@ function renderTransition(from, to, progress) {
 - **How it works:** Spotilocal sends `SpotilocalState` snapshots and patches containing `positionMs` and `lastUpdatedAt`. `client.onFrame((frame, state) => ...)` is a thin `requestAnimationFrame` wrapper around `getPlaybackFrame(state)` (pass `{ intervalMs: 250 }` in Node.js) that sleeps at 0% CPU when paused or disconnected.
 - **Single-card overlays:** Skip the `if (frame.transition)` branch and render `frame.item` + `frame.progress`. By default `switchAt` is `0` (matches `state.current` 1:1); pass `{ switchAt: 0.5 }` (any value in `0..1`) to hold Track A and its progress bar until halfway through a transition.
 
-## Using Spotify Mix curves
+## Using Spotify Mix curves & effects
 
-During a Spotify Mix transition, `frame.transition.curves` exposes Spotify's raw `[0, 1]` polyline channels (`volume`, `eqLow`, `filter`) for both `from` and `to`. Sample whichever channels you want with `evaluateCurve` to animate different visual properties:
+Most overlays only need `frame.transition.progress` (linear `0..1`, with your own easing).
+
+If you want to mirror Spotify Mix's actual DJ automation, opt in with `createSpotilocalClient({ curves: true })` (or `?curves=true` on raw WebSocket / `/api/state`). This populates two fields on `frame.transition`:
+
+- **`curves`** — normalized `[0, 1]` `{ x, y }[]` polylines (`volume`, `eqLow`, `eqMid`, `eqHigh`, `filter`, `filterResonance`, `noise`). Absent channels are omitted.
+- **`effects`** — structured DSP effects (`echo`, `delay`, `reverb`, `roll`), combining normalized `[0, 1]` parameters (`dryWet`, `sendLevel`, `feedback`, `roomSize`, `brightness`, `damping`) and millisecond-valued curves (`delayTimeMs`, `decayTimeMs`, `roll.timeMs`). Absent effects are omitted.
+
+Each channel has **independent `from` (outgoing Track A) and `to` (incoming Track B) curves** — like two separate decks on a DJ mixer, they are not inverses of each other (for example, both tracks can sit at volume `1` simultaneously while bass swaps independently).
+
+Pass any curve and any progress `t` in `[0, 1]` (live `transition.progress`, a fixed point like `0.1`, or a loop to sample the whole curve) into `evaluateCurve`, or plot the raw `{ x, y }` points directly:
 
 ```ts
-import { evaluateCurve } from '@spotilocal/client'
+import { createSpotilocalClient, evaluateCurve } from '@spotilocal/client'
+
+const client = createSpotilocalClient({ curves: true })
 
 function renderTransition(transition) {
-  const { progress, curves } = transition
+  const { progress, curves, effects } = transition
 
-  // Each call returns 0..1, or null on plain crossfades / omitted channels.
-  const volFrom = evaluateCurve(curves?.volume?.from, progress)
-  const volTo = evaluateCurve(curves?.volume?.to, progress)
-  const bassFrom = evaluateCurve(curves?.eqLow?.from, progress)
+  // Pick only the channels you want. Returns null on plain crossfades / omitted channels.
+  const volFrom = evaluateCurve(curves?.volume?.from, progress)       // outgoing deck (Track A)
+  const volTo = evaluateCurve(curves?.volume?.to, progress)           // incoming deck (Track B)
+  const bassFrom = evaluateCurve(curves?.eqLow?.from, progress)       // 0..1 (0 = cut, 0.5 = neutral)
   const bassTo = evaluateCurve(curves?.eqLow?.to, progress)
-  const filterFrom = evaluateCurve(curves?.filter?.from, progress)
-  const filterTo = evaluateCurve(curves?.filter?.to, progress)
+  const reverbMix = evaluateCurve(effects?.reverb?.dryWet?.from, progress)
+  const rollMs = evaluateCurve(effects?.roll?.timeMs?.from, progress) // beat-roll loop length in ms
 }
 ```
 
-> **Note:** In some Spotify Mix presets (like Blends), `volume` stays at `1` across the overlap while `eqLow` and `filter` carry the audible blend (`0` = cut, `0.5` = neutral in observed presets). Use `progress` (with your own easing) for guaranteed `0..1` crossfades, and layer raw curves on top as desired.
+> **Note:** In some Spotify Mix presets (like Blends), both `volume.from` and `volume.to` stay at `1` across the overlap while `eqLow` and `filter` carry the audible blend (`0` = cut, `0.5` = neutral in observed presets). Use `progress` (with your own easing) for guaranteed `0..1` crossfades, and layer raw curves/effects on top as desired. Spotify's Mix Editor preview mode also emits live Mix transitions (without recording into listening history or `previous`), so you can iterate on overlays directly inside the Mix Editor.
 
 ## The `frame` object
 
@@ -101,7 +112,8 @@ type SpotilocalPlaybackFrame = {
     fromProgress: number
     toPositionMs: number
     toProgress: number
-    curves: SpotilocalTransitionCurves | null
+    curves: SpotilocalTransitionCurves | null   // populated when `{ curves: true }`
+    effects: SpotilocalTransitionEffects | null // populated when `{ curves: true }`
   } | null
 }
 ```
@@ -115,7 +127,7 @@ All 9 helpers are pure, stateless functions exported from both `@spotilocal/clie
 | `getPlaybackFrame(state, nowOrOpts?)`  | Computes a `SpotilocalPlaybackFrame` from any `SpotilocalState` (`now` ms or `{ switchAt?: 0..1, now?: number }`). |
 | `getPositionMs(state, now?)`           | Extrapolates live playback position in ms for `state.current` (frozen when paused).                               |
 | `getProgress(state, now?)`             | Normalized `[0, 1]` playback progress for `state.current`.                                                        |
-| `evaluateCurve(points, progress)`      | Samples a raw Spotify Mix polyline (`volume`, `eqLow`, `filter`) at `[0, 1]` progress (`null` if missing).        |
+| `evaluateCurve(points, progress)`      | Samples any Spotify Mix polyline (`curves` or `effects`) at `[0, 1]` progress (`null` if missing).                |
 | `getArtworkUrl(source, size?)`         | Best cover art URL (`'large'` default, `'medium'`, `'small'`) with item → album/show/audiobook fallback.          |
 | `getDisplaySubtitle(item)`             | Artists for tracks, show name for episodes, audiobook/authors for chapters.                                       |
 | `getSpotifyUrl(uriOrItem)`             | Converts a Spotify URI or item to an `https://open.spotify.com/...` URL (`null` for local files and ads).         |
@@ -151,10 +163,10 @@ requestAnimationFrame(draw)
 import { fetchSpotilocalHealth, fetchSpotilocalState } from '@spotilocal/client'
 
 const health = await fetchSpotilocalHealth()
-const state = await fetchSpotilocalState()
+const state = await fetchSpotilocalState({ curves: true, queue: 5, previous: 5 })
 ```
 
-Both accept `{ baseUrl?, host?, port?, fetch?, signal? }` and throw `SpotilocalClientError` on HTTP errors (`fetchSpotilocalState` also validates `schemaVersion`).
+Both accept `{ baseUrl?, host?, port?, fetch?, signal? }` and throw `SpotilocalClientError` on HTTP errors (`fetchSpotilocalState` also validates `schemaVersion` and accepts the opt-in `{ transitions?, curves?, queue?, previous? }` query options).
 
 ### Bring your own WebSocket (or `Spotilocal.json`)
 
@@ -201,9 +213,13 @@ requestAnimationFrame(draw)
 | Option                | Default                | Description                                                     |
 | --------------------- | ---------------------- | --------------------------------------------------------------- |
 | `port`                | `24872`                | Spotilocal local server port (`SPOTILOCAL_DEFAULT_PORT`).       |
-| `host`                | `'127.0.0.1'`          | Hostname to connect to.                                         |
-| `url`                 | `ws://<host>:<port>`   | Full WebSocket URL (overrides `host` and `port`).               |
-| `WebSocket`           | `globalThis.WebSocket` | Custom WebSocket constructor (pass `ws` on Node.js 18 / 20).    |
+| `host`                | `'127.0.0.1'`          | Hostname to connect to.                                                                      |
+| `url`                 | `ws://<host>:<port>`   | Full WebSocket URL (overrides `host` and `port`).                                            |
+| `transitions`         | `true`                 | Include Mix/Crossfade `transition` data (`false` strips `transition` and `transitionIn`).    |
+| `curves`              | `false`                | Opt in to Spotify Mix `curves` and `effects` polylines on `transition`.                      |
+| `queue`               | `0`                    | Opt in to upcoming `queue` items: `false`/`0` (off), `true` (`5` items), or `1..20`.         |
+| `previous`            | `0`                    | Opt in to recently played `previous` items: `false`/`0` (off), `true` (`5` items), or `1..20`. |
+| `WebSocket`           | `globalThis.WebSocket` | Custom WebSocket constructor (pass `ws` on Node.js 18 / 20).                                 |
 | `reconnect`           | `true`                 | Reconnect automatically when the socket closes.                 |
 | `reconnectMinDelayMs` | `1000`                 | Initial reconnect delay in ms.                                  |
 | `reconnectMaxDelayMs` | `15000`                | Maximum reconnect delay in ms.                                  |
@@ -230,7 +246,7 @@ Runnable recipes live in [`examples/`](https://github.com/jmswrnr/spotilocal/tre
 - **Node.js CLI / daemon (`node-daemon.mjs`)** — Terminal now-playing and live transition display with `intervalMs` polling.
 - **DJ / Mix dual-deck (`mix-dual-deck.ts`)** — Dual-deck controller sampling Spotify's raw Mix volume/EQ/filter curves (`evaluateCurve`) and upcoming queue transitions.
 
-> **Best-effort fields:** `current.canvas`, `context.name`, `device`, `transition` (including `curves`), and `queue[i].transitionIn` come from Spotify Web Player internals and may be `null`.
+> **Best-effort fields:** `current.canvas`, `context.name`, `device`, `transition` (including `curves` and `effects`), and `queue[i].transitionIn` come from Spotify Web Player internals and may be `null`.
 
 ## License
 

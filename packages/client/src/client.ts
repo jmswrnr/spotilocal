@@ -45,7 +45,18 @@ export interface SpotilocalWebSocketLike {
 
 export type SpotilocalWebSocketConstructor = new (url: string) => SpotilocalWebSocketLike
 
-export interface SpotilocalClientOptions {
+export interface SpotilocalStateQueryOptions {
+  /** Include Mix/Crossfade transition data (default `true`; set `false` to opt out). */
+  transitions?: boolean
+  /** Opt in to Spotify Mix `curves` and `effects` polylines on `transition` (default `false`). */
+  curves?: boolean
+  /** Opt in to upcoming `queue` items: `false`/`0` (default), `true` (`5` items), or `1..20`. */
+  queue?: boolean | number
+  /** Opt in to recently played `previous` items: `false`/`0` (default), `true` (`5` items), or `1..20`. */
+  previous?: boolean | number
+}
+
+export interface SpotilocalClientOptions extends SpotilocalStateQueryOptions {
   /** Full WebSocket URL (overrides `host` and `port`). */
   url?: string
   /** Hostname to connect to (default `'127.0.0.1'`). */
@@ -247,10 +258,49 @@ const decodeMessageData = (data: unknown): string | unknown => {
 const formatUrlHost = (host: string): string =>
   host.includes(':') && !host.startsWith('[') && !host.endsWith(']') ? `[${host}]` : host
 
+const appendStateQueryParams = (baseUrl: string, options: SpotilocalStateQueryOptions): string => {
+  const params: Array<[string, string]> = []
+  if (options.transitions === false) {
+    params.push(['transitions', 'false'])
+  } else if (options.curves === true) {
+    params.push(['curves', 'true'])
+  }
+  if (options.queue === true) {
+    params.push(['queue', 'true'])
+  } else if (typeof options.queue === 'number' && Number.isFinite(options.queue) && options.queue > 0) {
+    params.push(['queue', String(Math.min(20, Math.floor(options.queue)))])
+  }
+  if (options.previous === true) {
+    params.push(['previous', 'true'])
+  } else if (
+    typeof options.previous === 'number' &&
+    Number.isFinite(options.previous) &&
+    options.previous > 0
+  ) {
+    params.push(['previous', String(Math.min(20, Math.floor(options.previous)))])
+  }
+  if (params.length === 0) {
+    return baseUrl
+  }
+  try {
+    const parsed = new URL(baseUrl)
+    for (const [k, v] of params) {
+      if (!parsed.searchParams.has(k)) {
+        parsed.searchParams.set(k, v)
+      }
+    }
+    return parsed.toString()
+  } catch {
+    const sep = baseUrl.includes('?') ? '&' : '?'
+    return `${baseUrl}${sep}${params.map(([k, v]) => `${k}=${v}`).join('&')}`
+  }
+}
+
 export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): SpotilocalClient => {
   const host = options.host ?? '127.0.0.1'
   const port = options.port ?? SPOTILOCAL_DEFAULT_PORT
-  const url = options.url ?? `ws://${formatUrlHost(host)}:${port}`
+  const baseUrl = options.url ?? `ws://${formatUrlHost(host)}:${port}`
+  const url = appendStateQueryParams(baseUrl, options)
   const reconnect = options.reconnect ?? true
   const minDelay =
     typeof options.reconnectMinDelayMs === 'number' &&
@@ -537,11 +587,16 @@ export const fetchSpotilocalHealth = async (
   return (await response.json()) as SpotilocalHealthResponse
 }
 
+export interface SpotilocalFetchStateOptions
+  extends SpotilocalHttpOptions,
+    SpotilocalStateQueryOptions {}
+
 export const fetchSpotilocalState = async (
-  options: SpotilocalHttpOptions = {}
+  options: SpotilocalFetchStateOptions = {}
 ): Promise<SpotilocalState> => {
   const fetchImpl = options.fetch ?? globalThis.fetch
-  const response = await fetchImpl(`${resolveBaseUrl(options)}/api/state`, {
+  const url = appendStateQueryParams(`${resolveBaseUrl(options)}/api/state`, options)
+  const response = await fetchImpl(url, {
     signal: options.signal
   })
   if (!response.ok) {

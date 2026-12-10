@@ -3,6 +3,9 @@ import {
   SPOTILOCAL_DEFAULT_PORT,
   SPOTILOCAL_SCHEMA_VERSION,
   SpotilocalHealthResponse,
+  SpotilocalHistoryItem,
+  SpotilocalQueueItem,
+  SpotilocalTransition,
   UserExposedState
 } from '@shared/types/state'
 import { applicationStore, userStateSlice } from './state'
@@ -21,6 +24,163 @@ const WS_PING_INTERVAL_MS = 30_000
 const WS_MAX_PAYLOAD_BYTES = 4_096
 const WS_MAX_CLIENTS = 64
 const WS_MAX_BUFFERED_BYTES = 1_048_576 // 1 MiB slow-consumer cap
+const DEFAULT_OPT_IN_LIST_LIMIT = 5
+const MAX_OPT_IN_LIST_LIMIT = 20
+
+const EMPTY_QUEUE: SpotilocalQueueItem[] = []
+const EMPTY_PREVIOUS: SpotilocalHistoryItem[] = []
+const strippedQueueItemCache = new WeakMap<SpotilocalQueueItem, SpotilocalQueueItem>()
+
+const stripQueueTransition = (item: SpotilocalQueueItem): SpotilocalQueueItem => {
+  if (item.transitionIn === null) {
+    return item
+  }
+  let cached = strippedQueueItemCache.get(item)
+  if (!cached) {
+    cached = { ...item, transitionIn: null }
+    strippedQueueItemCache.set(item, cached)
+  }
+  return cached
+}
+
+export type StateProjectionOptions = {
+  transitions: boolean
+  curves: boolean
+  queue: number
+  previous: number
+}
+
+const parseListLimit = (raw: string | null): number => {
+  if (!raw) {
+    return 0
+  }
+  const normalized = raw.trim().toLowerCase()
+  if (normalized === '' || normalized === 'false' || normalized === '0') {
+    return 0
+  }
+  if (normalized === 'true') {
+    return DEFAULT_OPT_IN_LIST_LIMIT
+  }
+  const parsed = Number(normalized)
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return 0
+  }
+  return Math.min(MAX_OPT_IN_LIST_LIMIT, Math.floor(parsed))
+}
+
+export const parseStateQueryOptions = (
+  searchParams: URLSearchParams
+): StateProjectionOptions => {
+  const transitions = searchParams.get('transitions')?.trim().toLowerCase() !== 'false'
+  const curves = transitions && searchParams.get('curves')?.trim().toLowerCase() === 'true'
+  const queue = parseListLimit(searchParams.get('queue'))
+  const previous = parseListLimit(searchParams.get('previous') ?? searchParams.get('history'))
+  return { transitions, curves, queue, previous }
+}
+
+const parseUrlSearchParams = (rawUrl: string | undefined): URLSearchParams => {
+  try {
+    return new URL(rawUrl || '/', 'http://127.0.0.1').searchParams
+  } catch {
+    return new URLSearchParams()
+  }
+}
+
+const arrayShallowEqual = <T>(a: readonly T[], b: readonly T[]): boolean =>
+  a.length === b.length && a.every((item, idx) => Object.is(item, b[idx]))
+
+const transitionCoreEqual = (
+  a: SpotilocalTransition | null,
+  b: SpotilocalTransition | null
+): boolean => {
+  if (a === b) return true
+  if (!a || !b || a.status !== b.status) return false
+  if (
+    a.kind !== b.kind ||
+    a.durationMs !== b.durationMs ||
+    a.handoffMs !== b.handoffMs ||
+    !Object.is(a.from, b.from) ||
+    !Object.is(a.to, b.to) ||
+    !Object.is(a.curves, b.curves) ||
+    !Object.is(a.effects, b.effects)
+  ) {
+    return false
+  }
+  if (a.status === 'upcoming' && b.status === 'upcoming') {
+    return a.startsAtMs === b.startsAtMs
+  }
+  if (a.status === 'active' && b.status === 'active') {
+    return (
+      a.elapsedMs === b.elapsedMs &&
+      a.fromTiming.positionMs === b.fromTiming.positionMs &&
+      a.fromTiming.durationMs === b.fromTiming.durationMs &&
+      a.fromTiming.playbackSpeed === b.fromTiming.playbackSpeed &&
+      a.toTiming.positionMs === b.toTiming.positionMs &&
+      a.toTiming.durationMs === b.toTiming.durationMs &&
+      a.toTiming.playbackSpeed === b.toTiming.playbackSpeed
+    )
+  }
+  return false
+}
+
+export const projectUserState = (
+  state: UserExposedState,
+  options: StateProjectionOptions,
+  prevProjected?: UserExposedState
+): UserExposedState => {
+  let transition: SpotilocalTransition | null
+  if (!options.transitions || !state.transition) {
+    transition = null
+  } else if (options.curves) {
+    transition = state.transition
+  } else if (state.transition.curves === null && state.transition.effects === null) {
+    transition = state.transition
+  } else {
+    const stripped: SpotilocalTransition = { ...state.transition, curves: null, effects: null }
+    transition =
+      prevProjected && transitionCoreEqual(prevProjected.transition, stripped)
+        ? prevProjected.transition
+        : stripped
+  }
+
+  let queue: SpotilocalQueueItem[]
+  if (options.queue <= 0 || state.queue.length === 0) {
+    queue = EMPTY_QUEUE
+  } else {
+    const sliced = state.queue.slice(0, options.queue)
+    const mapped = options.transitions ? sliced : sliced.map(stripQueueTransition)
+    queue =
+      prevProjected && arrayShallowEqual(prevProjected.queue, mapped)
+        ? prevProjected.queue
+        : mapped
+  }
+
+  let previous: SpotilocalHistoryItem[]
+  if (options.previous <= 0 || state.previous.length === 0) {
+    previous = EMPTY_PREVIOUS
+  } else {
+    const sliced = state.previous.slice(0, options.previous)
+    previous =
+      prevProjected && arrayShallowEqual(prevProjected.previous, sliced)
+        ? prevProjected.previous
+        : sliced
+  }
+
+  if (
+    transition === state.transition &&
+    queue === state.queue &&
+    previous === state.previous
+  ) {
+    return state
+  }
+
+  return {
+    ...state,
+    transition,
+    queue,
+    previous
+  }
+}
 
 const LOCAL_HOST_HEADER_RE = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i
 const LOCAL_WS_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i
@@ -158,7 +318,8 @@ app.get('/api/state', (req, res) => {
   applyLocalCorsHeaders(req, res)
   res.setHeader('X-Content-Type-Options', 'nosniff')
   res.setHeader('Cache-Control', 'no-store')
-  res.json(lastHealthyState)
+  const options = parseStateQueryOptions(parseUrlSearchParams(req.url))
+  res.json(projectUserState(lastHealthyState, options))
 })
 
 app.use((req, res, next) => {
@@ -242,9 +403,15 @@ server.on('close', () => {
   }
 })
 
+type ClientSubscription = {
+  disablePatches: boolean
+  options: StateProjectionOptions
+  lastProjected?: UserExposedState
+}
+
 const aliveSockets = new WeakMap<WebSocket, boolean>()
 const initializedClients = new WeakSet<WebSocket>()
-const clientDisablePatches = new WeakMap<WebSocket, boolean>()
+const clientSubscriptions = new WeakMap<WebSocket, ClientSubscription>()
 
 const heartbeatInterval = setInterval(() => {
   for (const client of wss.clients) {
@@ -266,14 +433,11 @@ heartbeatInterval.unref?.()
 
 wss.on('connection', (ws, req) => {
   aliveSockets.set(ws, true)
-  let disablePatches = false
-  try {
-    const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1')
-    disablePatches = parsedUrl.searchParams.get('patches') === 'false'
-  } catch {
-    // Ignore malformed request URLs and keep default patch mode.
-  }
-  clientDisablePatches.set(ws, disablePatches)
+  const searchParams = parseUrlSearchParams(req.url)
+  const disablePatches = searchParams.get('patches') === 'false'
+  const options = parseStateQueryOptions(searchParams)
+  const subscription: ClientSubscription = { disablePatches, options }
+  clientSubscriptions.set(ws, subscription)
 
   ws.on('pong', () => {
     aliveSockets.set(ws, true)
@@ -284,12 +448,14 @@ wss.on('connection', (ws, req) => {
 
   if (ws.readyState === WebSocket.OPEN) {
     try {
+      const projected = projectUserState(lastHealthyState, options)
       ws.send(
         JSON.stringify({
           command: 'state',
-          value: lastHealthyState
+          value: projected
         })
       )
+      subscription.lastProjected = projected
       initializedClients.add(ws)
     } catch (error) {
       initializedClients.delete(ws)
@@ -298,9 +464,16 @@ wss.on('connection', (ws, req) => {
   }
 })
 
+const DEFAULT_SUBSCRIPTION_OPTIONS: StateProjectionOptions = {
+  transitions: true,
+  curves: false,
+  queue: 0,
+  previous: 0
+}
+
 const broadcastStateUpdate = (nextState: UserExposedState) => {
-  const patch = diffUserState(lastHealthyState, nextState)
-  if (!patch) {
+  const fullDiff = diffUserState(lastHealthyState, nextState)
+  if (!fullDiff) {
     return
   }
   lastHealthyState = nextState
@@ -308,9 +481,6 @@ const broadcastStateUpdate = (nextState: UserExposedState) => {
   if (wss.clients.size === 0) {
     return
   }
-
-  let fullMessage: string | undefined
-  let patchMessage: string | undefined
 
   for (const client of wss.clients) {
     if (client.readyState !== WebSocket.OPEN) {
@@ -322,21 +492,40 @@ const broadcastStateUpdate = (nextState: UserExposedState) => {
       client.terminate()
       continue
     }
+    const subscription = clientSubscriptions.get(client) ?? {
+      disablePatches: false,
+      options: DEFAULT_SUBSCRIPTION_OPTIONS
+    }
+    const nextProjected = projectUserState(
+      nextState,
+      subscription.options,
+      subscription.lastProjected
+    )
+    const isInitializedClient = initializedClients.has(client) && Boolean(subscription.lastProjected)
+    const clientPatch = isInitializedClient
+      ? diffUserState(subscription.lastProjected!, nextProjected)
+      : null
+    if (isInitializedClient && !clientPatch) {
+      continue
+    }
     try {
-      if (!initializedClients.has(client) || clientDisablePatches.get(client)) {
-        fullMessage ??= JSON.stringify({
-          command: 'state',
-          value: nextState
-        })
-        client.send(fullMessage)
+      if (!isInitializedClient || subscription.disablePatches) {
+        client.send(
+          JSON.stringify({
+            command: 'state',
+            value: nextProjected
+          })
+        )
         initializedClients.add(client)
       } else {
-        patchMessage ??= JSON.stringify({
-          command: 'patch',
-          value: patch
-        })
-        client.send(patchMessage)
+        client.send(
+          JSON.stringify({
+            command: 'patch',
+            value: clientPatch
+          })
+        )
       }
+      subscription.lastProjected = nextProjected
     } catch (error) {
       initializedClients.delete(client)
       logger.warn('web-widget', 'Failed WS broadcast', error)

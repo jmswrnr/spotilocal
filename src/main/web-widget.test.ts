@@ -303,7 +303,11 @@ describe('web-widget HTTP & WebSocket server', () => {
     const app = getWebWidgetApp()
     const wsClient = new FakeClientSocket()
     wss.clients.add(wsClient as unknown as WebSocket)
-    wss.emit('connection', wsClient as unknown as WebSocket, { url: '/' } as http.IncomingMessage)
+    wss.emit(
+      'connection',
+      wsClient as unknown as WebSocket,
+      { url: '/?previous=5' } as http.IncomingMessage
+    )
 
     applicationStore.setState({
       isStateHealthy: true,
@@ -324,10 +328,181 @@ describe('web-widget HTTP & WebSocket server', () => {
     applicationStore.setState({ isStateHealthy: false })
     applicationStore.setState({ previous: [] })
 
-    const apiAfterClear = await invokeExpress(app, '/api/state')
+    const apiAfterClear = await invokeExpress(app, '/api/state?previous=5')
     expect(JSON.parse(apiAfterClear.body).previous).toEqual([])
     const lastWsPayload = JSON.parse(wsClient.sent[wsClient.sent.length - 1])
     expect(lastWsPayload).toEqual({ command: 'patch', value: { previous: [] } })
+
+    wss.clients.clear()
+  })
+
+  it('supports opt-in WS and HTTP query params (queue, previous/history, transitions, curves) with silent defaults', async () => {
+    const { applicationStore } = await import('./state')
+    const { getWebWidgetApp, getWebWidgetWss } = await import('./web-widget')
+    const app = getWebWidgetApp()
+    const wss = getWebWidgetWss()
+
+    const makeQueueItem = (i: number) => ({
+      type: 'track' as const,
+      uri: `spotify:track:q${i}`,
+      name: `Queue ${i}`,
+      isLocal: false,
+      isExplicit: null,
+      canvas: null,
+      images: null,
+      album: null,
+      artists: [],
+      transitionIn: {
+        kind: 'mix' as const,
+        startsAtMs: 180_000,
+        durationMs: 15_000,
+        handoffMs: 7_500
+      }
+    })
+    const makeHistoryItem = (i: number) => ({
+      type: 'track' as const,
+      uri: `spotify:track:p${i}`,
+      name: `Prev ${i}`,
+      isLocal: false,
+      isExplicit: null,
+      canvas: null,
+      images: null,
+      album: null,
+      artists: []
+    })
+    const trackA = {
+      type: 'track' as const,
+      uri: 'spotify:track:a',
+      name: 'Track A',
+      isLocal: false,
+      isExplicit: null,
+      canvas: null,
+      images: null,
+      album: { uri: null, name: 'Album A', images: null },
+      artists: []
+    }
+    const trackB = { ...trackA, uri: 'spotify:track:b', name: 'Track B' }
+    const transitionWithCurves = {
+      status: 'active' as const,
+      kind: 'mix' as const,
+      elapsedMs: 1000,
+      durationMs: 15_000,
+      handoffMs: 7_500,
+      from: trackA,
+      to: trackB,
+      fromTiming: { positionMs: 180_000, durationMs: 195_000, playbackSpeed: 1 },
+      toTiming: { positionMs: 1000, durationMs: 200_000, playbackSpeed: 1 },
+      curves: {
+        volume: {
+          from: [
+            { x: 0, y: 1 },
+            { x: 1, y: 0 }
+          ],
+          to: [
+            { x: 0, y: 0 },
+            { x: 1, y: 1 }
+          ]
+        }
+      },
+      effects: {
+        roll: {
+          timeMs: {
+            from: [
+              { x: 0, y: 5517 },
+              { x: 1, y: 5517 }
+            ],
+            to: null
+          }
+        }
+      }
+    }
+
+    applicationStore.setState({
+      isStateHealthy: true,
+      isPlaying: true,
+      current: trackB,
+      transition: transitionWithCurves,
+      queue: Array.from({ length: 8 }, (_, i) => makeQueueItem(i)),
+      previous: Array.from({ length: 7 }, (_, i) => makeHistoryItem(i))
+    })
+
+    // 1. Default HTTP /api/state: queue=[], previous=[], transitions ON without curves/effects
+    const defaultHttp = JSON.parse((await invokeExpress(app, '/api/state')).body)
+    expect(defaultHttp.queue).toEqual([])
+    expect(defaultHttp.previous).toEqual([])
+    expect(defaultHttp.transition.kind).toBe('mix')
+    expect(defaultHttp.transition.curves).toBeNull()
+    expect(defaultHttp.transition.effects).toBeNull()
+
+    // 2. Boolean opt-ins default to 5 items; numeric limits slice accurately; ?history aliases ?previous
+    const boolHttp = JSON.parse(
+      (await invokeExpress(app, '/api/state?queue=true&previous=true&curves=true')).body
+    )
+    expect(boolHttp.queue).toHaveLength(5)
+    expect(boolHttp.previous).toHaveLength(5)
+    expect(boolHttp.transition.curves.volume.from).toHaveLength(2)
+    expect(boolHttp.transition.effects.roll.timeMs.from[0].y).toBe(5517)
+
+    const customHttp = JSON.parse(
+      (await invokeExpress(app, '/api/state?queue=2&history=3&transitions=false&curves=true')).body
+    )
+    expect(customHttp.queue).toHaveLength(2)
+    expect(customHttp.queue[0].transitionIn).toBeNull()
+    expect(customHttp.previous).toHaveLength(3)
+    expect(customHttp.transition).toBeNull()
+
+    // 3. Per-client WebSocket filtering sends ZERO spurious patches when opted-out fields change
+    const wsDefault = new FakeClientSocket()
+    const wsCurves = new FakeClientSocket()
+    const wsNoTransitions = new FakeClientSocket()
+    wss.clients.add(wsDefault as unknown as WebSocket)
+    wss.clients.add(wsCurves as unknown as WebSocket)
+    wss.clients.add(wsNoTransitions as unknown as WebSocket)
+    wss.emit('connection', wsDefault as unknown as WebSocket, { url: '/' } as http.IncomingMessage)
+    wss.emit(
+      'connection',
+      wsCurves as unknown as WebSocket,
+      { url: '/?curves=true&queue=2' } as http.IncomingMessage
+    )
+    wss.emit(
+      'connection',
+      wsNoTransitions as unknown as WebSocket,
+      { url: '/?transitions=false' } as http.IncomingMessage
+    )
+
+    // Update ONLY queue & previous -> wsDefault and wsNoTransitions must stay silent; wsCurves gets queue patch
+    applicationStore.setState({
+      queue: [makeQueueItem(99), makeQueueItem(100)],
+      previous: [makeHistoryItem(99)]
+    })
+    expect(wsDefault.sent).toHaveLength(1)
+    expect(wsNoTransitions.sent).toHaveLength(1)
+    expect(wsCurves.sent).toHaveLength(2)
+    expect(JSON.parse(wsCurves.sent[1])).toEqual({
+      command: 'patch',
+      value: { queue: [makeQueueItem(99), makeQueueItem(100)] }
+    })
+
+    // Update ONLY curves/effects on transition -> wsDefault & wsNoTransitions stay silent; wsCurves gets patch
+    applicationStore.setState({
+      transition: {
+        ...transitionWithCurves,
+        curves: {
+          ...transitionWithCurves.curves,
+          noise: {
+            from: [
+              { x: 0, y: 0.5 },
+              { x: 1, y: 0.83 }
+            ],
+            to: null
+          }
+        }
+      }
+    })
+    expect(wsDefault.sent).toHaveLength(1)
+    expect(wsNoTransitions.sent).toHaveLength(1)
+    expect(wsCurves.sent).toHaveLength(3)
+    expect(JSON.parse(wsCurves.sent[2]).value.transition.curves.noise.from[1].y).toBe(0.83)
 
     wss.clients.clear()
   })

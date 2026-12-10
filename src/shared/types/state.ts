@@ -30,7 +30,12 @@ export type {
   SpotilocalTransition,
   SpotilocalTransitionCurveChannel,
   SpotilocalTransitionCurves,
+  SpotilocalTransitionDelayEffect,
+  SpotilocalTransitionEchoEffect,
+  SpotilocalTransitionEffects,
   SpotilocalTransitionKind,
+  SpotilocalTransitionReverbEffect,
+  SpotilocalTransitionRollEffect,
   SpotilocalUnknownItem,
   SpotilocalUpcomingTransition
 } from '@spotilocal/client/types'
