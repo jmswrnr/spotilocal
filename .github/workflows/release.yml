@@ -113,13 +113,13 @@ jobs:
           test -f dist/latest.yml
           test -f dist/latest-mac.yml
           test -f dist/latest-linux.yml
-          compgen -G "dist/*-installer.exe" > /dev/null
-          compgen -G "dist/*-portable.exe" > /dev/null
-          compgen -G "dist/*.dmg" > /dev/null
-          compgen -G "dist/*.zip" > /dev/null
-          compgen -G "dist/*.AppImage" > /dev/null
-          compgen -G "dist/*.deb" > /dev/null
-          compgen -G "dist/*.rpm" > /dev/null
+          compgen -G "dist/*-win-installer.exe" > /dev/null
+          compgen -G "dist/*-win-portable.exe" > /dev/null
+          compgen -G "dist/*-mac-*.dmg" > /dev/null
+          compgen -G "dist/*-mac-*.zip" > /dev/null
+          compgen -G "dist/*-linux-*.AppImage" > /dev/null
+          compgen -G "dist/*-linux-*.deb" > /dev/null
+          compgen -G "dist/*-linux-*.rpm" > /dev/null
           compgen -G "dist/*.blockmap" > /dev/null
 
       - name: Release
