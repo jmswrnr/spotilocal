@@ -1,6 +1,6 @@
 {
   "name": "@spotilocal/client",
-  "version": "1.0.0-beta.0",
+  "version": "1.0.0-beta.1",
   "description": "TypeScript types, pure helpers, and zero-dependency WebSocket/HTTP client for Spotilocal.",
   "author": "James Warner",
   "license": "MIT",

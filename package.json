@@ -4,7 +4,7 @@
   "description": "Local companion app that exports live Spotify playback state, artwork, history, and WebSocket updates for OBS and overlays.",
   "author": "James Warner",
   "license": "MIT",
-  "version": "1.0.0-beta.0",
+  "version": "1.0.0-beta.1",
   "packageManager": "pnpm@10.27.0",
   "main": "./out/main/index.js",
   "homepage": "https://github.com/jmswrnr/spotilocal",
