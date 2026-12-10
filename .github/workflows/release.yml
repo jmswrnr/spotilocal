@@ -34,18 +34,22 @@ jobs:
           '
 
   build:
+    name: Build (${{ matrix.platform }})
     needs: verify
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - platform: win
+            os: windows-latest
             build: build:win
             artifact: dist-win
-          - os: macos-latest
+          - platform: mac
+            os: ubuntu-latest
             build: build:mac
             artifact: dist-mac
-          - os: ubuntu-latest
+          - platform: linux
+            os: ubuntu-latest
             build: build:linux
             artifact: dist-linux
     runs-on: ${{ matrix.os }}
@@ -66,7 +70,7 @@ jobs:
           cache: 'pnpm'
 
       - name: Install Linux Packaging Tools
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.build == 'build:linux'
         run: sudo apt-get update && sudo apt-get install -y rpm
 
       - name: Install Dependencies
@@ -85,7 +89,6 @@ jobs:
           path: |
             dist/*.exe
             dist/*.zip
-            dist/*.dmg
             dist/*.AppImage
             dist/*.deb
             dist/*.rpm
@@ -115,7 +118,6 @@ jobs:
           test -f dist/latest-linux.yml
           compgen -G "dist/*-win-installer.exe" > /dev/null
           compgen -G "dist/*-win-portable.exe" > /dev/null
-          compgen -G "dist/*-mac-*.dmg" > /dev/null
           compgen -G "dist/*-mac-*.zip" > /dev/null
           compgen -G "dist/*-linux-*.AppImage" > /dev/null
           compgen -G "dist/*-linux-*.deb" > /dev/null
@@ -131,7 +133,6 @@ jobs:
           files: |
             dist/*.exe
             dist/*.zip
-            dist/*.dmg
             dist/*.AppImage
             dist/*.deb
             dist/*.rpm

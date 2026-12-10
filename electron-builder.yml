@@ -27,19 +27,16 @@ mac:
   extendInfo:
     LSUIElement: true
   target:
-    - target: dmg
-      arch:
-        - arm64
-        - x64
     - target: zip
       arch:
         - arm64
         - x64
   artifactName: ${productName}-v${version}-mac-${arch}.${ext}
-# Unsigned build for now: mac self-update stays notify-only until an Apple
-# Developer ID + notarization are configured. Users may need to right-click ->
-# Open on first launch (Gatekeeper). The zip + latest-mac.yml are still produced
-# so self-update can be enabled later without changing the build.
+# Unsigned zip-only build for now: avoids GitHub macOS runner queues by
+# packaging on ubuntu-latest, and mac self-update stays notify-only until an
+# Apple Developer ID + notarization are configured. Users may need to approve
+# on first launch (Gatekeeper). The zip + latest-mac.yml are produced so
+# self-update can be enabled later without changing the build.
 linux:
   executableName: spotilocal
   category: AudioVideo
