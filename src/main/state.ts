@@ -7,6 +7,7 @@ import {
 } from '@shared/types/state'
 import { app } from 'electron'
 import fs from 'node:fs'
+import { prerelease } from 'semver'
 import { create } from 'zustand'
 import { subscribeWithSelector } from 'zustand/middleware'
 import { settingsDiskStore } from './disk-storage'
@@ -49,6 +50,7 @@ export const remoteStateSlice = (state: ApplicationState): RemoteApplicationStat
   isUpdateAvailable: state.isUpdateAvailable,
   updateReleaseUrl: state.updateReleaseUrl,
   isUpdateDownloaded: state.isUpdateDownloaded,
+  hasStableRelease: state.hasStableRelease,
   isLoggedIn: state.isLoggedIn,
   canRunOnStartup: state.canRunOnStartup,
   hasHistoryFiles: state.hasHistoryFiles,
@@ -83,15 +85,24 @@ export const detectHasHistoryFiles = (): boolean => {
   }
 }
 
+const isCurrentBuildPrerelease = (): boolean =>
+  Boolean(typeof __VERSION__ === 'string' && prerelease(__VERSION__))
+
 const loadPersistedUserSettings = () => {
   try {
-    return {
+    const loaded = {
       ...DEFAULT_USER_SETTINGS,
       ...sanitizeUserSettingsPatch(settingsDiskStore.store, {
         allowLegacyUnsetPort: true,
         allowDevSettings: is.dev
       })
     }
+    // On a stable build, an explicit beta opt-out (`false`) is equivalent to default (`null`).
+    // Clearing it prevents a future manual beta install from immediately offering a downgrade.
+    if (!isCurrentBuildPrerelease() && loaded.receiveBetaUpdates === false) {
+      loaded.receiveBetaUpdates = null
+    }
+    return loaded
   } catch (error) {
     logger.error('settings', 'Failed to read persisted settings; using defaults', error)
     return { ...DEFAULT_USER_SETTINGS }
@@ -108,6 +119,7 @@ export const applicationStore = create<ApplicationState>()(
     isUpdateAvailable: null,
     updateReleaseUrl: null,
     isUpdateDownloaded: false,
+    hasStableRelease: !isCurrentBuildPrerelease(),
     isLoggedIn: null,
     canRunOnStartup: detectCanRunOnStartup(),
     hasHistoryFiles: detectHasHistoryFiles(),

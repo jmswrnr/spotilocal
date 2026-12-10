@@ -1,8 +1,9 @@
-import { gt, prerelease, valid } from 'semver'
+import { gt, lt, prerelease, valid } from 'semver'
 import { logger } from './logger'
 
 const RELEASES_LATEST_URL = 'https://api.github.com/repos/jmswrnr/spotilocal/releases/latest'
-const RELEASES_LIST_URL = 'https://api.github.com/repos/jmswrnr/spotilocal/releases?per_page=20'
+const RELEASES_LIST_PAGE_SIZE = 20
+const RELEASES_LIST_URL = `https://api.github.com/repos/jmswrnr/spotilocal/releases?per_page=${RELEASES_LIST_PAGE_SIZE}`
 const UPDATE_CHECK_TIMEOUT_MS = 15_000
 export const DEFAULT_RELEASES_URL = 'https://github.com/jmswrnr/spotilocal/releases/latest'
 
@@ -18,6 +19,8 @@ export type UpdateCheckResult = {
   isUpdateAvailable: boolean
   latestVersion: string | null
   releaseUrl: string | null
+  // True/false when a check definitively determined whether a stable release exists, null on failure.
+  hasStableRelease: boolean | null
 }
 
 const sanitizeReleaseHtmlUrl = (candidate: unknown): string => {
@@ -41,6 +44,9 @@ const sanitizeReleaseHtmlUrl = (candidate: unknown): string => {
   }
   return DEFAULT_RELEASES_URL
 }
+
+const isStableReleaseEntry = (entry: GitHubReleaseEntry, version: string): boolean =>
+  entry.draft !== true && entry.prerelease !== true && !prerelease(version)
 
 /**
  * Determine whether a candidate GitHub release is eligible for the active channel,
@@ -66,35 +72,101 @@ const isEligibleRelease = (
   return String(pre[0]) === 'beta'
 }
 
+const buildGithubHeaders = (version: string): Record<string, string> => ({
+  Accept: 'application/vnd.github+json',
+  'X-GitHub-Api-Version': '2022-11-28',
+  'User-Agent': `Spotilocal/${version}`
+})
+
+const probeLatestStableRelease = async (
+  fetchImpl: typeof globalThis.fetch,
+  headers: Record<string, string>,
+  signal: AbortSignal
+): Promise<boolean | null> => {
+  try {
+    const response = await fetchImpl(RELEASES_LATEST_URL, { headers, signal })
+    if (response.status === 404) {
+      return false
+    }
+    if (!response.ok) {
+      return null
+    }
+    const entry = (await response.json()) as GitHubReleaseEntry
+    if (!entry || typeof entry.tag_name !== 'string') {
+      return false
+    }
+    const parsed = valid(entry.tag_name.replace(/^v/, ''))
+    return Boolean(parsed && isStableReleaseEntry(entry, parsed))
+  } catch {
+    return null
+  }
+}
+
+export const checkHasStableRelease = async (options?: {
+  currentVersion?: string
+  fetchImpl?: typeof globalThis.fetch
+}): Promise<boolean | null> => {
+  const version = valid((options?.currentVersion ?? __VERSION__).replace(/^v/, '')) ?? '0.0.0'
+  const fetchImpl = options?.fetchImpl ?? globalThis.fetch
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), UPDATE_CHECK_TIMEOUT_MS)
+
+  try {
+    return await probeLatestStableRelease(fetchImpl, buildGithubHeaders(version), controller.signal)
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export const checkForGithubUpdate = async (options?: {
   currentVersion?: string
   allowPrerelease?: boolean
+  allowDowngrade?: boolean
   fetchImpl?: typeof globalThis.fetch
 }): Promise<UpdateCheckResult> => {
   const currentVersion = valid((options?.currentVersion ?? __VERSION__).replace(/^v/, ''))
   if (!currentVersion) {
-    return { ok: false, isUpdateAvailable: false, latestVersion: null, releaseUrl: null }
+    return {
+      ok: false,
+      isUpdateAvailable: false,
+      latestVersion: null,
+      releaseUrl: null,
+      hasStableRelease: null
+    }
   }
 
   const allowPrerelease = options?.allowPrerelease ?? Boolean(prerelease(currentVersion))
+  const allowDowngrade = Boolean(options?.allowDowngrade)
   const fetchImpl = options?.fetchImpl ?? globalThis.fetch
   const url = allowPrerelease ? RELEASES_LIST_URL : RELEASES_LATEST_URL
+  const headers = buildGithubHeaders(currentVersion)
 
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), UPDATE_CHECK_TIMEOUT_MS)
 
   try {
     const response = await fetchImpl(url, {
-      headers: {
-        Accept: 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-        'User-Agent': `Spotilocal/${currentVersion}`
-      },
+      headers,
       signal: controller.signal
     })
+    if (!allowPrerelease && response.status === 404) {
+      return {
+        ok: true,
+        isUpdateAvailable: false,
+        latestVersion: null,
+        releaseUrl: null,
+        hasStableRelease: false
+      }
+    }
     if (!response.ok) {
       logger.warn('update-check', `GitHub releases check returned HTTP ${response.status}`)
-      return { ok: false, isUpdateAvailable: false, latestVersion: null, releaseUrl: null }
+      return {
+        ok: false,
+        isUpdateAvailable: false,
+        latestVersion: null,
+        releaseUrl: null,
+        hasStableRelease: null
+      }
     }
 
     const json = (await response.json()) as GitHubReleaseEntry | GitHubReleaseEntry[]
@@ -102,13 +174,20 @@ export const checkForGithubUpdate = async (options?: {
 
     let bestVersion: string | null = null
     let bestUrl: string | null = null
+    let foundStable = false
 
     for (const entry of entries) {
       if (!entry || typeof entry.tag_name !== 'string') {
         continue
       }
       const parsed = valid(entry.tag_name.replace(/^v/, ''))
-      if (!parsed || !isEligibleRelease(entry, parsed, allowPrerelease)) {
+      if (!parsed) {
+        continue
+      }
+      if (isStableReleaseEntry(entry, parsed)) {
+        foundStable = true
+      }
+      if (!isEligibleRelease(entry, parsed, allowPrerelease)) {
         continue
       }
       if (!bestVersion || gt(parsed, bestVersion)) {
@@ -117,20 +196,39 @@ export const checkForGithubUpdate = async (options?: {
       }
     }
 
-    if (!bestVersion) {
-      return { ok: true, isUpdateAvailable: false, latestVersion: null, releaseUrl: null }
+    let hasStableRelease: boolean | null = foundStable
+    if (allowPrerelease && !foundStable && entries.length >= RELEASES_LIST_PAGE_SIZE) {
+      hasStableRelease = await probeLatestStableRelease(fetchImpl, headers, controller.signal)
     }
 
-    const available = gt(bestVersion, currentVersion)
+    if (!bestVersion) {
+      return {
+        ok: true,
+        isUpdateAvailable: false,
+        latestVersion: null,
+        releaseUrl: null,
+        hasStableRelease
+      }
+    }
+
+    const available =
+      gt(bestVersion, currentVersion) || (allowDowngrade && lt(bestVersion, currentVersion))
     return {
       ok: true,
       isUpdateAvailable: available,
       latestVersion: bestVersion,
-      releaseUrl: available ? bestUrl : null
+      releaseUrl: available ? bestUrl : null,
+      hasStableRelease
     }
   } catch (error) {
     logger.warn('update-check', 'Failed to check GitHub releases', error)
-    return { ok: false, isUpdateAvailable: false, latestVersion: null, releaseUrl: null }
+    return {
+      ok: false,
+      isUpdateAvailable: false,
+      latestVersion: null,
+      releaseUrl: null,
+      hasStableRelease: null
+    }
   } finally {
     clearTimeout(timer)
   }

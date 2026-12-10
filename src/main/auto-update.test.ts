@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { EventEmitter } from 'node:events'
 
 const mockCheckForGithubUpdate = vi.fn()
+const mockCheckHasStableRelease = vi.fn()
 const mockQuitAndInstall = vi.fn()
 const mockCheckForUpdates = vi.fn()
 const mockDownloadUpdate = vi.fn()
@@ -32,6 +33,7 @@ class FakeAppUpdater extends EventEmitter {
 
 let fakeAutoUpdater: FakeAppUpdater
 let mockIsPackaged = true
+let mockDiskStore: Record<string, unknown> = {}
 
 vi.mock('electron', () => ({
   app: {
@@ -52,11 +54,19 @@ vi.mock('electron-updater', () => ({
 }))
 
 vi.mock('./update-check', () => ({
-  checkForGithubUpdate: (...args: unknown[]) => mockCheckForGithubUpdate(...args)
+  checkForGithubUpdate: (...args: unknown[]) => mockCheckForGithubUpdate(...args),
+  checkHasStableRelease: (...args: unknown[]) => mockCheckHasStableRelease(...args)
 }))
 
 vi.mock('./disk-storage', () => ({
-  settingsDiskStore: { store: {} }
+  settingsDiskStore: {
+    get store() {
+      return mockDiskStore
+    },
+    set store(value: Record<string, unknown>) {
+      mockDiskStore = value
+    }
+  }
 }))
 
 vi.mock('./logger', () => ({
@@ -85,10 +95,16 @@ const setPlatform = (platform: NodeJS.Platform) => {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mockCheckForGithubUpdate.mockReset()
+  mockCheckHasStableRelease.mockReset()
+  mockCheckForUpdates.mockReset()
+  mockDownloadUpdate.mockReset()
+  mockQuitAndInstall.mockReset()
   vi.resetModules()
   vi.stubGlobal('__VERSION__', '1.0.0')
   fakeAutoUpdater = new FakeAppUpdater()
   mockIsPackaged = true
+  mockDiskStore = {}
   delete process.env.PORTABLE_EXECUTABLE_DIR
   mockCheckForUpdates.mockResolvedValue({ downloadPromise: Promise.resolve() })
   mockDownloadUpdate.mockResolvedValue([])
@@ -96,8 +112,10 @@ beforeEach(() => {
     ok: true,
     isUpdateAvailable: false,
     latestVersion: null,
-    releaseUrl: null
+    releaseUrl: null,
+    hasStableRelease: true
   })
+  mockCheckHasStableRelease.mockResolvedValue(false)
 })
 
 afterEach(() => {
@@ -279,7 +297,8 @@ describe('auto-update orchestration', () => {
       ok: true,
       isUpdateAvailable: true,
       latestVersion: '2.0.0',
-      releaseUrl: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.0.0'
+      releaseUrl: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.0.0',
+      hasStableRelease: true
     })
 
     initAutoUpdate()
@@ -302,7 +321,8 @@ describe('auto-update orchestration', () => {
         ok: false,
         isUpdateAvailable: false,
         latestVersion: null,
-        releaseUrl: null
+        releaseUrl: null,
+        hasStableRelease: null
       })
 
     applicationStore.setState((s) => ({
@@ -321,16 +341,18 @@ describe('auto-update orchestration', () => {
       ok: true,
       isUpdateAvailable: false,
       latestVersion: null,
-      releaseUrl: null
+      releaseUrl: null,
+      hasStableRelease: true
     })
     await new Promise((resolve) => setTimeout(resolve, 10))
     expect(applicationStore.getState().isUpdateAvailable).toBe(true)
   })
 
-  it('stays on beta channel automatically when running a prerelease build even with receiveBetaUpdates=false', async () => {
+  it('stays on beta channel when running a prerelease build with no stable release yet', async () => {
     setPlatform('win32')
     vi.stubGlobal('__VERSION__', '2.0.0-beta.0')
     try {
+      mockCheckHasStableRelease.mockResolvedValueOnce(false)
       mockCheckForUpdates.mockResolvedValueOnce({
         isUpdateAvailable: true,
         updateInfo: { version: '2.0.0-beta.1' }
@@ -338,11 +360,13 @@ describe('auto-update orchestration', () => {
       const { initAutoUpdate } = await import('./auto-update')
       const { applicationStore } = await import('./state')
 
-      expect(applicationStore.getState().userSettings.receiveBetaUpdates).toBe(false)
+      expect(applicationStore.getState().userSettings.receiveBetaUpdates).toBeNull()
+      expect(applicationStore.getState().hasStableRelease).toBe(false)
 
       initAutoUpdate()
       expect(fakeAutoUpdater.allowPrerelease).toBe(true)
       expect(fakeAutoUpdater.channel).toBe('beta')
+      expect(fakeAutoUpdater.allowDowngrade).toBe(false)
 
       // Next beta release is accepted and downloaded
       await vi.waitFor(() => {
@@ -354,6 +378,116 @@ describe('auto-update orchestration', () => {
       // Non-beta prereleases (e.g. alpha) are still rejected
       fakeAutoUpdater.emit('update-available', { version: '2.0.0-alpha.9' })
       expect(applicationStore.getState().isUpdateAvailable).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('allows switching from a beta build back to stable once a stable release exists, and cancels downgrade if re-enabled', async () => {
+    setPlatform('win32')
+    vi.stubGlobal('__VERSION__', '2.1.0-beta.0')
+    try {
+      mockCheckHasStableRelease.mockResolvedValueOnce(true)
+      const { initAutoUpdate } = await import('./auto-update')
+      const { applicationStore } = await import('./state')
+
+      initAutoUpdate()
+      await vi.waitFor(() => {
+        expect(applicationStore.getState().hasStableRelease).toBe(true)
+      })
+
+      // Fresh beta install (receiveBetaUpdates: null) stays on beta and does NOT auto-downgrade
+      expect(fakeAutoUpdater.channel).toBe('beta')
+      expect(fakeAutoUpdater.allowPrerelease).toBe(true)
+      expect(fakeAutoUpdater.allowDowngrade).toBe(false)
+
+      // User explicitly turns off Beta channel -> switches to latest with allowDowngrade=true
+      applicationStore.setState((s) => ({
+        userSettings: { ...s.userSettings, receiveBetaUpdates: false }
+      }))
+      expect(fakeAutoUpdater.channel).toBe('latest')
+      expect(fakeAutoUpdater.allowPrerelease).toBe(false)
+      expect(fakeAutoUpdater.allowDowngrade).toBe(true)
+
+      // Older stable 2.0.0 is accepted and staged
+      fakeAutoUpdater.emit('update-available', { version: '2.0.0' })
+      fakeAutoUpdater.emit('update-downloaded', { version: '2.0.0' })
+      expect(applicationStore.getState().isUpdateAvailable).toBe(true)
+      expect(applicationStore.getState().isUpdateDownloaded).toBe(true)
+      expect(fakeAutoUpdater.autoInstallOnAppQuit).toBe(true)
+
+      // User changes mind and turns Beta back ON -> disarms 2.0.0 downgrade immediately
+      applicationStore.setState((s) => ({
+        userSettings: { ...s.userSettings, receiveBetaUpdates: true }
+      }))
+      expect(fakeAutoUpdater.channel).toBe('beta')
+      expect(fakeAutoUpdater.allowPrerelease).toBe(true)
+      expect(fakeAutoUpdater.allowDowngrade).toBe(false)
+      expect(fakeAutoUpdater.autoInstallOnAppQuit).toBe(false)
+      expect(applicationStore.getState().isUpdateDownloaded).toBe(false)
+      expect(applicationStore.getState().isUpdateAvailable).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('detects hasStableRelease on notify-only beta builds and passes allowDowngrade=true when opted out', async () => {
+    setPlatform('darwin')
+    vi.stubGlobal('__VERSION__', '2.1.0-beta.0')
+    try {
+      mockCheckForGithubUpdate
+        .mockResolvedValueOnce({
+          ok: true,
+          isUpdateAvailable: false,
+          latestVersion: '2.1.0-beta.0',
+          releaseUrl: null,
+          hasStableRelease: true
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          isUpdateAvailable: true,
+          latestVersion: '2.0.0',
+          releaseUrl: 'https://github.com/jmswrnr/spotilocal/releases/tag/v2.0.0',
+          hasStableRelease: true
+        })
+
+      const { initAutoUpdate } = await import('./auto-update')
+      const { applicationStore } = await import('./state')
+
+      initAutoUpdate()
+      await vi.waitFor(() => {
+        expect(applicationStore.getState().hasStableRelease).toBe(true)
+      })
+      expect(mockCheckForGithubUpdate).toHaveBeenNthCalledWith(1, {
+        allowPrerelease: true,
+        allowDowngrade: false
+      })
+
+      applicationStore.setState((s) => ({
+        userSettings: { ...s.userSettings, receiveBetaUpdates: false }
+      }))
+      await vi.waitFor(() => {
+        expect(applicationStore.getState().isUpdateAvailable).toBe(true)
+      })
+      expect(mockCheckForGithubUpdate).toHaveBeenNthCalledWith(2, {
+        allowPrerelease: false,
+        allowDowngrade: true
+      })
+      expect(applicationStore.getState().updateReleaseUrl).toBe(
+        'https://github.com/jmswrnr/spotilocal/releases/tag/v2.0.0'
+      )
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('normalizes persisted receiveBetaUpdates=false to null on stable builds so future manual beta installs do not auto-downgrade', async () => {
+    mockDiskStore = { receiveBetaUpdates: false }
+    vi.stubGlobal('__VERSION__', '2.0.0')
+    try {
+      const { applicationStore } = await import('./state')
+      expect(applicationStore.getState().userSettings.receiveBetaUpdates).toBeNull()
+      expect(applicationStore.getState().hasStableRelease).toBe(true)
     } finally {
       vi.unstubAllGlobals()
     }

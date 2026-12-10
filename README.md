@@ -92,7 +92,7 @@ Open Preferences from the system tray (or menu bar on macOS). On Linux, Preferen
 
 ### Updates and app controls
 
-Spotilocal checks GitHub Releases every 6 hours and includes a **Beta channel** toggle if you want pre-releases (beta builds stay on the beta channel automatically until a stable release). On the Windows installer build, updates download in the background and show a **Restart to update** button. On Windows portable, macOS, and Linux, clicking **Update available** opens the release page in your browser.
+Spotilocal checks GitHub Releases every 6 hours and includes a **Beta channel** toggle if you want pre-releases (beta builds stay on the beta channel until a stable release is available, after which you can toggle it off to switch back to stable). On the Windows installer build, updates download in the background and show a **Restart to update** button. On Windows portable, macOS, and Linux, clicking **Update available** opens the release page in your browser.
 
 The footer also has **Run on startup** (packaged Windows installer and macOS `.app` builds), **Login / Logout**, and **Exit**.
 

@@ -26,6 +26,7 @@ const makeSettingsState = (
   canRunOnStartup: true,
   isUpdateAvailable: false,
   isUpdateDownloaded: false,
+  hasStableRelease: true,
   hasHistoryFiles: false,
   webWidgetPortError: false,
   current: null,
@@ -41,7 +42,7 @@ const makeSettingsState = (
     enableWebWidget: true,
     webWidgetPort: 24872,
     runOnStartup: false,
-    receiveBetaUpdates: false
+    receiveBetaUpdates: null
   },
   ...overrides
 })
@@ -83,15 +84,33 @@ describe('Preferences App', () => {
     expect(downloadedHtml).not.toContain('Up to date')
   })
 
-  it('renders Beta channel as checked and disabled on beta builds, and interactive on stable builds', () => {
+  it('locks Beta channel on beta builds until a stable release exists, then unlocks switching to stable', () => {
     vi.stubGlobal('__VERSION__', '2.0.0-beta.0')
-    const betaHtml = renderToStaticMarkup(<App />)
-    expect(betaHtml).toContain('Beta build')
-    expect(betaHtml).toMatch(
+    storeState.current = makeSettingsState({ hasStableRelease: false })
+    const lockedBetaHtml = renderToStaticMarkup(<App />)
+    expect(lockedBetaHtml).toContain('Beta build')
+    expect(lockedBetaHtml).toMatch(
       /role="switch"[^>]*aria-checked="true"[^>]*disabled=""[^>]*>.*Beta channel/
     )
 
+    // Once a stable release exists, a fresh beta build is checked and interactive
+    storeState.current = makeSettingsState({ hasStableRelease: true })
+    const unlockedBetaHtml = renderToStaticMarkup(<App />)
+    expect(unlockedBetaHtml).toContain('Beta build')
+    expect(unlockedBetaHtml).toMatch(/role="switch"[^>]*aria-checked="true"[^>]*>.*Beta channel/)
+    expect(unlockedBetaHtml).not.toMatch(/role="switch"[^>]*disabled=""[^>]*>.*Beta channel/)
+
+    // Opting out on a beta build shows unchecked and interactive
+    storeState.current = makeSettingsState({
+      hasStableRelease: true,
+      userSettings: { ...makeSettingsState().userSettings!, receiveBetaUpdates: false }
+    })
+    const optedOutBetaHtml = renderToStaticMarkup(<App />)
+    expect(optedOutBetaHtml).toContain('Beta build')
+    expect(optedOutBetaHtml).toMatch(/role="switch"[^>]*aria-checked="false"[^>]*>.*Beta channel/)
+
     vi.stubGlobal('__VERSION__', '2.0.0')
+    storeState.current = makeSettingsState({ hasStableRelease: true })
     const stableHtml = renderToStaticMarkup(<App />)
     expect(stableHtml).not.toContain('Beta build')
     expect(stableHtml).toMatch(/role="switch"[^>]*aria-checked="false"[^>]*>.*Beta channel/)

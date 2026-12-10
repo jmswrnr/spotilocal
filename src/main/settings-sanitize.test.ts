@@ -55,6 +55,19 @@ describe('sanitizeUserSettingsPatch', () => {
     expect(sanitized).toEqual({ saveJsonFile: true })
     expect(({} as Record<string, unknown>).polluted).toBeUndefined()
   })
+
+  it('accepts boolean or null for receiveBetaUpdates and rejects other types', () => {
+    expect(sanitizeUserSettingsPatch({ receiveBetaUpdates: true })).toEqual({
+      receiveBetaUpdates: true
+    })
+    expect(sanitizeUserSettingsPatch({ receiveBetaUpdates: false })).toEqual({
+      receiveBetaUpdates: false
+    })
+    expect(sanitizeUserSettingsPatch({ receiveBetaUpdates: null })).toEqual({
+      receiveBetaUpdates: null
+    })
+    expect(sanitizeUserSettingsPatch({ receiveBetaUpdates: 'beta' })).toEqual({})
+  })
 })
 
 describe('Spotify image URL and key validation', () => {

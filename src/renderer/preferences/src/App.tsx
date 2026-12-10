@@ -435,6 +435,7 @@ export const App = () => {
   const {
     isUpdateAvailable,
     isUpdateDownloaded,
+    hasStableRelease,
     isLoggedIn,
     canRunOnStartup,
     hasHistoryFiles,
@@ -460,6 +461,7 @@ export const App = () => {
     useShallow((state) => ({
       isUpdateAvailable: state?.isUpdateAvailable,
       isUpdateDownloaded: state?.isUpdateDownloaded,
+      hasStableRelease: state?.hasStableRelease,
       isLoggedIn: state?.isLoggedIn,
       canRunOnStartup: state?.canRunOnStartup,
       hasHistoryFiles: state?.hasHistoryFiles,
@@ -490,6 +492,11 @@ export const App = () => {
   isWindowedRef.current = isWindowed
 
   const hasCoverArt = Boolean(saveSmallImage || saveMediumImage || saveLargeImage)
+  const isBetaBuild = __VERSION__.includes('-')
+  const canToggleBeta = !isBetaBuild || Boolean(hasStableRelease)
+  const isBetaChannelChecked = isBetaBuild
+    ? !hasStableRelease || receiveBetaUpdates !== false
+    : receiveBetaUpdates === true
 
   useEffect(() => {
     if (saveSmallImage || saveMediumImage || saveLargeImage) {
@@ -1067,17 +1074,19 @@ export const App = () => {
               ) : null}
               <ToggleRow
                 label="Beta channel"
-                checked={__VERSION__.includes('-') ? true : receiveBetaUpdates}
-                disabled={__VERSION__.includes('-')}
-                right={__VERSION__.includes('-') ? 'Beta build' : undefined}
+                checked={isBetaChannelChecked}
+                disabled={!canToggleBeta}
+                right={isBetaBuild ? 'Beta build' : undefined}
                 title={
-                  __VERSION__.includes('-')
-                    ? 'Beta builds stay on the beta channel until a stable release'
-                    : undefined
+                  !canToggleBeta
+                    ? 'Beta builds stay on the beta channel until a stable release is available'
+                    : isBetaBuild && isBetaChannelChecked
+                      ? 'Turn off to switch back to the latest stable release'
+                      : undefined
                 }
                 onToggle={() =>
                   window.electron.ipcRenderer.send('set-user-settings', {
-                    receiveBetaUpdates: !receiveBetaUpdates
+                    receiveBetaUpdates: isBetaChannelChecked ? (isBetaBuild ? false : null) : true
                   })
                 }
               />

@@ -45,5 +45,5 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   webWidgetPort: SPOTILOCAL_DEFAULT_PORT,
   enableHistory: false,
   runOnStartup: false,
-  receiveBetaUpdates: false
+  receiveBetaUpdates: null
 }

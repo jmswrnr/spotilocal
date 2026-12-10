@@ -92,7 +92,8 @@ export type UserSettings = {
   webWidgetPort: number
   enableHistory: boolean
   runOnStartup: boolean
-  receiveBetaUpdates: boolean
+  // null = follow the running build's channel (beta builds stay on beta; stable builds stay on stable).
+  receiveBetaUpdates: boolean | null
   dev_showSpotifyPlayer?: boolean
   dev_windowedMode?: boolean
 }
@@ -109,6 +110,8 @@ export interface RemoteApplicationState extends UserExposedState {
   // True once a self-update has been downloaded and is staged to install
   // (Windows NSIS only). Drives the "Restart to update" affordance.
   isUpdateDownloaded: boolean
+  // True when a stable (non-prerelease) GitHub release is known to exist; unlocks switching off beta on prerelease builds.
+  hasStableRelease: boolean
   isLoggedIn: boolean | null
   // True on packaged installed builds (Windows NSIS & macOS .app) where login-item startup is supported.
   canRunOnStartup: boolean

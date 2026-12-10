@@ -11,7 +11,6 @@ const BOOLEAN_USER_SETTING_KEYS: ReadonlyArray<keyof UserSettings> = [
   'enableWebWidget',
   'enableHistory',
   'runOnStartup',
-  'receiveBetaUpdates',
   'dev_showSpotifyPlayer',
   'dev_windowedMode'
 ]
@@ -40,6 +39,12 @@ export const sanitizeUserSettingsPatch = (
     if (Object.hasOwn(raw, key) && typeof raw[key] === 'boolean') {
       ;(patch as Record<string, unknown>)[key] = raw[key]
     }
+  }
+  if (
+    Object.hasOwn(raw, 'receiveBetaUpdates') &&
+    (typeof raw.receiveBetaUpdates === 'boolean' || raw.receiveBetaUpdates === null)
+  ) {
+    patch.receiveBetaUpdates = raw.receiveBetaUpdates
   }
   if (
     Object.hasOwn(raw, 'textFormat') &&

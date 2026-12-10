@@ -1,8 +1,9 @@
 import { app, autoUpdater as electronAutoUpdater } from 'electron'
 import electronUpdater, { type AppUpdater } from 'electron-updater'
-import { prerelease, valid } from 'semver'
+import { gt, lt, prerelease, valid } from 'semver'
+import type { ApplicationState } from '@shared/types/state'
 import { applicationStore } from './state'
-import { checkForGithubUpdate } from './update-check'
+import { checkForGithubUpdate, checkHasStableRelease } from './update-check'
 import { logger } from './logger'
 
 // Full in-app self-update is only wired for the packaged Windows NSIS build:
@@ -15,12 +16,37 @@ const canSelfUpdate = (): boolean =>
 const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
 const isPrereleaseBuild = (): boolean => Boolean(prerelease(__VERSION__))
 
-const shouldAllowPrerelease = (): boolean =>
-  isPrereleaseBuild() || Boolean(applicationStore.getState().userSettings.receiveBetaUpdates)
+const parseValidVersion = (raw: unknown): string | null =>
+  typeof raw === 'string' ? valid(raw.replace(/^v/, '')) : null
+
+type ChannelState = Pick<ApplicationState, 'hasStableRelease' | 'userSettings'>
+
+const shouldAllowPrerelease = (state: ChannelState = applicationStore.getState()): boolean => {
+  const pref = state.userSettings.receiveBetaUpdates
+  if (isPrereleaseBuild()) {
+    // Beta builds stay on beta until a stable release exists; once one does, an explicit `false` opts out.
+    if (!state.hasStableRelease) {
+      return true
+    }
+    return pref !== false
+  }
+  return pref === true
+}
+
+const shouldAllowDowngrade = (state: ChannelState = applicationStore.getState()): boolean =>
+  isPrereleaseBuild() && state.hasStableRelease && !shouldAllowPrerelease(state)
 
 const isVersionAllowedForChannel = (version: string | null): boolean => {
   if (!version) {
     return false
+  }
+  const current = parseValidVersion(__VERSION__)
+  if (current) {
+    const isUpgrade = gt(version, current)
+    const isAllowedDowngrade = shouldAllowDowngrade() && lt(version, current)
+    if (!isUpgrade && !isAllowedDowngrade) {
+      return false
+    }
   }
   const pre = prerelease(version)
   if (!pre) {
@@ -35,42 +61,66 @@ const getAutoUpdater = (): AppUpdater => electronUpdater.autoUpdater
 let onBeforeQuitForUpdateCallback: (() => void) | undefined
 let isInitialized = false
 let notifyCheckSeq = 0
+let stableCheckSeq = 0
 let stagedVersion: string | null = null
 let availableVersion: string | null = null
+let downloadingVersion: string | null = null
 let isSelfCheckInFlight = false
 let recheckRequested = false
 let isDownloading = false
 let activeDownloadToken: { cancel: () => void } | null = null
 
-const parseValidVersion = (raw: unknown): string | null =>
-  typeof raw === 'string' ? valid(raw.replace(/^v/, '')) : null
-
 const runNotifyOnlyUpdateCheck = () => {
   const seq = ++notifyCheckSeq
-  checkForGithubUpdate({ allowPrerelease: shouldAllowPrerelease() })
+  checkForGithubUpdate({
+    allowPrerelease: shouldAllowPrerelease(),
+    allowDowngrade: shouldAllowDowngrade()
+  })
     .then((result) => {
       if (seq !== notifyCheckSeq || !result.ok) {
         return
       }
       availableVersion = result.isUpdateAvailable ? parseValidVersion(result.latestVersion) : null
-      applicationStore.setState({
+      const patch: Partial<ApplicationState> = {
         isUpdateAvailable: result.isUpdateAvailable,
         updateReleaseUrl: result.releaseUrl
-      })
+      }
+      if (isPrereleaseBuild() && result.hasStableRelease !== null) {
+        patch.hasStableRelease = result.hasStableRelease
+      }
+      applicationStore.setState(patch)
     })
     .catch((error) => {
       logger.error('auto-update', 'github update check failed', error)
     })
 }
 
+const refreshHasStableRelease = () => {
+  if (!isPrereleaseBuild()) {
+    return
+  }
+  const seq = ++stableCheckSeq
+  checkHasStableRelease()
+    .then((hasStable) => {
+      if (seq !== stableCheckSeq || hasStable === null) {
+        return
+      }
+      applicationStore.setState({ hasStableRelease: hasStable })
+    })
+    .catch((error) => {
+      logger.error('auto-update', 'stable release check failed', error)
+    })
+}
+
 const syncUpdaterChannel = (autoUpdater: AppUpdater) => {
   const allowPre = shouldAllowPrerelease()
+  const allowDown = shouldAllowDowngrade()
   autoUpdater.allowPrerelease = allowPre
   // Explicit channel ensures GitHubProvider filters out alpha/custom/non-semver tags even for
-  // stable users who opt into beta. `allowDowngrade = false` MUST follow `channel = ...`
+  // stable users who opt into beta. `allowDowngrade = ...` MUST follow `channel = ...`
   // because AppUpdater's channel setter resets allowDowngrade to true.
   autoUpdater.channel = allowPre ? 'beta' : 'latest'
-  autoUpdater.allowDowngrade = false
+  autoUpdater.allowDowngrade = allowDown
 }
 
 const cancelActiveDownload = () => {
@@ -82,6 +132,7 @@ const cancelActiveDownload = () => {
     }
     activeDownloadToken = null
   }
+  downloadingVersion = null
   isDownloading = false
 }
 
@@ -102,6 +153,7 @@ const startExplicitDownload = (
   }
   const token = cancellationToken ?? null
   activeDownloadToken = token
+  downloadingVersion = version
   isDownloading = true
   downloadPromise
     .catch((error) => {
@@ -115,6 +167,7 @@ const startExplicitDownload = (
     .finally(() => {
       if (activeDownloadToken === token) {
         activeDownloadToken = null
+        downloadingVersion = null
         isDownloading = false
       }
     })
@@ -206,10 +259,11 @@ const startSelfUpdater = () => {
   })
   autoUpdater.on('update-downloaded', (info) => {
     isDownloading = false
+    downloadingVersion = null
     activeDownloadToken = null
     const version = parseValidVersion(info?.version)
     if (!isVersionAllowedForChannel(version)) {
-      // User opted out of Beta while this beta download was still in flight — disarm install-on-quit.
+      // Channel changed while this download was still in flight — disarm install-on-quit.
       availableVersion = null
       stagedVersion = null
       autoUpdater.autoInstallOnAppQuit = false
@@ -236,6 +290,7 @@ const startSelfUpdater = () => {
     // A transient offline error during a subsequent periodic check must NOT disarm an already-staged update.
     if (isDownloading) {
       isDownloading = false
+      downloadingVersion = null
       activeDownloadToken = null
       stagedVersion = null
       autoUpdater.autoInstallOnAppQuit = false
@@ -245,7 +300,11 @@ const startSelfUpdater = () => {
   })
 
   triggerSelfUpdateCheck(autoUpdater)
-  const interval = setInterval(() => triggerSelfUpdateCheck(autoUpdater), UPDATE_CHECK_INTERVAL_MS)
+  refreshHasStableRelease()
+  const interval = setInterval(() => {
+    triggerSelfUpdateCheck(autoUpdater)
+    refreshHasStableRelease()
+  }, UPDATE_CHECK_INTERVAL_MS)
   interval.unref?.()
 }
 
@@ -264,20 +323,18 @@ export const initAutoUpdate = (options?: { onBeforeQuitForUpdate?: () => void })
     interval.unref?.()
   }
 
-  // Re-check immediately whenever the user toggles "Receive beta updates" in Preferences.
+  // Re-check immediately whenever the effective beta channel flips (either via user toggle
+  // or when a beta build discovers a stable release is available while already opted out).
   applicationStore.subscribe(
-    (state) => state.userSettings.receiveBetaUpdates,
+    (state) => shouldAllowPrerelease(state),
     () => {
       const stagedDisallowed = stagedVersion !== null && !isVersionAllowedForChannel(stagedVersion)
       const availableDisallowed =
         availableVersion !== null && !isVersionAllowedForChannel(availableVersion)
+      const downloadDisallowed = isDownloading && !isVersionAllowedForChannel(downloadingVersion)
       if (selfUpdate) {
         const autoUpdater = getAutoUpdater()
-        if (
-          stagedDisallowed ||
-          availableDisallowed ||
-          (isDownloading && !shouldAllowPrerelease())
-        ) {
+        if (stagedDisallowed || availableDisallowed || downloadDisallowed) {
           cancelActiveDownload()
           if (stagedDisallowed) {
             stagedVersion = null
