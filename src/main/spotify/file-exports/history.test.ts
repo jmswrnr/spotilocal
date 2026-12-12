@@ -562,4 +562,152 @@ describe('History Updater', () => {
       vi.mocked(fs.writeFile).mockReset()
     }
   )
+
+  spotiTest(
+    'un-orphans cold-start relinked history entries when V2 only fetches currentTrackUri and records linkedFromUri',
+    async () => {
+      vi.setSystemTime(new Date(TS_13))
+
+      await import('../index')
+      const { applicationStore } = await import('../../state')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } = await import('../api-handlers')
+
+      applicationStore.setState({
+        userSettings: {
+          ...DEFAULT_USER_SETTINGS,
+          enableHistory: true
+        }
+      })
+
+      // 1. Cold start: neither currentTrackUri nor requested_uri is in trackMap (and no meta.title)
+      handleSpotifyPlayerState({
+        timestamp: '1719432114603',
+        is_paused: false,
+        playback_id: 'pb-cold-relink',
+        track: {
+          uri: 'spotify:track:76nVSbl4LfZVALNIJ2sm3q',
+          metadata: {
+            requested_uri: 'spotify:track:6QKfQbFqvUwzOHpwFwCaJ6'
+          }
+        }
+      })
+
+      expect(applicationStore.getState().playbackHistory[0]?.trackUri).toBe(
+        'spotify:track:6QKfQbFqvUwzOHpwFwCaJ6'
+      )
+
+      // 2. +160ms later: V2 only fetches the playing URI (never requested_uri)
+      vi.clearAllMocks()
+      handleSpotifyTrackDataV2([
+        {
+          uri: 'spotify:track:76nVSbl4LfZVALNIJ2sm3q',
+          name: 'Krack',
+          albumOfTrack: {
+            uri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G',
+            name: 'Nite Versions'
+          },
+          artists: {
+            items: [{ uri: 'spotify:artist:43mWhBXSflupNLuNjM5vff', profile: { name: 'Soulwax' } }]
+          }
+        }
+      ])
+
+      await vi.advanceTimersByTimeAsync(300)
+
+      expect(fs.writeFile).toHaveBeenCalledWith(
+        expect.stringContaining('Spotilocal_History.txt'),
+        'Krack - Soulwax',
+        'utf-8'
+      )
+      const jsonCall = vi
+        .mocked(fs.writeFile)
+        .mock.calls.find(([filePath]) => String(filePath).includes('Spotilocal_History.json'))
+      expect(jsonCall).toBeDefined()
+      const written = JSON.parse(String(jsonCall![1]))
+      expect(written.trackMap['spotify:track:6QKfQbFqvUwzOHpwFwCaJ6']).toMatchObject({
+        uri: 'spotify:track:76nVSbl4LfZVALNIJ2sm3q',
+        linkedFromUri: 'spotify:track:6QKfQbFqvUwzOHpwFwCaJ6',
+        name: 'Krack'
+      })
+      expect(written.trackMap['spotify:track:76nVSbl4LfZVALNIJ2sm3q']).toMatchObject({
+        uri: 'spotify:track:76nVSbl4LfZVALNIJ2sm3q',
+        linkedFromUri: 'spotify:track:6QKfQbFqvUwzOHpwFwCaJ6',
+        name: 'Krack'
+      })
+    }
+  )
+
+  spotiTest(
+    'updates Spotilocal_History.json trackMap when linked playingUri metadata arrives after the initial debounced write',
+    async () => {
+      vi.setSystemTime(new Date(TS_13))
+
+      await import('../index')
+      const { applicationStore } = await import('../../state')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } = await import('../api-handlers')
+
+      const requestedUri = 'spotify:track:6QKfQbFqvUwzOHpwFwCaJ6'
+      const playingUri = 'spotify:track:76nVSbl4LfZVALNIJ2sm3q'
+
+      applicationStore.setState({
+        userSettings: {
+          ...DEFAULT_USER_SETTINGS,
+          enableHistory: true
+        }
+      })
+
+      // 1. requested_uri is already cached when playback starts
+      handleSpotifyTrackDataV2([
+        {
+          uri: requestedUri,
+          name: 'Krack',
+          albumOfTrack: { uri: 'spotify:album:5d36tohU6hNW0AK5sdmbZI', name: 'Nite Versions' },
+          artists: {
+            items: [{ uri: 'spotify:artist:43mWhBXSflupNLuNjM5vff', profile: { name: 'Soulwax' } }]
+          }
+        }
+      ])
+
+      handleSpotifyPlayerState({
+        timestamp: '1719432114603',
+        is_paused: false,
+        playback_id: 'pb-slow-v2',
+        track: { uri: playingUri, metadata: { requested_uri: requestedUri } }
+      })
+
+      // 2. Initial 250ms debounced write completes BEFORE V2 playingUri arrives
+      await vi.advanceTimersByTimeAsync(300)
+      vi.clearAllMocks()
+
+      // 3. Slow V2 playingUri arrives at 500ms -> triggers history JSON update with linked track info
+      handleSpotifyTrackDataV2([
+        {
+          uri: playingUri,
+          name: 'Krack',
+          albumOfTrack: { uri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G', name: 'Nite Versions' },
+          artists: {
+            items: [{ uri: 'spotify:artist:43mWhBXSflupNLuNjM5vff', profile: { name: 'Soulwax' } }]
+          }
+        }
+      ])
+
+      await vi.advanceTimersByTimeAsync(300)
+      const jsonCall = vi
+        .mocked(fs.writeFile)
+        .mock.calls.find(([filePath]) => String(filePath).includes('Spotilocal_History.json'))
+      expect(jsonCall).toBeDefined()
+      const written = JSON.parse(String(jsonCall![1]))
+      expect(written.history).toEqual([{ trackUri: requestedUri, timestamp: TS_13 }])
+      expect(written.trackMap[requestedUri]).toMatchObject({ uri: requestedUri, name: 'Krack' })
+      expect(written.trackMap[playingUri]).toMatchObject({
+        uri: playingUri,
+        linkedFromUri: requestedUri,
+        albumUri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G'
+      })
+      expect(written.albumMap['spotify:album:5ftdUoPzoh1y5bIroXw68G']).toEqual({
+        uri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G',
+        name: 'Nite Versions'
+      })
+    }
+  )
 })

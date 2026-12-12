@@ -178,4 +178,107 @@ describe('Text and Album File Exports (ads, episodes, chapters, local files)', (
       )
     })
   })
+
+  spotiTest(
+    'does not rewrite text or cover art files when a relinked V2 playingUri arrives 160ms later',
+    async () => {
+      await import('../index')
+      const { applicationStore } = await import('../../state')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } = await import('../api-handlers')
+
+      const requestedUri = 'spotify:track:6QKfQbFqvUwzOHpwFwCaJ6'
+      const playingUri = 'spotify:track:76nVSbl4LfZVALNIJ2sm3q'
+
+      applicationStore.setState({
+        userSettings: {
+          ...DEFAULT_USER_SETTINGS,
+          saveTextFiles: true,
+          saveMediumImage: true
+        }
+      })
+
+      handleSpotifyTrackDataV2([
+        {
+          uri: requestedUri,
+          name: 'Krack',
+          albumOfTrack: {
+            uri: 'spotify:album:5d36tohU6hNW0AK5sdmbZI',
+            name: 'Nite Versions',
+            coverArt: {
+              sources: [
+                {
+                  width: 300,
+                  height: 300,
+                  url: 'https://i.scdn.co/image/ab67616d00001e02dc21408c9baeb4180f50c4e7'
+                }
+              ]
+            }
+          },
+          artists: {
+            items: [{ uri: 'spotify:artist:43mWhBXSflupNLuNjM5vff', profile: { name: 'Soulwax' } }]
+          }
+        }
+      ])
+
+      vi.clearAllMocks()
+
+      handleSpotifyPlayerState({
+        timestamp: '1796997219912',
+        duration: '326387',
+        position_as_of_timestamp: '0',
+        is_playing: true,
+        is_paused: false,
+        playback_id: 'pb-txt-relink',
+        track: {
+          uri: playingUri,
+          metadata: { requested_uri: requestedUri }
+        }
+      })
+
+      await vi.waitFor(() => {
+        expect(fs.writeFile).toHaveBeenCalledWith(
+          path.join('/mocked-output/dir/Output/', 'Spotilocal.txt'),
+          'Krack - Soulwax'
+        )
+        expect(fs.writeFile).toHaveBeenCalledWith(
+          path.join('/mocked-output/dir/Output/', 'Spotilocal_Album.txt'),
+          'Nite Versions'
+        )
+        expect(fs.writeFile).toHaveBeenCalledWith(
+          path.join('/mocked-output/dir/Output/', 'Spotilocal_Medium.png'),
+          expect.anything()
+        )
+      })
+
+      vi.clearAllMocks()
+
+      // +160ms later: V2 returns playingUri with different album URI and artwork URL -> zero disk writes
+      handleSpotifyTrackDataV2([
+        {
+          uri: playingUri,
+          name: 'Krack',
+          albumOfTrack: {
+            uri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G',
+            name: 'Nite Versions',
+            coverArt: {
+              sources: [
+                {
+                  width: 300,
+                  height: 300,
+                  url: 'https://i.scdn.co/image/ab67616d00001e02bb8bca02f672c64945486ab1'
+                }
+              ]
+            }
+          },
+          artists: {
+            items: [{ uri: 'spotify:artist:43mWhBXSflupNLuNjM5vff', profile: { name: 'Soulwax' } }]
+          }
+        }
+      ])
+
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(fs.writeFile).not.toHaveBeenCalled()
+    }
+  )
 })

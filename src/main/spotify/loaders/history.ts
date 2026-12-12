@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import { historyJsonOutput } from '../../constants'
 import { Album, ApplicationState, Artist, Track } from '@shared/types/state'
-import { isSafeSpotifyKey } from '../image-url'
+import { isSafeSpotifyKey, isSyntheticTrack } from '../image-url'
 import { logger } from '../../logger'
 
 let historyCorruptOnLoad = false
@@ -46,10 +46,24 @@ const sanitizeTrackMap = (raw: unknown): Record<string, Track> => {
     if (typeof value.explicit === 'boolean') {
       clean.explicit = value.explicit
     }
-    if (isSafeSpotifyKey(value.linkedFromUri)) {
+    if (
+      isSafeSpotifyKey(value.linkedFromUri) &&
+      value.linkedFromUri.startsWith('spotify:track:') &&
+      value.linkedFromUri !== clean.uri
+    ) {
       clean.linkedFromUri = value.linkedFromUri
     }
     result[key] = clean
+  }
+  for (const track of Object.values(result)) {
+    if (!isSyntheticTrack(track) && track.linkedFromUri && track.linkedFromUri !== track.uri) {
+      const existingAtLinked = Object.hasOwn(result, track.linkedFromUri)
+        ? result[track.linkedFromUri]
+        : undefined
+      if (!existingAtLinked || isSyntheticTrack(existingAtLinked)) {
+        result[track.linkedFromUri] = track
+      }
+    }
   }
   return result
 }

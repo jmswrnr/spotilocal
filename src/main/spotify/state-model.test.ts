@@ -652,4 +652,795 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
       )
     }
   )
+
+  spotiTest(
+    'pins resolved relinked track per playbackId to prevent 160ms double-take under V2 and V1, keeps canvas live, survives bare pause, and protects previous[]',
+    async () => {
+      await import('./index')
+      const {
+        handleSpotifyCanvasData,
+        handleSpotifyPlayerState,
+        handleSpotifyTrackDataV1,
+        handleSpotifyTrackDataV2
+      } = await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      const requestedUri = 'spotify:track:6QKfQbFqvUwzOHpwFwCaJ6'
+      const playingUri = 'spotify:track:76nVSbl4LfZVALNIJ2sm3q'
+
+      // 1. Saved Liked Songs release is already cached with live artwork (playlist/queue decoration)
+      handleSpotifyTrackDataV2([
+        {
+          uri: requestedUri,
+          name: 'Krack',
+          albumOfTrack: {
+            uri: 'spotify:album:5d36tohU6hNW0AK5sdmbZI',
+            name: 'Nite Versions',
+            coverArt: {
+              sources: [
+                {
+                  width: 64,
+                  height: 64,
+                  url: 'https://i.scdn.co/image/ab67616d00004851dc21408c9baeb4180f50c4e7'
+                },
+                {
+                  width: 300,
+                  height: 300,
+                  url: 'https://i.scdn.co/image/ab67616d00001e02dc21408c9baeb4180f50c4e7'
+                },
+                {
+                  width: 640,
+                  height: 640,
+                  url: 'https://i.scdn.co/image/ab67616d0000b273dc21408c9baeb4180f50c4e7'
+                }
+              ]
+            }
+          },
+          artists: {
+            items: [{ uri: 'spotify:artist:43mWhBXSflupNLuNjM5vff', profile: { name: 'Soulwax' } }]
+          }
+        }
+      ])
+
+      const emittedCurrents: Array<string | null> = []
+      const unsub = applicationStore.subscribe(
+        (s) => s.current,
+        (curr) => emittedCurrents.push(curr?.uri ?? null)
+      )
+
+      // 2. Relinked playback starts: playingUri is uncached, requested_uri is cached -> emits once at 0ms
+      handleSpotifyPlayerState({
+        timestamp: '1796997219912',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '326387',
+        playback_speed: 1,
+        playback_id: 'pb-krack-1',
+        track: {
+          uri: playingUri,
+          metadata: { requested_uri: requestedUri }
+        },
+        next_tracks: [
+          {
+            uri: playingUri,
+            metadata: { requested_uri: requestedUri }
+          }
+        ]
+      })
+
+      expect(emittedCurrents).toEqual([requestedUri])
+      const beforeV2 = applicationStore.getState().current
+      expect(beforeV2).toMatchObject({
+        type: 'track',
+        uri: requestedUri,
+        name: 'Krack',
+        album: {
+          uri: 'spotify:album:5d36tohU6hNW0AK5sdmbZI',
+          images: {
+            large: 'https://i.scdn.co/image/ab67616d0000b273dc21408c9baeb4180f50c4e7'
+          }
+        }
+      })
+
+      // 3. +160ms later, V2 returns the relinked playingUri -> MUST NOT flip current or queue[0],
+      //    and MUST record linkedFromUri on trackMap[playingUri] for history consumers
+      handleSpotifyTrackDataV2([
+        {
+          uri: playingUri,
+          name: 'Krack',
+          albumOfTrack: {
+            uri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G',
+            name: 'Nite Versions',
+            coverArt: {
+              sources: [
+                {
+                  width: 64,
+                  height: 64,
+                  url: 'https://i.scdn.co/image/ab67616d00004851bb8bca02f672c64945486ab1'
+                },
+                {
+                  width: 300,
+                  height: 300,
+                  url: 'https://i.scdn.co/image/ab67616d00001e02bb8bca02f672c64945486ab1'
+                },
+                {
+                  width: 640,
+                  height: 640,
+                  url: 'https://i.scdn.co/image/ab67616d0000b273bb8bca02f672c64945486ab1'
+                }
+              ]
+            }
+          },
+          artists: {
+            items: [{ uri: 'spotify:artist:43mWhBXSflupNLuNjM5vff', profile: { name: 'Soulwax' } }]
+          }
+        }
+      ])
+
+      expect(applicationStore.getState().current).toBe(beforeV2)
+      expect(emittedCurrents).toEqual([requestedUri])
+      expect(applicationStore.getState().queue[0]?.uri).toBe(requestedUri)
+      expect(applicationStore.getState().trackMap[playingUri]?.linkedFromUri).toBe(requestedUri)
+
+      // 4. Bare pause + resume preserves the pin (no mid-song URI flip)
+      handleSpotifyPlayerState({
+        timestamp: '1796997225000',
+        is_paused: true
+      })
+      handleSpotifyPlayerState({
+        timestamp: '1796997226000',
+        is_paused: false,
+        position_as_of_timestamp: '5000',
+        duration: '326387',
+        playback_speed: 1,
+        playback_id: 'pb-krack-1',
+        track: {
+          uri: playingUri,
+          metadata: { requested_uri: requestedUri }
+        }
+      })
+      expect(applicationStore.getState().current?.uri).toBe(requestedUri)
+
+      // 5. Repeat-track (Play 2 with new playbackId) stays on requestedUri and pushes no ghost previous[0]
+      handleSpotifyPlayerState({
+        timestamp: '1796997550000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '326387',
+        playback_speed: 1,
+        playback_id: 'pb-krack-2',
+        track: {
+          uri: playingUri,
+          metadata: { requested_uri: requestedUri }
+        }
+      })
+      expect(applicationStore.getState().current?.uri).toBe(requestedUri)
+      expect(applicationStore.getState().previous).toHaveLength(0)
+
+      // 6. V1 linked_from overwrites trackMap[requestedUri] in place mid-playback -> pinned current stays put
+      handleSpotifyTrackDataV1([
+        {
+          uri: playingUri,
+          name: 'Krack',
+          linked_from: { uri: requestedUri },
+          album: {
+            uri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G',
+            name: 'Nite Versions',
+            images: [
+              {
+                width: 640,
+                height: 640,
+                url: 'https://i.scdn.co/image/ab67616d0000b273bb8bca02f672c64945486ab1'
+              }
+            ]
+          },
+          artists: [{ uri: 'spotify:artist:43mWhBXSflupNLuNjM5vff', name: 'Soulwax' }]
+        }
+      ])
+      const pinnedAfterV1 = applicationStore.getState().current
+      expect(pinnedAfterV1?.uri).toBe(requestedUri)
+      if (pinnedAfterV1?.type === 'track') {
+        expect(pinnedAfterV1.album?.uri).toBe('spotify:album:5d36tohU6hNW0AK5sdmbZI')
+      }
+
+      // 7. Skip to another track -> previous[0] stays pinned as requestedUri (enrichPreviousItem does NOT flip it)
+      //    while late Canvas keyed under playingUri STILL attaches to previous[0]
+      handleSpotifyTrackDataV2([
+        {
+          uri: 'spotify:track:next-song',
+          name: 'Next Song',
+          albumOfTrack: {
+            uri: 'spotify:album:next-album',
+            name: 'Next Album',
+            coverArt: {
+              sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/nextart' }]
+            }
+          },
+          artists: {
+            items: [{ uri: 'spotify:artist:next-artist', profile: { name: 'Next Artist' } }]
+          }
+        }
+      ])
+      handleSpotifyPlayerState({
+        timestamp: '1796997600000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '200000',
+        playback_speed: 1,
+        playback_id: 'pb-next',
+        track: { uri: 'spotify:track:next-song' }
+      })
+      expect(applicationStore.getState().previous[0]?.uri).toBe(requestedUri)
+
+      handleSpotifyCanvasData({
+        __typename: 'Track',
+        uri: playingUri,
+        canvas: {
+          fileId: 'c-krack',
+          type: 'VIDEO_LOOPING_RANDOM',
+          uri: 'spotify:canvas:krack',
+          url: 'https://canvaz.scdn.co/krack.mp4'
+        }
+      })
+      expect(applicationStore.getState().previous[0]?.uri).toBe(requestedUri)
+      expect(applicationStore.getState().previous[0]?.canvas).toBe(
+        'https://canvaz.scdn.co/krack.mp4'
+      )
+
+      unsub()
+    }
+  )
+
+  spotiTest(
+    'does not pin artwork-less history-hydrated tracks and ignores synthetic fallback history URIs in live current',
+    async () => {
+      await import('./index')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } = await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      // 1. Seed history-hydrated entry with NO live imageUriUrlMap entry + a synthetic fallback entry
+      applicationStore.setState({
+        trackMap: {
+          'spotify:track:old-req': {
+            uri: 'spotify:track:old-req',
+            name: 'Hydrated Song',
+            albumUri: 'spotify:album:old-album',
+            artistUris: ['spotify:artist:a1']
+          },
+          'spotify:track:synth-only': {
+            uri: 'spotify:track:synth-only',
+            name: 'Synthetic Song',
+            albumUri: 'spotify:track:synth-only:album',
+            artistUris: ['spotify:track:synth-only:artist:0']
+          }
+        },
+        albumMap: {
+          'spotify:album:old-album': { uri: 'spotify:album:old-album', name: 'Old Album' },
+          'spotify:track:synth-only:album': {
+            uri: 'spotify:track:synth-only:album',
+            name: 'Synth Album'
+          }
+        },
+        artistMap: {
+          'spotify:artist:a1': { uri: 'spotify:artist:a1', name: 'Artist 1' },
+          'spotify:track:synth-only:artist:0': {
+            uri: 'spotify:track:synth-only:artist:0',
+            name: 'Synth Artist'
+          }
+        },
+        imageUriUrlMap: {}
+      })
+
+      // Synthetic fallback track must NOT surface bogus `:album` / `:artist:0` URIs into live current
+      handleSpotifyPlayerState({
+        timestamp: '100',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '200000',
+        playback_id: 'pb-synth',
+        track: { uri: 'spotify:track:synth-only' }
+      })
+      expect(applicationStore.getState().current).toBeNull()
+
+      // Artwork-less history-hydrated requested_uri resolves initially, is NOT pinned,
+      // and upgrades cleanly once live playingUri with artwork arrives
+      handleSpotifyPlayerState({
+        timestamp: '200',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '200000',
+        playback_id: 'pb-hydrated',
+        track: {
+          uri: 'spotify:track:new-play',
+          metadata: { requested_uri: 'spotify:track:old-req' }
+        }
+      })
+      expect(applicationStore.getState().current).toMatchObject({
+        type: 'track',
+        uri: 'spotify:track:old-req',
+        album: { uri: 'spotify:album:old-album', images: null }
+      })
+
+      handleSpotifyTrackDataV2([
+        {
+          uri: 'spotify:track:new-play',
+          name: 'Hydrated Song',
+          albumOfTrack: {
+            uri: 'spotify:album:new-album',
+            name: 'New Album',
+            coverArt: {
+              sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/liveart' }]
+            }
+          },
+          artists: {
+            items: [{ uri: 'spotify:artist:a1', profile: { name: 'Artist 1' } }]
+          }
+        }
+      ])
+
+      expect(applicationStore.getState().current).toMatchObject({
+        type: 'track',
+        uri: 'spotify:track:new-play',
+        album: {
+          uri: 'spotify:album:new-album',
+          images: { medium: 'https://i.scdn.co/image/liveart' }
+        }
+      })
+    }
+  )
+
+  spotiTest(
+    'keeps isExplicit null when contentRating.label is missing/empty and upgrades pinned active current with late explicit & canvas from playingUri, while logout clears pin and retains aliases',
+    async () => {
+      await import('./index')
+      const { handleSpotifyCanvasData, handleSpotifyPlayerState, handleSpotifyTrackDataV2 } =
+        await import('./api-handlers')
+      const { resetPlaybackState } = await import('./resolver')
+      const { applicationStore } = await import('../state')
+
+      const requestedUri = 'spotify:track:req-no-rating'
+      const playingUri = 'spotify:track:play-with-rating'
+
+      // Empty contentRating object (label missing) must map to isExplicit: null, NEVER false
+      handleSpotifyTrackDataV2([
+        {
+          uri: requestedUri,
+          name: 'Explicit Test Song',
+          contentRating: {},
+          albumOfTrack: {
+            uri: 'spotify:album:req-album',
+            name: 'Req Album',
+            coverArt: {
+              sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/reqart' }]
+            }
+          },
+          artists: {
+            items: [{ uri: 'spotify:artist:a1', profile: { name: 'Artist 1' } }]
+          }
+        }
+      ])
+
+      handleSpotifyPlayerState({
+        timestamp: '1000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '200000',
+        playback_id: 'pb-exp-1',
+        track: {
+          uri: playingUri,
+          metadata: { requested_uri: requestedUri }
+        }
+      })
+
+      const initial = applicationStore.getState().current
+      expect(initial).toMatchObject({
+        type: 'track',
+        uri: requestedUri,
+        isExplicit: null,
+        canvas: null
+      })
+
+      // Late V2 response for playingUri carries contentRating: EXPLICIT -> upgrades isExplicit on
+      // pinned active current from null -> true WITHOUT flipping uri or album
+      handleSpotifyTrackDataV2([
+        {
+          uri: playingUri,
+          name: 'Explicit Test Song',
+          contentRating: { label: 'EXPLICIT' },
+          albumOfTrack: {
+            uri: 'spotify:album:play-album',
+            name: 'Play Album',
+            coverArt: {
+              sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/playart' }]
+            }
+          },
+          artists: {
+            items: [{ uri: 'spotify:artist:a1', profile: { name: 'Artist 1' } }]
+          }
+        }
+      ])
+
+      const afterExplicit = applicationStore.getState().current
+      expect(afterExplicit).toMatchObject({
+        type: 'track',
+        uri: requestedUri,
+        isExplicit: true,
+        album: {
+          uri: 'spotify:album:req-album',
+          images: { medium: 'https://i.scdn.co/image/reqart' }
+        }
+      })
+
+      // Late Canvas keyed under playingUri also attaches live onto pinned active current
+      handleSpotifyCanvasData({
+        __typename: 'Track',
+        uri: playingUri,
+        canvas: {
+          fileId: 'c-exp',
+          type: 'VIDEO_LOOPING_RANDOM',
+          uri: 'spotify:canvas:exp',
+          url: 'https://canvaz.scdn.co/exp.mp4'
+        }
+      })
+      expect(applicationStore.getState().current).toMatchObject({
+        type: 'track',
+        uri: requestedUri,
+        canvas: 'https://canvaz.scdn.co/exp.mp4'
+      })
+
+      // Logout clears active pin while retaining linkedFromUri alias for history tracks
+      applicationStore.setState({
+        playbackHistory: [{ trackUri: playingUri, timestamp: 1000 }]
+      })
+      resetPlaybackState()
+      expect(applicationStore.getState().trackMap[playingUri]?.linkedFromUri).toBe(requestedUri)
+      expect(applicationStore.getState().trackMap[requestedUri]).toBeDefined()
+
+      // Re-login playing the same playbackId resolves fresh (pin was cleared on logout)
+      handleSpotifyTrackDataV2([
+        {
+          uri: playingUri,
+          name: 'Explicit Test Song',
+          contentRating: { label: 'EXPLICIT' },
+          albumOfTrack: {
+            uri: 'spotify:album:play-album',
+            name: 'Play Album',
+            coverArt: {
+              sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/playart' }]
+            }
+          },
+          artists: {
+            items: [{ uri: 'spotify:artist:a1', profile: { name: 'Artist 1' } }]
+          }
+        }
+      ])
+      handleSpotifyPlayerState({
+        timestamp: '2000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '200000',
+        playback_id: 'pb-exp-1',
+        track: {
+          uri: playingUri,
+          metadata: { requested_uri: requestedUri }
+        }
+      })
+      expect(applicationStore.getState().current).toMatchObject({
+        type: 'track',
+        uri: playingUri,
+        album: { uri: 'spotify:album:play-album' }
+      })
+    }
+  )
+
+  spotiTest(
+    'prevents cross-release meta.image_url contamination on relinked current, queue, and previous, and pins current.images across frames',
+    async () => {
+      await import('./index')
+      const { getArtworkUrl } = await import('@spotilocal/client/helpers')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV1, handleSpotifyTrackDataV2 } =
+        await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      const requestedUri = 'spotify:track:6QKfQbFqvUwzOHpwFwCaJ6'
+      const playingUri = 'spotify:track:76nVSbl4LfZVALNIJ2sm3q'
+      const releaseACover = 'https://i.scdn.co/image/ab67616d0000b273dc21408c9baeb4180f50c4e7'
+      const releaseBCover = 'https://i.scdn.co/image/ab67616d0000b273bb8bca02f672c64945486ab1'
+
+      handleSpotifyTrackDataV2([
+        {
+          uri: requestedUri,
+          name: 'Krack',
+          albumOfTrack: {
+            uri: 'spotify:album:5d36tohU6hNW0AK5sdmbZI',
+            name: 'Nite Versions',
+            coverArt: {
+              sources: [{ width: 640, height: 640, url: releaseACover }]
+            }
+          },
+          artists: {
+            items: [{ uri: 'spotify:artist:43mWhBXSflupNLuNjM5vff', profile: { name: 'Soulwax' } }]
+          }
+        }
+      ])
+
+      // Frame 1: real Spotify Connect player_state carries Release B's image_url in track.metadata
+      handleSpotifyPlayerState({
+        timestamp: '1000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '326387',
+        playback_id: 'pb-art-1',
+        track: {
+          uri: playingUri,
+          metadata: {
+            requested_uri: requestedUri,
+            album_uri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G',
+            image_large_url: releaseBCover
+          }
+        },
+        next_tracks: [
+          {
+            uri: playingUri,
+            metadata: {
+              requested_uri: requestedUri,
+              album_uri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G',
+              image_large_url: releaseBCover
+            }
+          }
+        ]
+      })
+
+      const curr1 = applicationStore.getState().current
+      expect(curr1).toMatchObject({
+        type: 'track',
+        uri: requestedUri,
+        images: null,
+        album: { uri: 'spotify:album:5d36tohU6hNW0AK5sdmbZI' }
+      })
+      expect(getArtworkUrl(curr1)).toBe(releaseACover)
+      expect(getArtworkUrl(applicationStore.getState().queue[0])).toBe(releaseACover)
+
+      // Frame 2: even if a second frame adds image_url under requestedUri or playingUri, pinned current.images stays put
+      handleSpotifyPlayerState({
+        timestamp: '1160',
+        is_paused: false,
+        position_as_of_timestamp: '160',
+        duration: '326387',
+        playback_id: 'pb-art-1',
+        track: {
+          uri: playingUri,
+          metadata: {
+            requested_uri: requestedUri,
+            image_large_url: 'https://i.scdn.co/image/late-frame2-art'
+          }
+        }
+      })
+      expect(applicationStore.getState().current).toBe(curr1)
+      expect(getArtworkUrl(applicationStore.getState().current)).toBe(releaseACover)
+
+      // Skip to another track, then V1 aliases requestedUri -> playingUri -> previous[0] keeps Release A cover
+      handleSpotifyTrackDataV2([
+        {
+          uri: 'spotify:track:other',
+          name: 'Other',
+          albumOfTrack: {
+            uri: 'spotify:album:other',
+            name: 'Other Album',
+            coverArt: {
+              sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/other' }]
+            }
+          },
+          artists: { items: [{ uri: 'spotify:artist:other', profile: { name: 'Other' } }] }
+        }
+      ])
+      handleSpotifyPlayerState({
+        timestamp: '2000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '100000',
+        playback_id: 'pb-other',
+        track: { uri: 'spotify:track:other' }
+      })
+      handleSpotifyTrackDataV1([
+        {
+          uri: playingUri,
+          name: 'Krack',
+          linked_from: { uri: requestedUri },
+          album: {
+            uri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G',
+            name: 'Nite Versions',
+            images: [{ width: 640, height: 640, url: releaseBCover }]
+          },
+          artists: [{ uri: 'spotify:artist:43mWhBXSflupNLuNjM5vff', name: 'Soulwax' }]
+        }
+      ])
+      expect(applicationStore.getState().previous[0]?.uri).toBe(requestedUri)
+      expect(applicationStore.getState().previous[0]?.images).toBeNull()
+      expect(getArtworkUrl(applicationStore.getState().previous[0])).toBe(releaseACover)
+    }
+  )
+
+  spotiTest(
+    'preserves previous[] tracker across bare pause on unpinned relinks, avoids duplicate previous[] on repeat-after-V1, enriches V2 fast-skip & queue isExplicit, and retains linked albums/artists on logout',
+    async () => {
+      await import('./index')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV1, handleSpotifyTrackDataV2 } =
+        await import('./api-handlers')
+      const { resetPlaybackState } = await import('./resolver')
+      const { applicationStore } = await import('../state')
+
+      const requestedUri = 'spotify:track:req-edge'
+      const playingUri = 'spotify:track:play-edge'
+
+      // 1. Bare pause during unpinned artwork-less hydrated track must NOT push a ghost previous[0] on resume
+      applicationStore.setState({
+        trackMap: {
+          [requestedUri]: {
+            uri: requestedUri,
+            name: 'Edge Song',
+            albumUri: 'spotify:album:req-edge',
+            artistUris: ['spotify:artist:edge']
+          }
+        },
+        albumMap: { 'spotify:album:req-edge': { uri: 'spotify:album:req-edge', name: 'Req Edge' } },
+        artistMap: { 'spotify:artist:edge': { uri: 'spotify:artist:edge', name: 'Edge Artist' } },
+        imageUriUrlMap: {}
+      })
+
+      handleSpotifyPlayerState({
+        timestamp: '1000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '200000',
+        playback_id: 'pb-bare-1',
+        track: { uri: playingUri, metadata: { requested_uri: requestedUri } }
+      })
+      // Bare pause
+      handleSpotifyPlayerState({ timestamp: '1100', is_paused: true })
+      // V2 playingUri arrives with live artwork -> upgrades current to playingUri without ghost previous[0]
+      handleSpotifyTrackDataV2([
+        {
+          uri: playingUri,
+          name: 'Edge Song',
+          albumOfTrack: {
+            uri: 'spotify:album:play-edge',
+            name: 'Play Edge',
+            coverArt: {
+              sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/playedge' }]
+            }
+          },
+          artists: { items: [{ uri: 'spotify:artist:edge', profile: { name: 'Edge Artist' } }] }
+        }
+      ])
+      handleSpotifyPlayerState({
+        timestamp: '1200',
+        is_paused: false,
+        position_as_of_timestamp: '100',
+        duration: '200000',
+        playback_id: 'pb-bare-1',
+        track: { uri: playingUri, metadata: { requested_uri: requestedUri } }
+      })
+      expect(applicationStore.getState().previous).toHaveLength(0)
+
+      // 2. Fast-skip V2 relinked track with isExplicit: null -> late playingUri explicit upgrades previous[0] AND queue[0]
+      const reqFast = 'spotify:track:req-fast'
+      const playFast = 'spotify:track:play-fast'
+      handleSpotifyTrackDataV2([
+        {
+          uri: reqFast,
+          name: 'Fast Skip Song',
+          albumOfTrack: {
+            uri: 'spotify:album:req-fast',
+            name: 'Fast Album',
+            coverArt: {
+              sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/fastart' }]
+            }
+          },
+          artists: { items: [{ uri: 'spotify:artist:fast', profile: { name: 'Fast Artist' } }] }
+        },
+        {
+          uri: 'spotify:track:after-fast',
+          name: 'After Fast',
+          albumOfTrack: {
+            uri: 'spotify:album:after-fast',
+            name: 'After Album',
+            coverArt: {
+              sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/afterart' }]
+            }
+          },
+          artists: { items: [{ uri: 'spotify:artist:after', profile: { name: 'After Artist' } }] }
+        }
+      ])
+      handleSpotifyPlayerState({
+        timestamp: '2000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '200000',
+        playback_id: 'pb-fast-1',
+        track: { uri: playFast, metadata: { requested_uri: reqFast } }
+      })
+      handleSpotifyPlayerState({
+        timestamp: '2100',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '200000',
+        playback_id: 'pb-after-1',
+        track: { uri: 'spotify:track:after-fast' },
+        next_tracks: [{ uri: playFast, metadata: { requested_uri: reqFast } }]
+      })
+      expect(applicationStore.getState().previous[0]).toMatchObject({
+        uri: reqFast,
+        isExplicit: null
+      })
+
+      handleSpotifyTrackDataV2([
+        {
+          uri: playFast,
+          name: 'Fast Skip Song',
+          contentRating: { label: 'EXPLICIT' },
+          albumOfTrack: {
+            uri: 'spotify:album:play-fast',
+            name: 'Fast Album Play',
+            coverArt: {
+              sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/fastplay' }]
+            }
+          },
+          artists: { items: [{ uri: 'spotify:artist:fast', profile: { name: 'Fast Artist' } }] }
+        }
+      ])
+      expect(applicationStore.getState().previous[0]).toMatchObject({
+        uri: reqFast,
+        isExplicit: true
+      })
+      expect(applicationStore.getState().queue[0]).toMatchObject({
+        uri: reqFast,
+        isExplicit: true
+      })
+
+      // 3. Repeat-track after mid-song V1 alias must NOT push a ghost or duplicate previous[0]
+      handleSpotifyPlayerState({
+        timestamp: '3000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '200000',
+        playback_id: 'pb-v1-rep-1',
+        track: { uri: playFast, metadata: { requested_uri: reqFast } }
+      })
+      const prevLenBeforeRepeat = applicationStore.getState().previous.length
+      handleSpotifyTrackDataV1([
+        {
+          uri: playFast,
+          name: 'Fast Skip Song',
+          linked_from: { uri: reqFast },
+          album: {
+            uri: 'spotify:album:play-fast',
+            name: 'Fast Album Play',
+            images: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/fastplay' }]
+          },
+          artists: [{ uri: 'spotify:artist:fast', name: 'Fast Artist' }]
+        }
+      ])
+      handleSpotifyPlayerState({
+        timestamp: '3500',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '200000',
+        playback_id: 'pb-v1-rep-2',
+        track: { uri: playFast, metadata: { requested_uri: reqFast } }
+      })
+      expect(applicationStore.getState().previous).toHaveLength(prevLenBeforeRepeat)
+
+      // 4. Logout retains linked track's album & artists too (no dangling albumUri)
+      applicationStore.setState({
+        playbackHistory: [{ trackUri: playingUri, timestamp: 1000 }]
+      })
+      resetPlaybackState()
+      const afterLogout = applicationStore.getState()
+      expect(afterLogout.trackMap[requestedUri]).toBeDefined()
+      expect(afterLogout.albumMap['spotify:album:req-edge']).toBeDefined()
+      expect(afterLogout.albumMap['spotify:album:play-edge']).toBeDefined()
+      expect(afterLogout.artistMap['spotify:artist:edge']).toBeDefined()
+    }
+  )
 })

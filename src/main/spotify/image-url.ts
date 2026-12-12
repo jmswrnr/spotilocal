@@ -1,5 +1,6 @@
 const ALLOWED_IMAGE_HOST_RE = /(^|\.)(scdn\.co|spotifycdn\.com)$/i
 const SPOTIFY_IMAGE_URI_RE = /^spotify:image:([A-Za-z0-9_-]+)$/
+const SYNTHETIC_FALLBACK_URI_RE = /^spotify:track:[^:]+:(?:album|artist:\d+)$/
 
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
@@ -8,6 +9,18 @@ export const isSafeSpotifyKey = (value: unknown): value is string =>
   value.length > 0 &&
   value.length <= 512 &&
   !FORBIDDEN_OBJECT_KEYS.has(value)
+
+export const isSyntheticFallbackUri = (value: unknown): value is string =>
+  typeof value === 'string' && SYNTHETIC_FALLBACK_URI_RE.test(value)
+
+export const isSyntheticTrack = (
+  track: { albumUri: string; artistUris: string[] } | undefined
+): boolean =>
+  Boolean(
+    track &&
+    (isSyntheticFallbackUri(track.albumUri) ||
+      track.artistUris.some((artistUri) => isSyntheticFallbackUri(artistUri)))
+  )
 
 export const isSafeHttpsUrl = (value: unknown): value is string => {
   if (typeof value !== 'string' || !value || value.length > 2048) {

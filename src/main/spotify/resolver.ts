@@ -27,7 +27,8 @@ import {
   queueTransitionEqual,
   transitionEqual
 } from './transition'
-import { spotifyImageToUrl } from './image-url'
+import { isSyntheticTrack, spotifyImageToUrl } from './image-url'
+import { clearTrackLinkAliases, getLinkedTrackUris } from './api-handlers'
 
 // Upcoming and session-recent tracks are capped so the exposed payload stays bounded.
 const QUEUE_LIMIT = 20
@@ -180,30 +181,110 @@ const inferQueueItemType = (
   return 'unknown'
 }
 
+const hasRealAlbum = (state: ApplicationState, track: Track | undefined): track is Track =>
+  Boolean(track && !isSyntheticTrack(track) && ownGet(state.albumMap, track.albumUri))
+
+const hasLiveAlbumArtwork = (state: ApplicationState, track: Track | undefined): track is Track =>
+  Boolean(hasRealAlbum(state, track) && ownGet(state.imageUriUrlMap, track.albumUri))
+
+// Prefer `requested_uri` when it has complete live artwork so `queue`, `transition`, `current`,
+// `previous`, and `history` stay consistent across plays of a relinked track. Fall back to the
+// direct playing URI whenever `requested_uri` lacks live artwork (e.g. startup/logout hydration).
 const lookupTrack = (
   state: ApplicationState,
   uri: string,
   meta?: Record<string, string>
 ): Track | undefined => {
-  const direct = ownGet(state.trackMap, uri)
-  if (direct) {
+  const rawDirect = ownGet(state.trackMap, uri)
+  const direct = rawDirect && !isSyntheticTrack(rawDirect) ? rawDirect : undefined
+  const requestedUri = meta?.requested_uri
+  const rawRequested =
+    requestedUri && requestedUri !== uri ? ownGet(state.trackMap, requestedUri) : undefined
+  const requested = rawRequested && !isSyntheticTrack(rawRequested) ? rawRequested : undefined
+
+  if (hasLiveAlbumArtwork(state, requested)) {
+    return requested
+  }
+  if (hasLiveAlbumArtwork(state, direct)) {
     return direct
   }
-  const requestedUri = meta?.requested_uri
-  if (requestedUri && requestedUri !== uri) {
-    return ownGet(state.trackMap, requestedUri)
+  if (hasRealAlbum(state, requested)) {
+    return requested
   }
-  return undefined
+  if (hasRealAlbum(state, direct)) {
+    return direct
+  }
+  return requested ?? direct
+}
+
+// Resolve track-specific artwork without letting a relinked `playingUri`'s `meta.image_url`
+// contaminate a different release (`requested_uri`) that already has its own `album.images`.
+const resolveTrackImages = (
+  state: ApplicationState,
+  rawUri: string,
+  track: Track,
+  meta?: Record<string, string>
+): Images | null => {
+  const metaAlbumMismatch = Boolean(meta?.album_uri && meta.album_uri !== track.albumUri)
+  const directTrackImages = ownGet(state.imageUriUrlMap, track.uri)
+  if (directTrackImages && (rawUri !== track.uri || !metaAlbumMismatch)) {
+    return directTrackImages
+  }
+  // Legacy V1 `linked_from`: `rawUri` is the source URI (`track.linkedFromUri`) while `track.uri`
+  // is the canonical V1 track. Allow fallback only in that direction and when album_uri matches.
+  if (rawUri !== track.uri && rawUri === track.linkedFromUri && !metaAlbumMismatch) {
+    return ownGet(state.imageUriUrlMap, rawUri) ?? null
+  }
+  return null
+}
+
+// Symmetric explicitness lookup across the resolved track, direct/requested trackMap entries,
+// any linked URIs observed in `player_state`, and `meta.is_explicit`.
+const resolveLinkedExplicit = (
+  state: ApplicationState,
+  primaryUri: string,
+  track?: Track,
+  meta?: Record<string, string>
+): boolean | null => {
+  if (typeof track?.explicit === 'boolean') {
+    return track.explicit
+  }
+  const candidateUris = new Set<string>([primaryUri])
+  if (track?.uri) candidateUris.add(track.uri)
+  if (track?.linkedFromUri) candidateUris.add(track.linkedFromUri)
+  if (meta?.requested_uri) candidateUris.add(meta.requested_uri)
+  for (const linkedUri of getLinkedTrackUris(primaryUri)) {
+    candidateUris.add(linkedUri)
+  }
+  if (track?.uri && track.uri !== primaryUri) {
+    for (const linkedUri of getLinkedTrackUris(track.uri)) {
+      candidateUris.add(linkedUri)
+    }
+  }
+  for (const candidateUri of candidateUris) {
+    const candidate = ownGet(state.trackMap, candidateUri)
+    if (candidate && !isSyntheticTrack(candidate) && typeof candidate.explicit === 'boolean') {
+      return candidate.explicit
+    }
+  }
+  return parseExplicitFlag(undefined, meta)
 }
 
 const resolveCanvasUrl = (
   state: ApplicationState,
   uri: string,
   track?: Track,
-  meta?: Record<string, string>
+  meta?: Record<string, string>,
+  pinnedUri?: string
 ): string | null => {
+  if (pinnedUri && ownGet(state.canvasMap, pinnedUri)?.url) {
+    return ownGet(state.canvasMap, pinnedUri)!.url
+  }
   if (track && ownGet(state.canvasMap, track.uri)?.url) {
     return ownGet(state.canvasMap, track.uri)!.url
+  }
+  if (track?.linkedFromUri && ownGet(state.canvasMap, track.linkedFromUri)?.url) {
+    return ownGet(state.canvasMap, track.linkedFromUri)!.url
   }
   if (ownGet(state.canvasMap, uri)?.url) {
     return ownGet(state.canvasMap, uri)!.url
@@ -211,6 +292,11 @@ const resolveCanvasUrl = (
   const requestedUri = meta?.requested_uri
   if (requestedUri && ownGet(state.canvasMap, requestedUri)?.url) {
     return ownGet(state.canvasMap, requestedUri)!.url
+  }
+  for (const linkedUri of getLinkedTrackUris(pinnedUri ?? track?.uri ?? uri)) {
+    if (ownGet(state.canvasMap, linkedUri)?.url) {
+      return ownGet(state.canvasMap, linkedUri)!.url
+    }
   }
   return null
 }
@@ -226,6 +312,7 @@ const resolveCurrent = (state: ApplicationState): SpotilocalCurrent | null => {
 
   // 1. Ad
   if (isAdItem(uri, meta, state.currentTrackProvider)) {
+    pinnedTrack = null
     return {
       type: 'ad',
       uri,
@@ -240,6 +327,7 @@ const resolveCurrent = (state: ApplicationState): SpotilocalCurrent | null => {
     meta.is_audiobook === 'true' ||
     meta.media_type === 'audiobook'
   ) {
+    pinnedTrack = null
     const authors = extractMetadataArtists(meta).map((a) => a.name)
     return {
       type: 'chapter',
@@ -258,6 +346,7 @@ const resolveCurrent = (state: ApplicationState): SpotilocalCurrent | null => {
 
   // 3. Podcast episode
   if (uri.startsWith('spotify:episode:')) {
+    pinnedTrack = null
     return {
       type: 'episode',
       uri,
@@ -276,6 +365,29 @@ const resolveCurrent = (state: ApplicationState): SpotilocalCurrent | null => {
   // 4. Track or Local file
   const isLocal = uri.startsWith('spotify:local:') || meta.is_local === 'true'
   if (uri.startsWith('spotify:track:') || isLocal) {
+    const playbackKey = makePlaybackKey(state.currentPlaybackId, uri, meta.requested_uri)
+    if (!isLocal && pinnedTrack && pinnedTrack.playbackKey === playbackKey) {
+      const latestTrack = lookupTrack(state, uri, meta)
+      if (pinnedTrack.explicit === null) {
+        const nextExplicit = resolveLinkedExplicit(state, uri, latestTrack, meta)
+        if (nextExplicit !== null) {
+          pinnedTrack.explicit = nextExplicit
+        }
+      }
+      return {
+        type: 'track',
+        uri: pinnedTrack.uri,
+        name: pinnedTrack.name,
+        isLocal: false,
+        isExplicit: pinnedTrack.explicit,
+        canvas: resolveCanvasUrl(state, uri, latestTrack, meta, pinnedTrack.uri),
+        images: pinnedTrack.images,
+        album: pinnedTrack.album,
+        artists: pinnedTrack.artists
+      }
+    }
+
+    pinnedTrack = null
     const track = lookupTrack(state, uri, meta)
     const album = track ? ownGet(state.albumMap, track.albumUri) : undefined
 
@@ -284,25 +396,48 @@ const resolveCurrent = (state: ApplicationState): SpotilocalCurrent | null => {
         .map((artistUri) => ownGet(state.artistMap, artistUri))
         .filter((artist): artist is Artist => Boolean(artist))
 
-      const trackImages =
-        ownGet(state.imageUriUrlMap, track.uri) ??
-        (uri !== track.uri ? ownGet(state.imageUriUrlMap, uri) : undefined) ??
-        null
+      const trackImages = resolveTrackImages(state, uri, track, meta)
+      const albumImages = ownGet(state.imageUriUrlMap, album.uri) ?? null
+      const resolvedAlbum: SpotilocalAlbum = {
+        uri: album.uri,
+        name: album.name,
+        images: albumImages
+      }
+      const explicit = resolveLinkedExplicit(state, uri, track, meta)
+
+      // Snapshot the resolved track identity once live album artwork (and artists) are present so
+      // a late relinked V1/V2 metadata or `meta.image_url` response (~160ms later) never hot-swaps
+      // `current` mid-playback.
+      if (
+        !isLocal &&
+        albumImages !== null &&
+        (artists.length > 0 || track.artistUris.length === 0)
+      ) {
+        pinnedTrack = {
+          playbackKey,
+          uri: track.uri,
+          name: track.name,
+          explicit,
+          images: trackImages ? { ...trackImages } : null,
+          album: {
+            uri: resolvedAlbum.uri,
+            name: resolvedAlbum.name,
+            images: { ...albumImages }
+          },
+          artists: artists.map((artist) => ({ ...artist }))
+        }
+      }
 
       return {
         type: 'track',
         uri: track.uri,
         name: track.name,
         isLocal,
-        isExplicit: parseExplicitFlag(track.explicit, meta),
+        isExplicit: explicit,
         canvas: resolveCanvasUrl(state, uri, track, meta),
         // Strictly track-specific artwork (no auto-fallback from album.images).
         images: trackImages,
-        album: {
-          uri: album.uri,
-          name: album.name,
-          images: ownGet(state.imageUriUrlMap, album.uri) ?? null
-        },
+        album: resolvedAlbum,
         artists
       }
     }
@@ -338,6 +473,7 @@ const resolveCurrent = (state: ApplicationState): SpotilocalCurrent | null => {
   }
 
   // 5. Unknown Spotify entity URI
+  pinnedTrack = null
   return {
     type: 'unknown',
     uri,
@@ -507,18 +643,23 @@ const resolveHistoryItem = (
     }
   }
 
-  // Keep item-level artwork distinct from album.images (symmetrical with `current`).
-  const itemImages =
-    (track && ownGet(state.imageUriUrlMap, track.uri)) ||
-    ownGet(state.imageUriUrlMap, context.uri) ||
-    extractMetadataImages(meta)
+  // Keep item-level artwork distinct from album.images (symmetrical with `current`),
+  // and avoid pulling `playingUri`'s release artwork onto a different `requested_uri` track.
+  const canUseMetaImages =
+    !track ||
+    ((context.uri === track.uri || context.uri === track.linkedFromUri) &&
+      (!meta.album_uri || meta.album_uri === track.albumUri))
+  const itemImages = track
+    ? (resolveTrackImages(state, context.uri, track, meta) ??
+      (canUseMetaImages ? extractMetadataImages(meta) : null))
+    : (ownGet(state.imageUriUrlMap, context.uri) ?? extractMetadataImages(meta))
 
   return {
     type: inferQueueItemType(context.uri, meta),
     uri: track?.uri ?? context.uri,
     name: track?.name || meta.title || localFromUri?.name || null,
     isLocal,
-    isExplicit: parseExplicitFlag(track?.explicit, meta),
+    isExplicit: resolveLinkedExplicit(state, context.uri, track, meta),
     canvas: resolveCanvasUrl(state, context.uri, track, meta),
     images: itemImages,
     album,
@@ -626,11 +767,36 @@ const enrichPreviousItem = (
   if (item.type !== 'track' || item.isLocal) {
     return item
   }
-  const track = ownGet(state.trackMap, item.uri)
+  const rawTrack = ownGet(state.trackMap, item.uri)
+  const track = rawTrack && !isSyntheticTrack(rawTrack) ? rawTrack : undefined
   const album = track ? ownGet(state.albumMap, track.albumUri) : undefined
-  const canvas = resolveCanvasUrl(state, item.uri, track) ?? item.canvas
+  const canvas = resolveCanvasUrl(state, item.uri, track, undefined, item.uri) ?? item.canvas
+  const linkedExplicit =
+    item.isExplicit === null ? resolveLinkedExplicit(state, item.uri, track) : item.isExplicit
   if (!track || !album) {
-    return canvas !== item.canvas ? { ...item, canvas } : item
+    if (canvas === item.canvas && linkedExplicit === item.isExplicit) {
+      return item
+    }
+    return { ...item, canvas, isExplicit: linkedExplicit }
+  }
+  // If `previous[]` already captured a complete track with album artwork (e.g. a pinned
+  // `requested_uri` release), never retroactively flip its URI/album/artwork when V1 aliases
+  // `trackMap` — only apply additive enrichments (`canvas`, `isExplicit`, own track `images`).
+  if (item.album?.images && track.uri !== item.uri) {
+    const nextImages = item.images ?? ownGet(state.imageUriUrlMap, item.uri) ?? null
+    if (
+      canvas === item.canvas &&
+      linkedExplicit === item.isExplicit &&
+      imagesEqual(nextImages, item.images)
+    ) {
+      return item
+    }
+    return {
+      ...item,
+      canvas,
+      isExplicit: linkedExplicit,
+      images: nextImages
+    }
   }
   const artists = track.artistUris
     .map((artistUri) => ownGet(state.artistMap, artistUri))
@@ -640,12 +806,9 @@ const enrichPreviousItem = (
     uri: track.uri,
     name: track.name,
     isLocal: false,
-    isExplicit: typeof track.explicit === 'boolean' ? track.explicit : item.isExplicit,
+    isExplicit: linkedExplicit,
     canvas,
-    images:
-      ownGet(state.imageUriUrlMap, track.uri) ??
-      (item.uri !== track.uri ? ownGet(state.imageUriUrlMap, item.uri) : undefined) ??
-      item.images,
+    images: resolveTrackImages(state, item.uri, track) ?? item.images,
     album: {
       uri: album.uri,
       name: album.name,
@@ -685,7 +848,18 @@ type ActiveTransitionController = {
   isPreview: boolean
 }
 
+type PinnedTrackIdentity = {
+  playbackKey: string
+  uri: string
+  name: string
+  explicit: boolean | null
+  images: Images | null
+  album: SpotilocalAlbum
+  artists: Artist[]
+}
+
 let activeTransition: ActiveTransitionController | null = null
+let pinnedTrack: PinnedTrackIdentity | null = null
 let endTimer: ReturnType<typeof setTimeout> | null = null
 let unhealthyFallbackTimer: ReturnType<typeof setTimeout> | null = null
 let unhealthyFallbackUri: string | undefined
@@ -694,12 +868,14 @@ let lastCommittedOutgoing: OutgoingTrackSnapshot | null = null
 let lastPreviewOutgoing: OutgoingTrackSnapshot | null = null
 let completedTransitionKey: string | undefined
 let lastExposedCurrent: SpotilocalCurrent | null = null
-let lastExposedPlaybackId: string | undefined
 let lastExposedRawUri: string | undefined
 let isResolving = false
 
-const makePlaybackKey = (playbackId: string | undefined, trackUri: string): string =>
-  `${playbackId ?? ''}|${trackUri}`
+const makePlaybackKey = (
+  playbackId: string | undefined,
+  trackUri: string,
+  requestedUri?: string
+): string => (playbackId ? `${playbackId}|${trackUri}` : `|${trackUri}|${requestedUri ?? ''}`)
 
 const clearTransitionTimers = () => {
   if (endTimer !== null) {
@@ -756,7 +932,6 @@ export const resetTransitionState = () => {
 
 export const resetPreviousTracker = () => {
   lastExposedCurrent = null
-  lastExposedPlaybackId = undefined
   lastExposedRawUri = undefined
 }
 
@@ -769,6 +944,7 @@ export const resetPlaybackState = () => {
   clearTransitionTimers()
   clearUnhealthyTimer()
   activeTransition = null
+  pinnedTrack = null
   lastCommittedOutgoing = null
   lastPreviewOutgoing = null
   completedTransitionKey = undefined
@@ -780,26 +956,50 @@ export const resetPlaybackState = () => {
   const retainedTrackMap: ApplicationState['trackMap'] = {}
   const retainedAlbumMap: ApplicationState['albumMap'] = {}
   const retainedArtistMap: ApplicationState['artistMap'] = {}
-  for (const entry of prevState.playbackHistory) {
-    const track = ownGet(prevState.trackMap, entry.trackUri)
-    if (!track) {
-      continue
-    }
-    retainedTrackMap[entry.trackUri] = track
-    if (track.uri !== entry.trackUri) {
-      retainedTrackMap[track.uri] = track
-    }
-    const album = ownGet(prevState.albumMap, track.albumUri)
+  const retainTrackDeps = (t: Track) => {
+    const album = ownGet(prevState.albumMap, t.albumUri)
     if (album) {
-      retainedAlbumMap[track.albumUri] = album
+      retainedAlbumMap[t.albumUri] = album
     }
-    for (const artistUri of track.artistUris) {
+    for (const artistUri of t.artistUris) {
       const artist = ownGet(prevState.artistMap, artistUri)
       if (artist) {
         retainedArtistMap[artistUri] = artist
       }
     }
   }
+  for (const entry of prevState.playbackHistory) {
+    const track = ownGet(prevState.trackMap, entry.trackUri)
+    if (!track) {
+      continue
+    }
+    retainedTrackMap[entry.trackUri] = track
+    retainTrackDeps(track)
+    if (track.uri !== entry.trackUri) {
+      retainedTrackMap[track.uri] = track
+    }
+    if (track.linkedFromUri && track.linkedFromUri !== track.uri) {
+      const rawLinked = ownGet(prevState.trackMap, track.linkedFromUri)
+      const linkedTrack = rawLinked && !isSyntheticTrack(rawLinked) ? rawLinked : undefined
+      if (!Object.hasOwn(retainedTrackMap, track.linkedFromUri)) {
+        retainedTrackMap[track.linkedFromUri] = linkedTrack ?? track
+        if (linkedTrack) {
+          retainTrackDeps(linkedTrack)
+        }
+      }
+    }
+    // Also retain reverse linked counterparts (e.g. `playingUri` when history recorded `requestedUri`)
+    // so logout preserves both the link alias and its album/artist metadata.
+    for (const linkedUri of getLinkedTrackUris(entry.trackUri)) {
+      if (Object.hasOwn(retainedTrackMap, linkedUri)) continue
+      const rawCounterpart = ownGet(prevState.trackMap, linkedUri)
+      if (rawCounterpart && !isSyntheticTrack(rawCounterpart)) {
+        retainedTrackMap[linkedUri] = rawCounterpart
+        retainTrackDeps(rawCounterpart)
+      }
+    }
+  }
+  clearTrackLinkAliases(retainedTrackMap)
   isResolving = true
   try {
     applicationStore.setState({
@@ -1190,22 +1390,33 @@ const resolveCurrentState = (state: ApplicationState) => {
     // 4. Maintain in-memory session `previous[]` whenever the exposed current item changes,
     // and passively enrich existing entries if track metadata or Canvas arrives after a fast skip.
     let nextPrevious = state.previous
-    if (exposedCurrent && !waitingForIncomingTrack && !state.isTransitionPreview) {
-      const isSamePlaybackLateRelink =
-        Boolean(lastExposedRawUri && state.currentTrackUri === lastExposedRawUri) &&
-        lastExposedPlaybackId === state.currentPlaybackId
-      if (
-        lastExposedCurrent &&
-        lastExposedCurrent.uri !== exposedCurrent.uri &&
-        !isSamePlaybackLateRelink
-      ) {
+    if (
+      state.currentTrackUri &&
+      exposedCurrent &&
+      !waitingForIncomingTrack &&
+      !state.isTransitionPreview
+    ) {
+      const isSameRawTrack = Boolean(
+        lastExposedRawUri && state.currentTrackUri === lastExposedRawUri
+      )
+      const isSameLinkedTrack =
+        isSameRawTrack ||
+        Boolean(
+          lastExposedCurrent &&
+          (lastExposedCurrent.uri === exposedCurrent.uri ||
+            getLinkedTrackUris(exposedCurrent.uri).includes(lastExposedCurrent.uri))
+        )
+      if (lastExposedCurrent && !isSameLinkedTrack) {
         const entry = currentToHistoryItem(lastExposedCurrent)
-        if (entry && state.previous[0]?.uri !== entry.uri) {
+        const prevHeadUri = state.previous[0]?.uri
+        const isDuplicateHead =
+          Boolean(prevHeadUri && entry) &&
+          (prevHeadUri === entry!.uri || getLinkedTrackUris(entry!.uri).includes(prevHeadUri!))
+        if (entry && !isDuplicateHead) {
           nextPrevious = [entry, ...state.previous].slice(0, PREVIOUS_LIMIT)
         }
       }
       lastExposedCurrent = exposedCurrent
-      lastExposedPlaybackId = state.currentPlaybackId
       lastExposedRawUri = state.currentTrackUri
     }
     if (nextPrevious.length > 0) {

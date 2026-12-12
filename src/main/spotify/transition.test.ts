@@ -1442,4 +1442,129 @@ describe('Mix & Crossfade transition lifecycle', () => {
       expect(applicationStore.getState().transition?.effects).toBeNull()
     }
   )
+
+  spotiTest(
+    'keeps active Mix transition.to constant when a relinked V2 playingUri arrives mid-transition while allowing late canvas',
+    async ({ trackData }) => {
+      await import('./index')
+      const {
+        handleSpotifyCanvasData,
+        handleSpotifyPlayerState,
+        handleSpotifyTrackDataV1,
+        handleSpotifyTrackDataV2
+      } = await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      const requestedUri = 'spotify:track:6QKfQbFqvUwzOHpwFwCaJ6'
+      const playingUri = 'spotify:track:76nVSbl4LfZVALNIJ2sm3q'
+
+      handleSpotifyTrackDataV1([trackData[0]])
+      handleSpotifyTrackDataV2([
+        {
+          uri: requestedUri,
+          name: 'Krack',
+          albumOfTrack: {
+            uri: 'spotify:album:5d36tohU6hNW0AK5sdmbZI',
+            name: 'Nite Versions',
+            coverArt: {
+              sources: [
+                {
+                  width: 640,
+                  height: 640,
+                  url: 'https://i.scdn.co/image/ab67616d0000b273dc21408c9baeb4180f50c4e7'
+                }
+              ]
+            }
+          },
+          artists: {
+            items: [{ uri: 'spotify:artist:43mWhBXSflupNLuNjM5vff', profile: { name: 'Soulwax' } }]
+          }
+        }
+      ])
+
+      // Track A approaching Mix fade-out with relinked Track B queued next
+      handleSpotifyPlayerState({
+        timestamp: '10000000',
+        is_paused: false,
+        position_as_of_timestamp: '220000',
+        duration: '234000',
+        playback_speed: 1,
+        playback_id: 'mix-relink-a',
+        track: { uri: 'spotify:track:1337', metadata: BLEND_OUT_META },
+        next_tracks: [
+          {
+            uri: playingUri,
+            metadata: { ...BLEND_IN_META, requested_uri: requestedUri }
+          }
+        ]
+      })
+      expect(applicationStore.getState().transition?.status).toBe('upcoming')
+
+      // Track B enters Mix overlap -> active transition starts with pinned requestedUri
+      handleSpotifyPlayerState({
+        timestamp: '10006000',
+        is_paused: false,
+        position_as_of_timestamp: '21330',
+        duration: '326387',
+        playback_speed: 1,
+        playback_id: 'mix-relink-b',
+        track: {
+          uri: playingUri,
+          metadata: { ...BLEND_IN_META, requested_uri: requestedUri }
+        },
+        next_tracks: []
+      })
+      const activeBefore = applicationStore.getState().transition
+      expect(activeBefore?.status).toBe('active')
+      expect(activeBefore?.to.uri).toBe(requestedUri)
+
+      // +160ms later: V2 returns playingUri with different album/artwork -> transition.to must NOT flip
+      handleSpotifyTrackDataV2([
+        {
+          uri: playingUri,
+          name: 'Krack',
+          albumOfTrack: {
+            uri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G',
+            name: 'Nite Versions',
+            coverArt: {
+              sources: [
+                {
+                  width: 640,
+                  height: 640,
+                  url: 'https://i.scdn.co/image/ab67616d0000b273bb8bca02f672c64945486ab1'
+                }
+              ]
+            }
+          },
+          artists: {
+            items: [{ uri: 'spotify:artist:43mWhBXSflupNLuNjM5vff', profile: { name: 'Soulwax' } }]
+          }
+        }
+      ])
+
+      const activeAfterV2 = applicationStore.getState().transition
+      expect(activeAfterV2).toBe(activeBefore)
+      expect(activeAfterV2?.to.uri).toBe(requestedUri)
+
+      // Late Canvas keyed under playingUri still enriches active transition.to live
+      handleSpotifyCanvasData({
+        __typename: 'Track',
+        uri: playingUri,
+        canvas: {
+          fileId: 'c-mix-krack',
+          type: 'VIDEO_LOOPING_RANDOM',
+          uri: 'spotify:canvas:mix-krack',
+          url: 'https://canvaz.scdn.co/mix-krack.mp4'
+        }
+      })
+      const activeAfterCanvas = applicationStore.getState().transition
+      expect(activeAfterCanvas?.status).toBe('active')
+      expect(activeAfterCanvas?.to.uri).toBe(requestedUri)
+      expect(
+        activeAfterCanvas?.status === 'active' && activeAfterCanvas.to.type === 'track'
+          ? activeAfterCanvas.to.canvas
+          : null
+      ).toBe('https://canvaz.scdn.co/mix-krack.mp4')
+    }
+  )
 })

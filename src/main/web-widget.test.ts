@@ -581,4 +581,191 @@ describe('web-widget HTTP & WebSocket server', () => {
       vi.doUnmock('get-port')
     }
   })
+
+  it('broadcasts a single WS state update on relinked track start and zero patches when V2 playingUri arrives 160ms later', async () => {
+    await import('./spotify/resolver')
+    const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } =
+      await import('./spotify/api-handlers')
+    const { getWebWidgetWss } = await import('./web-widget')
+    const wss = getWebWidgetWss()
+
+    const requestedUri = 'spotify:track:6QKfQbFqvUwzOHpwFwCaJ6'
+    const playingUri = 'spotify:track:76nVSbl4LfZVALNIJ2sm3q'
+
+    handleSpotifyTrackDataV2([
+      {
+        uri: requestedUri,
+        name: 'Krack',
+        albumOfTrack: {
+          uri: 'spotify:album:5d36tohU6hNW0AK5sdmbZI',
+          name: 'Nite Versions',
+          coverArt: {
+            sources: [
+              {
+                width: 640,
+                height: 640,
+                url: 'https://i.scdn.co/image/ab67616d0000b273dc21408c9baeb4180f50c4e7'
+              }
+            ]
+          }
+        },
+        artists: {
+          items: [{ uri: 'spotify:artist:43mWhBXSflupNLuNjM5vff', profile: { name: 'Soulwax' } }]
+        }
+      }
+    ])
+
+    const wsClient = new FakeClientSocket()
+    wss.clients.add(wsClient as unknown as WebSocket)
+    wss.emit('connection', wsClient as unknown as WebSocket, { url: '/' } as http.IncomingMessage)
+    // Connection sends initial idle snapshot; clear before track start.
+    wsClient.sent.length = 0
+
+    handleSpotifyPlayerState({
+      timestamp: '1796997219912',
+      is_paused: false,
+      position_as_of_timestamp: '0',
+      duration: '326387',
+      playback_speed: 1,
+      playback_id: 'pb-ws-relink',
+      track: {
+        uri: playingUri,
+        metadata: { requested_uri: requestedUri }
+      }
+    })
+
+    expect(wsClient.sent).toHaveLength(1)
+    const firstMsg = JSON.parse(wsClient.sent[0])
+    expect(firstMsg.command).toBe('patch')
+    expect(firstMsg.value.current.uri).toBe(requestedUri)
+
+    // +160ms later: V2 returns the relinked playingUri -> ZERO additional WS messages
+    handleSpotifyTrackDataV2([
+      {
+        uri: playingUri,
+        name: 'Krack',
+        albumOfTrack: {
+          uri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G',
+          name: 'Nite Versions',
+          coverArt: {
+            sources: [
+              {
+                width: 640,
+                height: 640,
+                url: 'https://i.scdn.co/image/ab67616d0000b273bb8bca02f672c64945486ab1'
+              }
+            ]
+          }
+        },
+        artists: {
+          items: [{ uri: 'spotify:artist:43mWhBXSflupNLuNjM5vff', profile: { name: 'Soulwax' } }]
+        }
+      }
+    ])
+
+    expect(wsClient.sent).toHaveLength(1)
+  })
+
+  it('sends zero 2nd WS patch when meta.is_explicit is present, and a metadata-only patch when isExplicit upgrades null -> true', async () => {
+    await import('./spotify/resolver')
+    const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } =
+      await import('./spotify/api-handlers')
+    const { getWebWidgetWss } = await import('./web-widget')
+    const wss = getWebWidgetWss()
+
+    const req1 = 'spotify:track:ws-req-meta-exp'
+    const play1 = 'spotify:track:ws-play-meta-exp'
+    const req2 = 'spotify:track:ws-req-late-exp'
+    const play2 = 'spotify:track:ws-play-late-exp'
+
+    handleSpotifyTrackDataV2([
+      {
+        uri: req1,
+        name: 'Song 1',
+        albumOfTrack: {
+          uri: 'spotify:album:ws-a1',
+          name: 'A1',
+          coverArt: { sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/a1' }] }
+        },
+        artists: { items: [{ uri: 'spotify:artist:ar1', profile: { name: 'Ar1' } }] }
+      },
+      {
+        uri: req2,
+        name: 'Song 2',
+        albumOfTrack: {
+          uri: 'spotify:album:ws-a2',
+          name: 'A2',
+          coverArt: { sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/a2' }] }
+        },
+        artists: { items: [{ uri: 'spotify:artist:ar2', profile: { name: 'Ar2' } }] }
+      }
+    ])
+
+    const wsClient = new FakeClientSocket()
+    wss.clients.add(wsClient as unknown as WebSocket)
+    wss.emit('connection', wsClient as unknown as WebSocket, { url: '/' } as http.IncomingMessage)
+    wsClient.sent.length = 0
+
+    // Case 1: meta.is_explicit is already 'false' -> late V2 contentRating NONE produces ZERO 2nd patch
+    handleSpotifyPlayerState({
+      timestamp: '1000',
+      is_paused: false,
+      position_as_of_timestamp: '0',
+      duration: '200000',
+      playback_id: 'pb-ws-1',
+      track: { uri: play1, metadata: { requested_uri: req1, is_explicit: 'false' } }
+    })
+    expect(wsClient.sent).toHaveLength(1)
+
+    handleSpotifyTrackDataV2([
+      {
+        uri: play1,
+        name: 'Song 1',
+        contentRating: { label: 'NONE' },
+        albumOfTrack: {
+          uri: 'spotify:album:ws-p1',
+          name: 'P1',
+          coverArt: { sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/p1' }] }
+        },
+        artists: { items: [{ uri: 'spotify:artist:ar1', profile: { name: 'Ar1' } }] }
+      }
+    ])
+    expect(wsClient.sent).toHaveLength(1)
+
+    // Case 2: both meta.is_explicit and req2 contentRating omitted -> late EXPLICIT sends metadata-only patch
+    wsClient.sent.length = 0
+    handleSpotifyPlayerState({
+      timestamp: '2000',
+      is_paused: false,
+      position_as_of_timestamp: '0',
+      duration: '200000',
+      playback_id: 'pb-ws-2',
+      track: { uri: play2, metadata: { requested_uri: req2 } }
+    })
+    expect(wsClient.sent).toHaveLength(1)
+    expect(JSON.parse(wsClient.sent[0]).value.current).toMatchObject({
+      uri: req2,
+      isExplicit: null
+    })
+
+    handleSpotifyTrackDataV2([
+      {
+        uri: play2,
+        name: 'Song 2',
+        contentRating: { label: 'EXPLICIT' },
+        albumOfTrack: {
+          uri: 'spotify:album:ws-p2',
+          name: 'P2',
+          coverArt: { sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/p2' }] }
+        },
+        artists: { items: [{ uri: 'spotify:artist:ar2', profile: { name: 'Ar2' } }] }
+      }
+    ])
+    expect(wsClient.sent).toHaveLength(2)
+    expect(JSON.parse(wsClient.sent[1]).value.current).toMatchObject({
+      uri: req2,
+      isExplicit: true,
+      album: { uri: 'spotify:album:ws-a2' }
+    })
+  })
 })

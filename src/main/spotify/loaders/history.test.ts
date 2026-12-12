@@ -159,5 +159,87 @@ describe('History Loader', () => {
         expect(loaded?.trackMap).toStrictEqual({})
       }
     )
+
+    spotiTest(
+      're-indexes missing linkedFromUri aliases on load and strips bogus self-links',
+      async () => {
+        vi.mocked(fs.readFileSync).mockImplementationOnce(() =>
+          JSON.stringify({
+            trackMap: {
+              'spotify:track:playing': {
+                uri: 'spotify:track:playing',
+                linkedFromUri: 'spotify:track:requested',
+                name: 'Krack',
+                albumUri: 'spotify:album:1',
+                artistUris: ['spotify:artist:1']
+              },
+              'spotify:track:selflink': {
+                uri: 'spotify:track:selflink',
+                linkedFromUri: 'spotify:track:selflink',
+                name: 'Self Link Track',
+                albumUri: 'spotify:album:1',
+                artistUris: ['spotify:artist:1']
+              }
+            },
+            albumMap: { 'spotify:album:1': { uri: 'spotify:album:1', name: 'Album 1' } },
+            artistMap: { 'spotify:artist:1': { uri: 'spotify:artist:1', name: 'Artist 1' } },
+            history: [{ trackUri: 'spotify:track:playing', timestamp: 1700000000000 }]
+          })
+        )
+        await import('../index')
+        const { applicationStore } = await import('../../state')
+        const state = applicationStore.getState()
+        expect(state.trackMap['spotify:track:requested']).toMatchObject({
+          uri: 'spotify:track:playing',
+          linkedFromUri: 'spotify:track:requested'
+        })
+        expect(state.trackMap['spotify:track:selflink']?.linkedFromUri).toBeUndefined()
+      }
+    )
+
+    spotiTest(
+      'replaces synthetic fallback entries when re-indexing linkedFromUri and strips non-track linkedFromUri',
+      async () => {
+        vi.mocked(fs.readFileSync).mockImplementationOnce(() =>
+          JSON.stringify({
+            trackMap: {
+              'spotify:track:req-synth': {
+                uri: 'spotify:track:req-synth',
+                name: 'Fallback Name',
+                albumUri: 'spotify:track:req-synth:album',
+                artistUris: ['spotify:track:req-synth:artist:0']
+              },
+              'spotify:track:play-real': {
+                uri: 'spotify:track:play-real',
+                linkedFromUri: 'spotify:track:req-synth',
+                name: 'Real Name',
+                albumUri: 'spotify:album:real',
+                artistUris: ['spotify:artist:real']
+              },
+              'spotify:track:bad-link': {
+                uri: 'spotify:track:bad-link',
+                linkedFromUri: 'spotify:album:not-a-track',
+                name: 'Bad Link',
+                albumUri: 'spotify:album:real',
+                artistUris: ['spotify:artist:real']
+              }
+            },
+            albumMap: { 'spotify:album:real': { uri: 'spotify:album:real', name: 'Real Album' } },
+            artistMap: {
+              'spotify:artist:real': { uri: 'spotify:artist:real', name: 'Real Artist' }
+            },
+            history: []
+          })
+        )
+        await import('../index')
+        const { applicationStore } = await import('../../state')
+        const state = applicationStore.getState()
+        expect(state.trackMap['spotify:track:req-synth']).toMatchObject({
+          uri: 'spotify:track:play-real',
+          albumUri: 'spotify:album:real'
+        })
+        expect(state.trackMap['spotify:track:bad-link']?.linkedFromUri).toBeUndefined()
+      }
+    )
   })
 })

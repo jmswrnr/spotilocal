@@ -10,7 +10,8 @@ import { EOL } from 'node:os'
 import { formatArtists, formatName } from '@shared/utils'
 import { atomicDeleteFile, atomicWriteFile } from './atomic-write'
 import { logger } from '../../logger'
-import { isSafeSpotifyKey } from '../image-url'
+import { isSafeSpotifyKey, isSyntheticTrack } from '../image-url'
+import { getLinkedTrackUris } from '../api-handlers'
 import { isAdItem, resetPreviousTracker } from '../resolver'
 
 const HISTORY_WRITE_DEBOUNCE_MS = 250
@@ -96,22 +97,50 @@ const buildScopedHistoryPayload = (slice: {
   const albumMap: Record<string, Album> = Object.create(null)
   const artistMap: Record<string, Artist> = Object.create(null)
 
+  const includeTrackDeps = (t: Track) => {
+    const album = ownGet(slice.albumMap, t.albumUri)
+    if (album) {
+      albumMap[t.albumUri] = album
+    }
+    for (const artistUri of t.artistUris) {
+      const artist = ownGet(slice.artistMap, artistUri)
+      if (artist) {
+        artistMap[artistUri] = artist
+      }
+    }
+  }
+
   for (const entry of slice.history) {
     const track = ownGet(slice.trackMap, entry.trackUri)
     if (track) {
       fallbackHistoryMetadata.delete(entry.trackUri)
       trackMap[entry.trackUri] = track
+      includeTrackDeps(track)
       if (track.uri !== entry.trackUri) {
         trackMap[track.uri] = track
       }
-      const album = ownGet(slice.albumMap, track.albumUri)
-      if (album) {
-        albumMap[track.albumUri] = album
+      if (track.linkedFromUri && track.linkedFromUri !== track.uri) {
+        const rawLinked = ownGet(slice.trackMap, track.linkedFromUri)
+        if (
+          rawLinked &&
+          rawLinked.uri !== track.uri &&
+          !isSyntheticTrack(rawLinked) &&
+          !Object.hasOwn(trackMap, track.linkedFromUri)
+        ) {
+          trackMap[track.linkedFromUri] = rawLinked
+          includeTrackDeps(rawLinked)
+        }
       }
-      for (const artistUri of track.artistUris) {
-        const artist = ownGet(slice.artistMap, artistUri)
-        if (artist) {
-          artistMap[artistUri] = artist
+      for (const linkedUri of getLinkedTrackUris(entry.trackUri)) {
+        if (Object.hasOwn(trackMap, linkedUri)) continue
+        const rawCounterpart = ownGet(slice.trackMap, linkedUri)
+        if (
+          rawCounterpart &&
+          rawCounterpart.uri !== track.uri &&
+          !isSyntheticTrack(rawCounterpart)
+        ) {
+          trackMap[linkedUri] = rawCounterpart
+          includeTrackDeps(rawCounterpart)
         }
       }
       continue
@@ -348,6 +377,31 @@ const getUniqueHistoryTrackUris = (history: ApplicationState['playbackHistory'])
   return next
 }
 
+const didTrackMetadataChange = (
+  trackUri: string,
+  slice: ReturnType<typeof getHistorySlice>,
+  prevSlice: ReturnType<typeof getHistorySlice>
+): boolean => {
+  const currTrack = ownGet(slice.trackMap, trackUri)
+  const prevTrack = ownGet(prevSlice.trackMap, trackUri)
+  if (currTrack !== prevTrack) {
+    return true
+  }
+  if (currTrack) {
+    if (
+      ownGet(slice.albumMap, currTrack.albumUri) !== ownGet(prevSlice.albumMap, currTrack.albumUri)
+    ) {
+      return true
+    }
+    for (const artistUri of currTrack.artistUris) {
+      if (ownGet(slice.artistMap, artistUri) !== ownGet(prevSlice.artistMap, artistUri)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 const didReferencedHistoryMetadataChange = (
   slice: ReturnType<typeof getHistorySlice>,
   prevSlice: ReturnType<typeof getHistorySlice>
@@ -361,22 +415,20 @@ const didReferencedHistoryMetadataChange = (
   }
   const uniqueTrackUris = getUniqueHistoryTrackUris(slice.history)
   for (const trackUri of uniqueTrackUris) {
-    const currTrack = ownGet(slice.trackMap, trackUri)
-    const prevTrack = ownGet(prevSlice.trackMap, trackUri)
-    if (currTrack !== prevTrack) {
+    if (didTrackMetadataChange(trackUri, slice, prevSlice)) {
       return true
     }
-    if (currTrack) {
-      if (
-        ownGet(slice.albumMap, currTrack.albumUri) !==
-        ownGet(prevSlice.albumMap, currTrack.albumUri)
-      ) {
+    const currTrack = ownGet(slice.trackMap, trackUri)
+    if (
+      currTrack?.linkedFromUri &&
+      currTrack.linkedFromUri !== trackUri &&
+      didTrackMetadataChange(currTrack.linkedFromUri, slice, prevSlice)
+    ) {
+      return true
+    }
+    for (const linkedUri of getLinkedTrackUris(trackUri)) {
+      if (didTrackMetadataChange(linkedUri, slice, prevSlice)) {
         return true
-      }
-      for (const artistUri of currTrack.artistUris) {
-        if (ownGet(slice.artistMap, artistUri) !== ownGet(prevSlice.artistMap, artistUri)) {
-          return true
-        }
       }
     }
   }

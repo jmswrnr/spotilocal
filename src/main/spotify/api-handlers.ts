@@ -10,7 +10,7 @@ import {
   SpotilocalRepeatMode,
   Track
 } from '@shared/types/state'
-import { isSafeHttpsUrl, isSafeSpotifyKey, spotifyImageToUrl } from './image-url'
+import { isSafeHttpsUrl, isSafeSpotifyKey, isSyntheticTrack, spotifyImageToUrl } from './image-url'
 
 type UnknownRecord = Record<string, unknown>
 
@@ -106,6 +106,28 @@ const parseRepeatMode = (options: UnknownRecord): SpotilocalRepeatMode => {
   return 'off'
 }
 
+const EXPLICIT_CONTENT_RATING_LABELS = new Set([
+  'EXPLICIT',
+  'NINETEEN_PLUS',
+  'EIGHTEEN_PLUS',
+  'SPOTIFY_18_PLUS',
+  'SPOTIFY_EIGHTEEN_PLUS'
+])
+
+const parseV2ContentRatingExplicit = (label: unknown): boolean | undefined => {
+  if (typeof label !== 'string') {
+    return undefined
+  }
+  const normalized = label.trim().toUpperCase()
+  if (EXPLICIT_CONTENT_RATING_LABELS.has(normalized)) {
+    return true
+  }
+  if (normalized === 'NONE') {
+    return false
+  }
+  return undefined
+}
+
 const convertTrackDataV2ToTrackDataV1 = (track: TrackDataV2): TrackDataV1 => {
   const sources = Array.isArray(track.albumOfTrack?.coverArt?.sources)
     ? track.albumOfTrack!.coverArt!.sources
@@ -115,7 +137,7 @@ const convertTrackDataV2ToTrackDataV1 = (track: TrackDataV2): TrackDataV1 => {
   return {
     uri: track.uri,
     name: typeof track.name === 'string' ? track.name : '',
-    explicit: track.contentRating ? track.contentRating.label === 'EXPLICIT' : undefined,
+    explicit: parseV2ContentRatingExplicit(track.contentRating?.label),
     album: track.albumOfTrack?.uri
       ? {
           uri: track.albumOfTrack.uri,
@@ -176,6 +198,155 @@ const MAX_IMAGE_CACHE = 2_000
 const MAX_CANVAS_CACHE = 1_000
 const CACHE_PRUNE_HYSTERESIS = 250
 
+// Tracks many-to-many (playingUri <-> requested_uri) relink pairs observed in `player_state`
+// so V2 GraphQL track responses (which lack `linked_from`) still record `linkedFromUri` for
+// history deduping and late Canvas / explicit enrichment even when multiple releases relink
+// to the same playable URI.
+const requestedUrisByPlayingUri = new Map<string, Set<string>>()
+const playingUrisByRequestedUri = new Map<string, Set<string>>()
+// Tracks keys explicitly aliased by V1 `linked_from` in the current session so later V2
+// responses for the old URI do not clobber live V1 aliases, while history-hydrated or
+// V2-inferred fallback aliases can still be upgraded by fresh V2 metadata with live artwork.
+const explicitV1AliasUris = new Set<string>()
+
+const collectActiveLinkPins = (): Set<string> => {
+  const pinned = new Set<string>()
+  const state = applicationStore.getState()
+  if (state.currentTrackUri) pinned.add(state.currentTrackUri)
+  if (state.currentTrackMetadata?.requested_uri) {
+    pinned.add(state.currentTrackMetadata.requested_uri)
+  }
+  if (state.current && state.current.type === 'track') {
+    pinned.add(state.current.uri)
+  }
+  if (state.queueNextTracks) {
+    for (const item of state.queueNextTracks) {
+      if (item?.uri) pinned.add(item.uri)
+      if (item?.metadata?.requested_uri) pinned.add(item.metadata.requested_uri)
+    }
+  }
+  for (const item of state.previous) {
+    pinned.add(item.uri)
+  }
+  for (const entry of state.playbackHistory) {
+    pinned.add(entry.trackUri)
+  }
+  return pinned
+}
+
+const pruneLinkMaps = (): void => {
+  if (requestedUrisByPlayingUri.size <= MAX_TRACK_CACHE + CACHE_PRUNE_HYSTERESIS) {
+    return
+  }
+  const pinned = collectActiveLinkPins()
+  let remaining = requestedUrisByPlayingUri.size
+  for (const [playingUri, requestedSet] of requestedUrisByPlayingUri) {
+    if (remaining <= MAX_TRACK_CACHE) {
+      break
+    }
+    let isPinned = pinned.has(playingUri)
+    if (!isPinned) {
+      for (const reqUri of requestedSet) {
+        if (pinned.has(reqUri)) {
+          isPinned = true
+          break
+        }
+      }
+    }
+    if (isPinned) {
+      continue
+    }
+    requestedUrisByPlayingUri.delete(playingUri)
+    for (const reqUri of requestedSet) {
+      const playingSet = playingUrisByRequestedUri.get(reqUri)
+      if (playingSet) {
+        playingSet.delete(playingUri)
+        if (playingSet.size === 0) {
+          playingUrisByRequestedUri.delete(reqUri)
+        }
+      }
+    }
+    remaining -= 1
+  }
+}
+
+const recordTrackLinkAlias = (playingUri: string, requestedUri: string): void => {
+  if (
+    !isSafeSpotifyKey(playingUri) ||
+    !isSafeSpotifyKey(requestedUri) ||
+    !playingUri.startsWith('spotify:track:') ||
+    !requestedUri.startsWith('spotify:track:') ||
+    playingUri === requestedUri
+  ) {
+    return
+  }
+  let requestedSet = requestedUrisByPlayingUri.get(playingUri)
+  if (requestedSet) {
+    // Refresh recency in insertion order so recently used links are not evicted first.
+    requestedUrisByPlayingUri.delete(playingUri)
+    requestedSet.delete(requestedUri)
+    requestedSet.add(requestedUri)
+  } else {
+    requestedSet = new Set<string>([requestedUri])
+  }
+  requestedUrisByPlayingUri.set(playingUri, requestedSet)
+
+  let playingSet = playingUrisByRequestedUri.get(requestedUri)
+  if (playingSet) {
+    playingUrisByRequestedUri.delete(requestedUri)
+    playingSet.delete(playingUri)
+    playingSet.add(playingUri)
+  } else {
+    playingSet = new Set<string>([playingUri])
+  }
+  playingUrisByRequestedUri.set(requestedUri, playingSet)
+  pruneLinkMaps()
+}
+
+const getMostRecentRequestedUri = (playingUri: string): string | undefined => {
+  const requestedSet = requestedUrisByPlayingUri.get(playingUri)
+  if (!requestedSet || requestedSet.size === 0) {
+    return undefined
+  }
+  let latest: string | undefined
+  for (const uri of requestedSet) {
+    latest = uri
+  }
+  return latest
+}
+
+export const getLinkedTrackUris = (uri: string): string[] => {
+  const linked = new Set<string>()
+  const requestedSet = requestedUrisByPlayingUri.get(uri)
+  if (requestedSet) {
+    for (const reqUri of requestedSet) {
+      linked.add(reqUri)
+    }
+  }
+  const playingSet = playingUrisByRequestedUri.get(uri)
+  if (playingSet) {
+    for (const playingUri of playingSet) {
+      linked.add(playingUri)
+    }
+  }
+  return Array.from(linked)
+}
+
+export const clearTrackLinkAliases = (retainedTrackMap?: ApplicationState['trackMap']): void => {
+  requestedUrisByPlayingUri.clear()
+  playingUrisByRequestedUri.clear()
+  explicitV1AliasUris.clear()
+  if (retainedTrackMap) {
+    for (const track of Object.values(retainedTrackMap)) {
+      if (track && track.linkedFromUri && track.linkedFromUri !== track.uri) {
+        recordTrackLinkAlias(track.uri, track.linkedFromUri)
+      }
+    }
+  }
+}
+
+clearTrackLinkAliases(applicationStore.getState().trackMap)
+
 const pruneRecord = <T>(
   record: Record<string, T>,
   maxEntries: number,
@@ -225,22 +396,30 @@ const pruneMetadataCaches = (state: ApplicationState): void => {
   const pinnedArtists = new Set<string>()
   const pinnedImages = new Set<string>()
 
+  const visitedTracks = new Set<string>()
   const pinTrackUri = (uri: string | undefined) => {
-    if (!uri) return
+    if (!uri || visitedTracks.has(uri)) return
+    visitedTracks.add(uri)
     pinnedTracks.add(uri)
     pinnedImages.add(uri)
     const track = Object.hasOwn(state.trackMap, uri) ? state.trackMap[uri] : undefined
     if (track) {
       pinnedTracks.add(track.uri)
       pinnedImages.add(track.uri)
-      if (track.linkedFromUri) {
-        pinnedTracks.add(track.linkedFromUri)
-      }
       pinnedAlbums.add(track.albumUri)
       pinnedImages.add(track.albumUri)
       for (const artistUri of track.artistUris) {
         pinnedArtists.add(artistUri)
       }
+      if (track.linkedFromUri) {
+        pinTrackUri(track.linkedFromUri)
+      }
+      if (track.uri !== uri) {
+        pinTrackUri(track.uri)
+      }
+    }
+    for (const linkedUri of getLinkedTrackUris(uri)) {
+      pinTrackUri(linkedUri)
     }
   }
 
@@ -288,9 +467,40 @@ export const handleSpotifyTrackDataV1 = (tracks: TrackDataV1[] | undefined) => {
             (artist): artist is { uri: string; name: string } =>
               Boolean(artist) && isSafeSpotifyKey(artist.uri) && typeof artist.name === 'string'
           )
-          const existing = Object.hasOwn(state.trackMap, track.uri)
+          const existingAtUri = Object.hasOwn(state.trackMap, track.uri)
             ? state.trackMap[track.uri]
             : undefined
+          // Distinguish a direct record for this URI from an alias pointing elsewhere so a later
+          // V2 response for the old URI cannot inherit the relinked track's fields or create a
+          // self-link (`linkedFromUri === uri`). Only block replacing an explicit in-session V1
+          // `linked_from` alias whose target still has live artwork (or when incoming lacks art);
+          // allow fresh V2 metadata with live artwork to replace history-hydrated or V2-inferred
+          // fallback aliases.
+          const existing = existingAtUri?.uri === track.uri ? existingAtUri : undefined
+          const existingAlias =
+            existingAtUri && existingAtUri.uri !== track.uri && !isSyntheticTrack(existingAtUri)
+              ? existingAtUri
+              : undefined
+          const incomingHasAlbumImages = Boolean(
+            Array.isArray(track.album?.images) &&
+            track.album!.images.some(
+              (img) =>
+                Boolean(img) &&
+                typeof img.width === 'number' &&
+                Number.isFinite(img.width) &&
+                typeof img.url === 'string' &&
+                Boolean(spotifyImageToUrl(img.url))
+            )
+          )
+          const aliasHasLiveArtwork = Boolean(
+            existingAlias && Object.hasOwn(state.imageUriUrlMap, existingAlias.albumUri)
+          )
+          const preserveExistingV1Alias = Boolean(
+            existingAlias &&
+            explicitV1AliasUris.has(track.uri) &&
+            (aliasHasLiveArtwork || !incomingHasAlbumImages)
+          )
+
           const cleanTrack: Track = {
             uri: track.uri,
             albumUri: track.album!.uri,
@@ -304,15 +514,33 @@ export const handleSpotifyTrackDataV1 = (tracks: TrackDataV1[] | undefined) => {
             cleanTrack.explicit = existing.explicit
           }
 
-          const linkedFromUri = isSafeSpotifyKey(track.linked_from?.uri)
-            ? track.linked_from!.uri
-            : existing?.linkedFromUri
+          const explicitLinkedFromUri =
+            isSafeSpotifyKey(track.linked_from?.uri) && track.linked_from!.uri !== track.uri
+              ? track.linked_from!.uri
+              : undefined
+          const existingLinkedFromUri =
+            existing?.linkedFromUri && existing.linkedFromUri !== track.uri
+              ? existing.linkedFromUri
+              : undefined
+          const inferredLinkedFromUri = getMostRecentRequestedUri(track.uri)
+          const linkedFromUri =
+            explicitLinkedFromUri ??
+            existingLinkedFromUri ??
+            (inferredLinkedFromUri && inferredLinkedFromUri !== track.uri
+              ? inferredLinkedFromUri
+              : undefined)
           if (linkedFromUri) {
             cleanTrack.linkedFromUri = linkedFromUri
+            recordTrackLinkAlias(cleanTrack.uri, linkedFromUri)
           }
 
-          if (!trackEqual(existing, cleanTrack)) {
-            state.trackMap[cleanTrack.uri] = cleanTrack
+          if (!preserveExistingV1Alias || explicitLinkedFromUri) {
+            if (!explicitLinkedFromUri) {
+              explicitV1AliasUris.delete(cleanTrack.uri)
+            }
+            if (!trackEqual(existingAtUri, cleanTrack)) {
+              state.trackMap[cleanTrack.uri] = cleanTrack
+            }
           }
 
           for (const artist of validArtists) {
@@ -327,12 +555,35 @@ export const handleSpotifyTrackDataV1 = (tracks: TrackDataV1[] | undefined) => {
             }
           }
 
-          if (linkedFromUri) {
-            const existingLinked = Object.hasOwn(state.trackMap, linkedFromUri)
-              ? state.trackMap[linkedFromUri]
+          if (explicitLinkedFromUri && explicitLinkedFromUri !== cleanTrack.uri) {
+            const existingLinked = Object.hasOwn(state.trackMap, explicitLinkedFromUri)
+              ? state.trackMap[explicitLinkedFromUri]
               : undefined
+            explicitV1AliasUris.add(explicitLinkedFromUri)
             if (!trackEqual(existingLinked, cleanTrack)) {
-              state.trackMap[linkedFromUri] = cleanTrack
+              state.trackMap[explicitLinkedFromUri] = cleanTrack
+            }
+          } else {
+            // For V2 `player_state`-inferred links, populate any missing/synthetic requested_uri
+            // entry (across all linked releases) so cold-start history entries are un-orphaned
+            // without clobbering existing real V2 metadata for `requested_uri`.
+            const inferredRequestedSet = requestedUrisByPlayingUri.get(cleanTrack.uri)
+            if (inferredRequestedSet) {
+              for (const reqUri of inferredRequestedSet) {
+                if (reqUri === cleanTrack.uri) continue
+                const existingLinked = Object.hasOwn(state.trackMap, reqUri)
+                  ? state.trackMap[reqUri]
+                  : undefined
+                if (!existingLinked || isSyntheticTrack(existingLinked)) {
+                  const aliasedTrack: Track =
+                    cleanTrack.linkedFromUri === reqUri
+                      ? cleanTrack
+                      : { ...cleanTrack, linkedFromUri: reqUri }
+                  if (!trackEqual(existingLinked, aliasedTrack)) {
+                    state.trackMap[reqUri] = aliasedTrack
+                  }
+                }
+              }
             }
           }
         }
@@ -631,8 +882,50 @@ export const handleSpotifyPlayerState = (
       state.isTransitionPreview = meta?.is_transition_preview === 'true'
       if (Array.isArray(player_state.next_tracks)) {
         state.queueNextTracks = player_state.next_tracks as ContextTrack[]
+        for (const nextItem of state.queueNextTracks) {
+          const nextRequestedUri = nextItem?.metadata?.requested_uri
+          if (nextItem?.uri && typeof nextRequestedUri === 'string') {
+            recordTrackLinkAlias(nextItem.uri, nextRequestedUri)
+          }
+        }
       } else if (nextTrackUri) {
         state.queueNextTracks = []
+      }
+
+      const requestedUri = meta?.requested_uri
+      if (
+        nextTrackUri &&
+        nextTrackUri.startsWith('spotify:track:') &&
+        isSafeSpotifyKey(requestedUri) &&
+        requestedUri.startsWith('spotify:track:') &&
+        requestedUri !== nextTrackUri
+      ) {
+        recordTrackLinkAlias(nextTrackUri, requestedUri)
+        const existingPlaying = Object.hasOwn(state.trackMap, nextTrackUri)
+          ? state.trackMap[nextTrackUri]
+          : undefined
+        if (
+          existingPlaying &&
+          existingPlaying.uri === nextTrackUri &&
+          !isSyntheticTrack(existingPlaying)
+        ) {
+          const updatedPlaying = existingPlaying.linkedFromUri
+            ? existingPlaying
+            : { ...existingPlaying, linkedFromUri: requestedUri }
+          if (updatedPlaying !== existingPlaying) {
+            state.trackMap[nextTrackUri] = updatedPlaying
+          }
+          const existingRequested = Object.hasOwn(state.trackMap, requestedUri)
+            ? state.trackMap[requestedUri]
+            : undefined
+          if (!existingRequested || isSyntheticTrack(existingRequested)) {
+            const aliasedForRequested: Track =
+              updatedPlaying.linkedFromUri === requestedUri
+                ? updatedPlaying
+                : { ...updatedPlaying, linkedFromUri: requestedUri }
+            state.trackMap[requestedUri] = aliasedForRequested
+          }
+        }
       }
 
       if (state.currentTrackUri && meta) {

@@ -597,4 +597,286 @@ describe('player_state source ordering and proto3 edge cases', () => {
       expect(state.trackMap['spotify:track:bulk-0']).toBeUndefined()
     }
   )
+
+  spotiTest(
+    'preserves V1 linked_from alias when a later V2 response arrives for the old URI without creating a self-link',
+    async ({ trackData }) => {
+      await import('./index')
+      const { handleSpotifyTrackDataV1, handleSpotifyTrackDataV2 } = await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      // V1 populates track 888 with linked_from: 1234 (explicit: true)
+      handleSpotifyTrackDataV1([
+        {
+          ...trackData[1],
+          explicit: true
+        }
+      ])
+      expect(applicationStore.getState().trackMap['spotify:track:1234']).toMatchObject({
+        uri: 'spotify:track:888',
+        linkedFromUri: 'spotify:track:1234',
+        explicit: true
+      })
+
+      // Later V2 response arrives for the old URI 1234 (no linked_from, no explicit)
+      handleSpotifyTrackDataV2([
+        {
+          uri: 'spotify:track:1234',
+          name: 'Old Unrelinked Copy',
+          albumOfTrack: {
+            uri: 'spotify:album:1234',
+            name: 'Old Album'
+          },
+          artists: {
+            items: [{ uri: 'spotify:artist:888', profile: { name: '888 Artist' } }]
+          }
+        }
+      ])
+
+      // Alias at 1234 must remain pointing to 888 and must never become a self-link
+      const entry = applicationStore.getState().trackMap['spotify:track:1234']
+      expect(entry?.uri).toBe('spotify:track:888')
+      expect(entry?.linkedFromUri).toBe('spotify:track:1234')
+      expect(entry?.linkedFromUri).not.toBe(entry?.uri)
+    }
+  )
+
+  spotiTest(
+    'stamps linkedFromUri and aliases uncached requested_uri when playingUri is already warm in trackMap',
+    async () => {
+      await import('./index')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } = await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      const playingUri = 'spotify:track:warm-playing'
+      const requestedUri = 'spotify:track:uncached-requested'
+
+      // playingUri is already cached from an earlier search/album play (no linkedFromUri yet)
+      handleSpotifyTrackDataV2([
+        {
+          uri: playingUri,
+          name: 'Warm Track',
+          albumOfTrack: {
+            uri: 'spotify:album:warm-album',
+            name: 'Warm Album',
+            coverArt: {
+              sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/warmart' }]
+            }
+          },
+          artists: {
+            items: [{ uri: 'spotify:artist:warm-artist', profile: { name: 'Warm Artist' } }]
+          }
+        }
+      ])
+      expect(applicationStore.getState().trackMap[playingUri]?.linkedFromUri).toBeUndefined()
+      expect(applicationStore.getState().trackMap[requestedUri]).toBeUndefined()
+
+      // Later playlist play sends playingUri with requested_uri -> stamps linkedFromUri & aliases requested_uri
+      handleSpotifyPlayerState({
+        timestamp: '1000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '200000',
+        playback_id: 'pb-warm-link',
+        track: {
+          uri: playingUri,
+          metadata: { requested_uri: requestedUri }
+        }
+      })
+
+      expect(applicationStore.getState().trackMap[playingUri]).toMatchObject({
+        uri: playingUri,
+        linkedFromUri: requestedUri
+      })
+      expect(applicationStore.getState().trackMap[requestedUri]).toMatchObject({
+        uri: playingUri,
+        linkedFromUri: requestedUri
+      })
+    }
+  )
+
+  spotiTest(
+    'maps V2 contentRating.label strictly (EXPLICIT/NINETEEN_PLUS/18+ -> true, NONE -> false, UNKNOWN/other -> undefined)',
+    async () => {
+      await import('./index')
+      const { handleSpotifyTrackDataV2 } = await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      const cases: Array<{ id: string; label: string | undefined; expected: boolean | undefined }> =
+        [
+          { id: 'explicit', label: 'EXPLICIT', expected: true },
+          { id: 'kr19', label: 'NINETEEN_PLUS', expected: true },
+          { id: 'age18a', label: 'EIGHTEEN_PLUS', expected: true },
+          { id: 'age18b', label: 'SPOTIFY_18_PLUS', expected: true },
+          { id: 'age18c', label: 'SPOTIFY_EIGHTEEN_PLUS', expected: true },
+          { id: 'none', label: 'NONE', expected: false },
+          { id: 'unknown', label: 'UNKNOWN', expected: undefined },
+          { id: 'empty', label: '', expected: undefined },
+          { id: 'spaces', label: '   ', expected: undefined },
+          { id: 'future', label: 'FUTURE_RATING', expected: undefined },
+          { id: 'missing', label: undefined, expected: undefined }
+        ]
+
+      handleSpotifyTrackDataV2(
+        cases.map(({ id, label }) => ({
+          uri: `spotify:track:rating-${id}`,
+          name: `Track ${id}`,
+          contentRating: label === undefined ? {} : { label },
+          albumOfTrack: { uri: `spotify:album:rating-${id}`, name: `Album ${id}` },
+          artists: { items: [{ uri: 'spotify:artist:r', profile: { name: 'R' } }] }
+        }))
+      )
+
+      const { trackMap } = applicationStore.getState()
+      for (const { id, expected } of cases) {
+        expect(trackMap[`spotify:track:rating-${id}`]?.explicit).toBe(expected)
+      }
+    }
+  )
+
+  spotiTest(
+    'allows fresh V2 metadata with live artwork to replace history-hydrated or V2-inferred fallback aliases',
+    async () => {
+      await import('./index')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } = await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      const requestedUri = 'spotify:track:restart-req'
+      const playingUri = 'spotify:track:restart-play'
+
+      // Simulate restart where history re-indexed trackMap[requestedUri] -> playingTrack with empty imageUriUrlMap
+      applicationStore.setState({
+        trackMap: {
+          [playingUri]: {
+            uri: playingUri,
+            linkedFromUri: requestedUri,
+            name: 'Krack',
+            albumUri: 'spotify:album:play-b',
+            artistUris: ['spotify:artist:a1']
+          },
+          [requestedUri]: {
+            uri: playingUri,
+            linkedFromUri: requestedUri,
+            name: 'Krack',
+            albumUri: 'spotify:album:play-b',
+            artistUris: ['spotify:artist:a1']
+          }
+        },
+        albumMap: {
+          'spotify:album:play-b': { uri: 'spotify:album:play-b', name: 'Nite Versions' }
+        },
+        artistMap: { 'spotify:artist:a1': { uri: 'spotify:artist:a1', name: 'Soulwax' } },
+        imageUriUrlMap: {}
+      })
+
+      // Playlist V2 delivers fresh requestedUri with live artwork -> MUST replace the history alias
+      handleSpotifyTrackDataV2([
+        {
+          uri: requestedUri,
+          name: 'Krack',
+          albumOfTrack: {
+            uri: 'spotify:album:req-a',
+            name: 'Nite Versions',
+            coverArt: {
+              sources: [{ width: 640, height: 640, url: 'https://i.scdn.co/image/req-a-art' }]
+            }
+          },
+          artists: { items: [{ uri: 'spotify:artist:a1', profile: { name: 'Soulwax' } }] }
+        }
+      ])
+
+      expect(applicationStore.getState().trackMap[requestedUri]).toMatchObject({
+        uri: requestedUri,
+        albumUri: 'spotify:album:req-a'
+      })
+
+      // Playing requestedUri via playingUri now resolves cleanly at 0ms with live artwork
+      handleSpotifyPlayerState({
+        timestamp: '1000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '200000',
+        playback_id: 'pb-session2',
+        track: { uri: playingUri, metadata: { requested_uri: requestedUri } }
+      })
+      expect(applicationStore.getState().current).toMatchObject({
+        type: 'track',
+        uri: requestedUri,
+        album: {
+          uri: 'spotify:album:req-a',
+          images: { large: 'https://i.scdn.co/image/req-a-art' }
+        }
+      })
+    }
+  )
+
+  spotiTest(
+    'supports many-to-many relink aliases when multiple releases relink to the same playingUri without clobbering or mis-attributing',
+    async () => {
+      await import('./index')
+      const { getLinkedTrackUris, handleSpotifyPlayerState, handleSpotifyTrackDataV2 } =
+        await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      const playingUri = 'spotify:track:shared-playing'
+      const reqA = 'spotify:track:release-a'
+      const reqB = 'spotify:track:release-b'
+
+      // 1. Play shared playingUri via Release A and cache V2 playingUri
+      handleSpotifyPlayerState({
+        timestamp: '1000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '200000',
+        playback_id: 'pb-a',
+        track: { uri: playingUri, metadata: { requested_uri: reqA } }
+      })
+      handleSpotifyTrackDataV2([
+        {
+          uri: playingUri,
+          name: 'Shared Song',
+          albumOfTrack: {
+            uri: 'spotify:album:shared',
+            name: 'Shared Album',
+            coverArt: {
+              sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/shared' }]
+            }
+          },
+          artists: { items: [{ uri: 'spotify:artist:s', profile: { name: 'Artist' } }] }
+        }
+      ])
+
+      // 2. Play shared playingUri via Release B (uncached) -> must NOT overwrite reqA link or stamp reqA into trackMap[reqB]
+      handleSpotifyPlayerState({
+        timestamp: '2000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '200000',
+        playback_id: 'pb-b',
+        track: { uri: playingUri, metadata: { requested_uri: reqB } }
+      })
+
+      // 3. Another V2 response for playingUri arrives -> must keep BOTH reqA and reqB linked to playingUri
+      handleSpotifyTrackDataV2([
+        {
+          uri: playingUri,
+          name: 'Shared Song',
+          contentRating: { label: 'EXPLICIT' },
+          albumOfTrack: {
+            uri: 'spotify:album:shared',
+            name: 'Shared Album',
+            coverArt: {
+              sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/shared' }]
+            }
+          },
+          artists: { items: [{ uri: 'spotify:artist:s', profile: { name: 'Artist' } }] }
+        }
+      ])
+
+      expect(getLinkedTrackUris(reqA)).toContain(playingUri)
+      expect(getLinkedTrackUris(reqB)).toContain(playingUri)
+      expect(getLinkedTrackUris(playingUri)).toEqual(expect.arrayContaining([reqA, reqB]))
+      expect(applicationStore.getState().trackMap[reqB]?.linkedFromUri).toBe(reqB)
+    }
+  )
 })
