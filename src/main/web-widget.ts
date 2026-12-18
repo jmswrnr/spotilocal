@@ -430,10 +430,11 @@ const collectScopedItems = (
     add(state.transition.to, 'current')
   }
 
-  // Priority 2: immediate next item (pre-warmed for `:next` / `:all` even when `queue === 0`)
+  // Priority 2: immediate next item (`queue[0]` and, when transitions are enabled, upcoming `transition.to`)
   if (state.queue.length > 0) {
     add(state.queue[0], 'next')
-  } else if (options.transitions && state.transition?.status === 'upcoming') {
+  }
+  if (options.transitions && state.transition?.status === 'upcoming') {
     add(state.transition.to, 'next')
   }
 
@@ -564,6 +565,76 @@ const collectUnbinnedAllowedUris = (
       allowed.add(item.uri)
     }
   }
+  return allowed
+}
+
+const collectUnbinnedDemandUris = (
+  state: UserExposedState,
+  scopedItems: readonly ScopedPlayableItem[],
+  options: StateProjectionOptions
+): Set<string> | null => {
+  const metaOpts = options.meta
+  if (!metaOpts || options.waveformBins !== null || (!metaOpts.waveform && !metaOpts.vocals)) {
+    return null
+  }
+  const allowed = collectUnbinnedAllowedUris(scopedItems, options)
+  if (!allowed) {
+    return null
+  }
+
+  const addLookaheadTrack = (
+    item: SpotilocalCurrent | SpotilocalPlayableItem | null | undefined
+  ): boolean => {
+    if (!item || item.type !== 'track' || item.isLocal || allowed.has(item.uri)) {
+      return false
+    }
+    allowed.add(item.uri)
+    return true
+  }
+
+  const timelineScopes: SpotilocalMetaScope[] = []
+  if (metaOpts.waveform) timelineScopes.push(metaOpts.waveform)
+  if (metaOpts.vocals) timelineScopes.push(metaOpts.vocals)
+
+  let wantsCurrentLookahead = false
+  let wantsNextLookahead = false
+  let wantsQueueLookahead = false
+  for (const scope of timelineScopes) {
+    if (scope === 'current') {
+      wantsCurrentLookahead = true
+    } else if (scope === 'next' || options.queue <= 0) {
+      wantsNextLookahead = true
+    } else {
+      wantsQueueLookahead = true
+    }
+  }
+
+  if (wantsCurrentLookahead) {
+    addLookaheadTrack(state.queue[0])
+    if (options.transitions && state.transition?.status === 'upcoming') {
+      addLookaheadTrack(state.transition.to)
+    }
+  }
+  if (wantsNextLookahead) {
+    addLookaheadTrack(state.queue[0])
+    if (options.transitions && state.transition?.status === 'upcoming') {
+      addLookaheadTrack(state.transition.to)
+    }
+    addLookaheadTrack(state.queue[1])
+  }
+  if (wantsQueueLookahead) {
+    if (options.transitions && state.transition?.status === 'upcoming') {
+      addLookaheadTrack(state.transition.to)
+    }
+    const queueLimit = Math.min(state.queue.length, options.queue + QUEUE_PREFETCH_BUFFER)
+    let added = 0
+    for (let i = 0; i < queueLimit && added < QUEUE_PREFETCH_BUFFER; i++) {
+      if (addLookaheadTrack(state.queue[i])) {
+        added += 1
+      }
+    }
+  }
+
   return allowed
 }
 
@@ -1397,7 +1468,8 @@ const recomputeMetaDemand = () => {
     const metaOpts = sub?.options.meta
     if (!sub || !metaOpts) continue
 
-    const clientUnbinnedAllowedUris = collectUnbinnedAllowedUris(
+    const clientUnbinnedAllowedUris = collectUnbinnedDemandUris(
+      state,
       collectScopedItems(state, sub.options),
       sub.options
     )
@@ -1432,29 +1504,38 @@ const recomputeMetaDemand = () => {
         applyForClient(state.transition.to, rawField, 'high')
       }
 
-      // 2. `:next` / `:queue` / `:all` -> pre-warm `queue[0]` even when `client.options.queue === 0`
-      if (scope === 'next' || scope === 'queue' || scope === 'all') {
-        const nextHead =
-          state.queue[0] ??
-          (sub.options.transitions && state.transition?.status === 'upcoming'
-            ? state.transition.to
-            : undefined)
-        applyForClient(nextHead, rawField, 'high')
-      }
-
-      // 3. `:queue` / `:all` -> bounded to `client.options.queue` (+2 pre-queue buffer when `queue > 0`)
-      if ((scope === 'queue' || scope === 'all') && sub.options.queue > 0) {
-        const queueLimit = Math.min(state.queue.length, sub.options.queue + QUEUE_PREFETCH_BUFFER)
-        for (let i = 0; i < queueLimit; i++) {
-          applyForClient(state.queue[i], rawField, i === 0 ? 'high' : 'low')
+      // 2. Scope-specific immediate items + low-priority server-cache lookahead
+      if (scope === 'current') {
+        // Low-priority pre-warm next incoming track so track changes & transitions are instant
+        // with zero extra WS traffic.
+        applyForClient(state.queue[0], rawField, 'low')
+        if (sub.options.transitions && state.transition?.status === 'upcoming') {
+          applyForClient(state.transition.to, rawField, 'low')
         }
-      }
+      } else {
+        // `:next` / `:queue` / `:all` -> immediate next track(s) at high priority even when `queue === 0`
+        applyForClient(state.queue[0], rawField, 'high')
+        if (sub.options.transitions && state.transition?.status === 'upcoming') {
+          applyForClient(state.transition.to, rawField, 'high')
+        }
 
-      // 4. `:all` -> bounded to `client.options.previous`
-      if (scope === 'all' && sub.options.previous > 0) {
-        const prevLimit = Math.min(state.previous.length, sub.options.previous)
-        for (let i = 0; i < prevLimit; i++) {
-          applyForClient(state.previous[i], rawField, 'low')
+        if (scope === 'next' || sub.options.queue <= 0) {
+          // Low-priority pre-warm `queue[1]` so an "Up Next" display is instant on track change.
+          applyForClient(state.queue[1], rawField, 'low')
+        } else {
+          // `:queue` / `:all` with `queue > 0` -> bounded to `client.options.queue` (+2 pre-queue buffer)
+          const queueLimit = Math.min(state.queue.length, sub.options.queue + QUEUE_PREFETCH_BUFFER)
+          for (let i = 1; i < queueLimit; i++) {
+            applyForClient(state.queue[i], rawField, 'low')
+          }
+        }
+
+        // `:all` -> bounded to `client.options.previous`
+        if (scope === 'all' && sub.options.previous > 0) {
+          const prevLimit = Math.min(state.previous.length, sub.options.previous)
+          for (let i = 0; i < prevLimit; i++) {
+            applyForClient(state.previous[i], rawField, 'low')
+          }
         }
       }
     }
@@ -1661,6 +1742,10 @@ const broadcastMetaUpdate = () => {
 
     try {
       if (subscription.disablePatches || !prevMeta) {
+        if (prevMeta && !diffWireMeta(prevMeta, nextMeta)) {
+          subscription.lastMetaSnapshot = nextMeta
+          continue
+        }
         const fullKey = subscription.options.projectionKey
         let payload = fullPayloadByKey.get(fullKey)
         if (payload === undefined) {

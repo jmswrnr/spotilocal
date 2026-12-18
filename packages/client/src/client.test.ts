@@ -36,6 +36,7 @@ import {
   type SpotilocalCurrentPlayable,
   type SpotilocalQueuedItem,
   type SpotilocalState,
+  type SpotilocalWaveformPoolMode,
   type SpotilocalWebSocketConstructor,
   type SpotilocalWebSocketLike
 } from './index'
@@ -2639,5 +2640,142 @@ describe('v3 client features, metadata decoding, and helpers', () => {
     expect(mismatchedPooled?.durationMs).toBe(120)
     expect(mismatchedPooled?.sampleWindowSizeMs).toBe(40)
     expect([...(mismatchedPooled?.peaks ?? [])]).toEqual([20, 40, 60])
+  })
+
+  it('supports max, mean, and rms pooling modes in downsampleWaveform across exact, non-divisible, and boundary inputs', () => {
+    const wf = {
+      sampleRate: 44100,
+      sampleWindowSizeMs: 20,
+      sampleCount: 4,
+      durationMs: 80,
+      // Bin 0: samples [0, 1]; Bin 1: samples [2, 3]
+      // Sample 0: low-heavy (200, 0, 0 -> peak 200)
+      // Sample 1: high-heavy (0, 0, 200 -> peak 200)
+      // Sample 2: quiet (0, 60, 0 -> peak 60)
+      // Sample 3: full-scale (255, 255, 255 -> peak 255)
+      peaks: new Uint8Array([200, 200, 60, 255]),
+      lows: new Uint8Array([200, 0, 0, 255]),
+      mids: new Uint8Array([0, 0, 60, 255]),
+      highs: new Uint8Array([0, 200, 0, 255])
+    }
+
+    const modes: SpotilocalWaveformPoolMode[] = ['max', 'mean', 'rms']
+    expect(modes).toHaveLength(3)
+
+    // Default and explicit 'max' match identically
+    const dsDefault = downsampleWaveform(wf, 2)!
+    const dsMax = downsampleWaveform(wf, 2, 'max')!
+    expect(dsMax.sampleWindowSizeMs).toBe(40)
+    expect([...dsMax.peaks]).toEqual([200, 255])
+    expect([...dsMax.lows]).toEqual([200, 255])
+    expect([...dsMax.mids]).toEqual([0, 255])
+    expect([...dsMax.highs]).toEqual([200, 255])
+    expect([...dsDefault.peaks]).toEqual([...dsMax.peaks])
+    expect([...dsDefault.lows]).toEqual([...dsMax.lows])
+
+    // 'mean' preserves band energy ratios instead of saturating both bands to 200
+    const dsMean = downsampleWaveform(wf, 2, 'mean')!
+    expect(dsMean.sampleCount).toBe(2)
+    expect(dsMean.sampleWindowSizeMs).toBe(40)
+    expect([...dsMean.peaks]).toEqual([200, Math.round((60 + 255) / 2)]) // [200, 158]
+    expect([...dsMean.lows]).toEqual([100, Math.round(255 / 2)]) // [100, 128]
+    expect([...dsMean.mids]).toEqual([0, Math.round((60 + 255) / 2)]) // [0, 158]
+    expect([...dsMean.highs]).toEqual([100, Math.round(255 / 2)]) // [100, 128]
+
+    // 'rms' computes Math.round(Math.sqrt(sum(v^2) / count))
+    const dsRms = downsampleWaveform(wf, 2, 'rms')!
+    expect(dsRms.sampleCount).toBe(2)
+    expect(dsRms.sampleWindowSizeMs).toBe(40)
+    expect([...dsRms.peaks]).toEqual([
+      200,
+      Math.round(Math.sqrt((60 * 60 + 255 * 255) / 2)) // 185
+    ])
+    expect([...dsRms.lows]).toEqual([
+      Math.round(Math.sqrt((200 * 200) / 2)), // 141
+      Math.round(Math.sqrt((255 * 255) / 2)) // 180
+    ])
+    expect([...dsRms.mids]).toEqual([0, Math.round(Math.sqrt((60 * 60 + 255 * 255) / 2))])
+    expect([...dsRms.highs]).toEqual([
+      Math.round(Math.sqrt((200 * 200) / 2)),
+      Math.round(Math.sqrt((255 * 255) / 2))
+    ])
+
+    // Boundary values: all-zero and all-255 stay exact in every mode (no 256 overflow)
+    const extremes = {
+      sampleRate: 44100,
+      sampleWindowSizeMs: 20,
+      sampleCount: 4,
+      durationMs: 80,
+      peaks: new Uint8Array([0, 0, 255, 255]),
+      lows: new Uint8Array([0, 0, 255, 255]),
+      mids: new Uint8Array([0, 0, 255, 255]),
+      highs: new Uint8Array([0, 0, 255, 255])
+    }
+    for (const mode of modes) {
+      const pooled = downsampleWaveform(extremes, 2, mode)!
+      expect([...pooled.peaks]).toEqual([0, 255])
+      expect([...pooled.lows]).toEqual([0, 255])
+    }
+
+    // Non-divisible bin count (5 -> 2: bin 0 = [0, 1], bin 1 = [2, 3, 4])
+    const oddWf = {
+      sampleRate: 44100,
+      sampleWindowSizeMs: 20,
+      sampleCount: 5,
+      durationMs: 100,
+      peaks: new Uint8Array([10, 30, 60, 90, 120]),
+      lows: new Uint8Array([10, 30, 60, 90, 120]),
+      mids: new Uint8Array([0, 0, 0, 0, 0]),
+      highs: new Uint8Array([0, 0, 0, 0, 0])
+    }
+    expect([...downsampleWaveform(oddWf, 2, 'mean')!.peaks]).toEqual([20, 90])
+    expect([...downsampleWaveform(oddWf, 2, 'rms')!.peaks]).toEqual([
+      Math.round(Math.sqrt((100 + 900) / 2)), // 22
+      Math.round(Math.sqrt((3600 + 8100 + 14400) / 3)) // 93
+    ])
+
+    // Short track (bins >= sampleCount) returns original reference for all modes, including MAX_SAFE_INTEGER and fractional bins
+    expect(downsampleWaveform(wf, 4, 'mean')).toBe(wf)
+    expect(downsampleWaveform(wf, 10, 'rms')).toBe(wf)
+    expect(downsampleWaveform(wf, 4.9, 'mean')).toBe(wf)
+    expect(downsampleWaveform(wf, Number.MAX_SAFE_INTEGER, 'rms')).toBe(wf)
+
+    // Fractional bins < sampleCount floors cleanly to Math.floor(bins)
+    const fracMean = downsampleWaveform(wf, 2.9, 'mean')!
+    expect(fracMean.sampleCount).toBe(2)
+    expect(fracMean.sampleWindowSizeMs).toBe(40)
+    expect([...fracMean.peaks]).toEqual([...dsMean.peaks])
+
+    // durationMs === 0 fallback works identically under 'mean' and 'rms'
+    const zeroDurMean = downsampleWaveform({ ...wf, durationMs: 0 }, 2, 'mean')!
+    expect(zeroDurMean.durationMs).toBe(80)
+    expect(zeroDurMean.sampleWindowSizeMs).toBe(40)
+    expect([...zeroDurMean.peaks]).toEqual([...dsMean.peaks])
+    const zeroDurRms = downsampleWaveform({ ...wf, durationMs: 0 }, 2, 'rms')!
+    expect(zeroDurRms.durationMs).toBe(80)
+    expect(zeroDurRms.sampleWindowSizeMs).toBe(40)
+    expect([...zeroDurRms.peaks]).toEqual([...dsRms.peaks])
+
+    // Short track with invalid sampleWindowSizeMs (<= 0 / NaN) and valid durationMs repairs sampleWindowSizeMs
+    const repairedShort = downsampleWaveform({ ...wf, sampleWindowSizeMs: 0 }, 10, 'mean')!
+    expect(repairedShort).not.toBe(wf)
+    expect(repairedShort.sampleWindowSizeMs).toBe(20)
+    expect(repairedShort.durationMs).toBe(80)
+    expect(sampleWaveformAt(repairedShort, 0)?.peak).toBeCloseTo(200 / 255)
+
+    // Invariant: peaks[b] >= Math.max(lows[b], mids[b], highs[b]) across every pooling mode
+    for (const mode of modes) {
+      const pooled = downsampleWaveform(wf, 2, mode)!
+      for (let b = 0; b < pooled.sampleCount; b++) {
+        expect(pooled.peaks[b]).toBeGreaterThanOrEqual(
+          Math.max(pooled.lows[b], pooled.mids[b], pooled.highs[b])
+        )
+      }
+    }
+
+    // Unknown runtime mode falls back safely to 'max'
+    const fallback = downsampleWaveform(wf, 2, 'invalid' as unknown as SpotilocalWaveformPoolMode)!
+    expect([...fallback.peaks]).toEqual([...dsMax.peaks])
+    expect([...fallback.lows]).toEqual([...dsMax.lows])
   })
 })

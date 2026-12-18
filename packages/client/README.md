@@ -118,7 +118,7 @@ Opted-in metadata is stored in four URI-keyed buckets on `state.meta`: `tracks` 
 | `stats`      | Active           | `getTrackMeta(state, itemOrUri?)?.stats`                                                                      | `SpotilocalTrackStatsMeta` (tracks): `playCount` (total stream count).                                                                                                                                                                                                                                                  |
 | `genres`     | Active           | `getTrackMeta(state, itemOrUri?)?.genres`                                                                     | `SpotilocalTrackGenre[]` (tracks, sorted by `weight` desc): `{ id, name, weight, uri }` (`uri` is an optional `spotify:concept:...` URI, or `null`).                                                                                                                                                                    |
 | `catalog`    | Active           | `getTrackMeta(state, itemOrUri?)?.catalog`                                                                    | `SpotilocalTrackCatalogMeta` (tracks): `isrc`, `label`, `releaseDate`, `releaseDatePrecision` (`'year'` / `'month'` / `'day'`), `popularity` (`0..100`), `discNumber`, `trackNumber`, `durationMs`, `languages` (`string[]`), and `canonicalUri`.                                                                       |
-| `waveform`   | Active           | `getTrackMeta(state, itemOrUri?)?.waveform` + `sampleWaveformAt` / `getWaveformWindow` / `downsampleWaveform` | `SpotilocalWaveform` (tracks): 3-band energy timeline with `peaks`, `lows`, `mids`, `highs` (`Uint8Array`, raw `0..255`), `sampleRate`, `sampleWindowSizeMs` (ms per sample), `sampleCount`, and `durationMs`. Downsampled by `waveformBins`.                                                                           |
+| `waveform`   | Active           | `getTrackMeta(state, itemOrUri?)?.waveform` + `sampleWaveformAt` / `getWaveformWindow` / `downsampleWaveform` | `SpotilocalWaveform` (tracks): 3-band energy timeline with `peaks`, `lows`, `mids`, `highs` (`Uint8Array`, raw `0..255`), `sampleRate`, `sampleWindowSizeMs` (ms per sample), `sampleCount`, and `durationMs`. Downsampled by `waveformBins`. See [Working with waveforms](#working-with-waveforms).                    |
 | `beats`      | Active           | `getTrackMeta(state, itemOrUri?)?.beats` + `getBeatStateAt` / `createBeatTracker`                             | `SpotilocalBeats` (tracks): beat grid with `beatsPerBar`, `count`, `timesMs` (`Float32Array`), `beatInBar` (`Uint8Array`, 1-based; `1` = downbeat), and `barIndices` (`Uint16Array`, 0-based).                                                                                                                          |
 | `vocals`     | Active           | `getTrackMeta(state, itemOrUri?)?.vocals` + `sampleVocalsAt`                                                  | `SpotilocalVocals` (tracks): vocal activity timeline with `activity` (`Uint8Array`, raw `0..100`), `peak` (`0..100`), `sampleRate`, `sampleWindowSizeMs` (ms per sample), `sampleCount`, and `durationMs`. Also downsampled by `waveformBins`.                                                                          |
 | `lyrics`     | Passive only     | `getTrackMeta(state, itemOrUri?)?.lyrics` + `getLyricLineAt`                                                  | `SpotilocalLyrics` (tracks): `syncType` (`'line'` / `'unsynced'`), `language`, `isRtl`, `provider`, `isCapped` (`lines` is `[]` when capped), and `lines` (`{ startTimeMs, words }[]`). Never actively fetched.                                                                                                         |
@@ -151,15 +151,16 @@ createSpotilocalClient({
 
 Raw WebSocket / `/api/state` URLs use the same comma-separated syntax (e.g. `?queue=5&meta=colors:queue,waveform:next,lyrics&waveformBins=240`, or `?meta=all:next` for all fields at `'next'` scope).
 
-| Scope       | Items included                                                                                 | Notes                                                                                    |
-| ----------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `'current'` | `state.current` + both decks (`transition.from` and `transition.to`) during active transitions | Default when no scope is specified (and used by `meta: true`).                           |
-| `'next'`    | `'current'` + the next upcoming item (`queue[0]` or upcoming `transition.to`)                  | Pre-warms the next track even when `queue` is `0`, so metadata is ready on track change. |
-| `'queue'`   | `'next'` + visible items in `state.queue`                                                      | Pair with `queue: N` (`1..20`) to include queued items beyond `queue[0]`.                |
-| `'all'`     | `'queue'` + visible items in `state.previous`                                                  | Pair with `previous: N` (`1..20`) to include session recents.                            |
+| Scope       | Items sent to client                                                                           | Live WS server-cache lookahead                                                                                                                                                          |
+| ----------- | ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `'current'` | `state.current` + both decks (`transition.from` and `transition.to`) during active transitions | Default (and used by `meta: true`). Pre-warms `queue[0]` (and distinct upcoming `transition.to`) at low priority so track changes & transitions are instant with zero extra WS traffic. |
+| `'next'`    | `'current'` + immediate next item (`queue[0]` and distinct upcoming `transition.to`)           | Fetches `queue[0]` at high priority even when `queue` is `0`, and pre-warms `queue[1]` at low priority so an "Up Next" display is instant on track change.                              |
+| `'queue'`   | `'next'` + visible items in `state.queue`                                                      | Pair with `queue: N` (`1..20`). Pre-warms `+2` lookahead tracks past the visible queue (or past the 5-track unbinned cap) at low priority.                                              |
+| `'all'`     | `'queue'` + visible items in `state.previous`                                                  | Pair with `previous: N` (`1..20`) to include session recents; uses the same forward lookahead as `'queue'` (or `'next'` when `queue` is `0`).                                           |
 
+- **Server-side lookahead vs one-shot HTTP:** On live WebSockets, Spotilocal automatically pre-warms upcoming tracks in its server cache according to your scope (so plain `meta: ['waveform']` is already warm when the next song or transition starts without extra WebSocket traffic). One-shot `GET /api/state?meta=...` requests fetch only the requested scope with no background lookahead.
 - **`context` & item support:** `context` always targets the active `state.context` regardless of scope suffix, supporting playlists (including legacy `spotify:user:...:playlist:...` URIs), albums, artists, shows, audiobooks, stations, genres (`spotify:genre:...`), and playlist-backed DJ. Personal/virtual contexts (`liked_songs`, `your_episodes`, `local_files`, `search`, `collection`), single-item contexts (`track`, `episode`), `unknown`, and non-standard `spotify:section:...` / `spotify:dj:...` URIs resolve to `null` when active fetching is on (or are omitted when off). `colors` and `widescreen` also work on podcast episodes and audiobook chapters; all other track fields, `album`, and `artist` are track-only. Local files (`isLocal: true`) and ads are always skipped.
-- **Timeline sizing (`waveformBins`) & caps:** Pass `waveformBins` (`1..4096`) to max-pool both `waveform` and `vocals` on the server — ideal for compact full-track scrubber bars (e.g. `120`–`400` bins) or multi-track queues. Omit `waveformBins` if you want high-resolution real-time sampling (`sampleWaveformAt`, `sampleVocalsAt`) or scrolling waveforms (`getWaveformWindow`) — you can still derive an overview bar client-side with `downsampleWaveform(waveform, 240)`. Without `waveformBins`, full-resolution `waveform` and `vocals` are capped to the top 5 prioritized tracks (`current`, active transition decks, `next`, then `queue` / `previous`). On `/api/state` and `?patches=false` WebSockets, timeline scopes (`waveform`, `beats`, `vocals`) `'queue'` and `'all'` are capped to `'next'`.
+- **Timeline sizing (`waveformBins`) & caps:** Pass `waveformBins` (`1..4096`) to max-pool both `waveform` and `vocals` on the server — ideal for compact full-track scrubber bars (e.g. `120`–`400` bins) or multi-track queues. Omit `waveformBins` if you want high-resolution real-time sampling (`sampleWaveformAt`, `sampleVocalsAt`), scrolling waveforms (`getWaveformWindow`), or client-side `'mean'` / `'rms'` pooling (`downsampleWaveform(waveform, 240, 'mean')`). Without `waveformBins`, full-resolution `waveform` and `vocals` sent over WebSocket are capped to the top 5 prioritized tracks (`current`, active transition decks, `next`, then `queue` / `previous`), while the server still pre-warms lookahead tracks in cache. On `/api/state` and `?patches=false` WebSockets, timeline scopes (`waveform`, `beats`, `vocals`) `'queue'` and `'all'` are capped to `'next'`. See [Working with waveforms](#working-with-waveforms) for a full guide.
 - **Async arrival (`undefined` vs `null`) & reference stability:** Playback state emits immediately; newly fetched metadata streams in over WebSocket via lossless `metaPatch` updates while preserving `===` references for untouched buckets and fields (keeping memoized views and `createBeatTracker()` stable across playback patches). Inside `state.meta`, an omitted (`undefined`) field means not yet cached (or active fetching is off), while `null` means confirmed unavailable. `getTrackMeta(state)?.audio` preserves `undefined` vs `null` directly (even before any field on that track arrives, since `null?.audio` is `undefined`); `getCanvasMeta`, `getAlbumMeta`, `getArtistMeta`, and `getContextMeta` return `null` in both cases (check `state.meta?.albums[uri]`, etc. directly if you need to distinguish pending vs unavailable). Cold `fetchSpotilocalState({ meta: ... })` calls wait briefly (up to `1.5s`) when active fetching is enabled so one-shot callers receive fresh data.
 - **Auto-decoded TypedArrays:** Over raw JSON, `waveform`, `beats`, and `vocals` arrays are Base64-encoded (little-endian for `Float32Array` / `Uint16Array`). `createSpotilocalClient`, `parseSpotilocalMessage`, and `fetchSpotilocalState` decode them automatically into native TypedArray views; call `parseSpotilocalMessage` for custom WebSockets or `decodeSpotilocalMeta` if you parse `/api/state` manually.
 
@@ -225,6 +226,305 @@ client.onFrame((frame, state) => {
 
 client.connect()
 ```
+
+## Working with waveforms
+
+Requires **Allow fetching extra metadata** in Spotilocal Preferences and `?meta=waveform` (or `meta: ['waveform']`). Plain `'current'` scope already includes both decks during active Mix/Crossfade transitions and pre-warms `queue[0]` on the server so track changes are instant.
+
+### What's inside `SpotilocalWaveform`
+
+```ts
+type SpotilocalWaveform = {
+  sampleRate: number // source audio sample rate (typically 44100 Hz; informational only)
+  sampleWindowSizeMs: number // ms per sample bin (typically 20 ms = 50 Hz unbinned, or durationMs / sampleCount)
+  sampleCount: number // ~9,000 for a 3-min track at 20 ms/sample, or <= waveformBins when binned
+  durationMs: number // full uncropped track duration covered by this waveform (sampleCount * sampleWindowSizeMs)
+  peaks: Uint8Array // 0..255 unsigned overall peak magnitude (read-only)
+  lows: Uint8Array // 0..255 unsigned low-frequency (bass) magnitude (read-only)
+  mids: Uint8Array // 0..255 unsigned mid-frequency (vocals/body) magnitude (read-only)
+  highs: Uint8Array // 0..255 unsigned high-frequency (treble/hi-hats) magnitude (read-only)
+}
+```
+
+Four things that commonly trip people up:
+
+1. **Unsigned magnitudes (`0..255`), not signed PCM (`-1..1`):** Every byte is a non-negative energy magnitude. To draw a symmetric bar or ribbon waveform, mirror each height above and below a centerline (`centerY ± halfHeight`). Treat all four `Uint8Array` arrays as **read-only** — they are shared across state snapshots and zero-copy `getWaveformWindow` views.
+2. **Use `sampleWindowSizeMs`, not `sampleRate`:** `sampleRate` is the original audio rate (`44100`). Each array entry covers `sampleWindowSizeMs` milliseconds (`[i * sampleWindowSizeMs, (i + 1) * sampleWindowSizeMs)`), so timestamp `t` maps to `Math.floor(t / waveform.sampleWindowSizeMs)`.
+3. **Never use `frame.progress` (or `fromProgress` / `toProgress`) on a waveform:** During Crossfade and Spotify Mix transitions, Spotify crops `state.durationMs` / `frame.durationMs` (for example, 5 seconds shorter during a 5 s crossfade), while `waveform.durationMs` always covers the **full uncropped track**. Always position playheads against `waveform.durationMs`:
+   ```ts
+   const wfDurationMs = waveform.durationMs || frame.durationMs
+   const wfProgress = wfDurationMs > 0 ? Math.min(1, Math.max(0, positionMs / wfDurationMs)) : 0
+   ```
+4. **Not normalized to `255` per track (optional per-track peak normalization):** Real Spotify waveforms keep headroom — observed tracks often peak well below `200` (e.g. `peaks` max ~`194`, mean ~`65`, with `lows` strongest on ~75% of samples and `mids` / `highs` notably lower). Divide by `255` if you want quiet tracks to look quieter than loud ones, or compute a per-track `maxPeak` once per `waveform` reference when you want every track to fill full height:
+   ```ts
+   function getPeakScale(wf: SpotilocalWaveform, minFloor = 64): number {
+     let maxPeak = minFloor // floor prevents near-silent intros/tracks from blowing up noise
+     for (let i = 0; i < wf.sampleCount; i++) {
+       if (wf.peaks[i] > maxPeak) maxPeak = wf.peaks[i]
+     }
+     return 1 / maxPeak
+   }
+   ```
+
+### `peaks` vs `lows` / `mids` / `highs`
+
+On raw and max-pooled waveforms, **`peaks[i] === Math.max(lows[i], mids[i], highs[i])`**. `peaks` is not a 4th independent frequency band — it is the precomputed outer envelope across the three bands. (With client-side `downsampleWaveform(wf, bins, 'mean' | 'rms')`, `peaks` is pooled independently from the raw `peaks` envelope, so `peaks[b] >= Math.max(lows[b], mids[b], highs[b])`.)
+
+You do **not** need to draw `peaks` alongside `lows` / `mids` / `highs`. Pick the style that matches your UI:
+
+| Visual style                                          | Channels to read                                 | Rendering tips                                                                                                                                                                                                                                                                                                                                |
+| ----------------------------------------------------- | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Monochrome / single-color** (SoundCloud / scrubber) | `peaks` only                                     | Simplest and fastest — ignore `lows`/`mids`/`highs`.                                                                                                                                                                                                                                                                                          |
+| **Overlaid 3-band** (DJ / Rekordbox 3-band)           | `lows`, `mids`, `highs` (skip `peaks`)           | Paint **back-to-front: `lows` → `mids` → `highs`** using a shared `peakScale` across all three bands (don't normalize each band independently, or `mids`/`highs` will overpower `lows`). `lows` dominates ~75% of samples, so drawing `highs` last keeps crisp treble transients visible on top of bass.                                      |
+| **RGB frequency-colored** (Pioneer / Serato RGB)      | `peaks` (height) + `lows`/`mids`/`highs` (color) | Use `peaks[i]` for bar height and blend `(lows, mids, highs)` into R/G/B (or a custom 3-stop palette). **Use `'mean'` or `'rms'` pooling** from full-res (`downsampleWaveform(wf, bins, 'mean')`) — heavy max-pooling lets peaks from different instants in the same bin saturate all three channels and desaturate colors toward white/gray. |
+| **Stacked 3-band**                                    | `lows`, `mids`, `highs` (skip `peaks`)           | Stack `lows + mids + highs` vertically (scaled by `max(lows[i] + mids[i] + highs[i])` or `255 * 3`) to show relative spectral weight per bar.                                                                                                                                                                                                 |
+
+### Pattern 1: Full-track overview scrubber (SVG single-`<path>` + React ref pattern)
+
+If you only need a full-track overview bar, pass a fixed `waveformBins` (e.g. `200`) so the server sends ~1.2 KB instead of ~48 KB for a 3-minute track (or 150+ KB on 10-minute tracks). Build **one SVG `<path>`** per layer (never one `<rect>` per sample) and divide by `Math.max(1, wf.sampleCount)` so short tracks with fewer samples than `waveformBins` still fill the full width:
+
+```ts
+import type { SpotilocalWaveform } from '@spotilocal/client'
+
+/** Build a single mirrored SVG path (`0..width` × `0..height`) from `waveform.peaks`. */
+function buildWaveformPath(wf: SpotilocalWaveform, width: number, height: number): string {
+  const count = Math.max(1, wf.sampleCount)
+  const step = width / count
+  const barWidth = Math.max(1, step * 0.72)
+  const midY = height / 2
+  const scale = getPeakScale(wf)
+  const parts: string[] = []
+
+  for (let i = 0; i < wf.sampleCount; i++) {
+    const h = Math.max(1, wf.peaks[i] * scale * midY)
+    const x = (i * step + (step - barWidth) / 2).toFixed(2)
+    const top = (midY - h).toFixed(2)
+    const barH = (h * 2).toFixed(2)
+    parts.push(`M${x} ${top}h${barWidth.toFixed(2)}v${barH}h-${barWidth.toFixed(2)}Z`)
+  }
+  return parts.join('')
+}
+```
+
+In React, memoize the path on **`waveform` identity** (Spotilocal preserves `===` across playback patches) and update only the `<clipPath>` rect via a ref at 60fps — zero 60fps React re-renders:
+
+```tsx
+import { useEffect, useId, useMemo, useRef } from 'react'
+import type { SpotilocalClient, SpotilocalWaveform } from '@spotilocal/client'
+
+const WIDTH = 360
+const HEIGHT = 40
+
+export function WaveformScrubber({
+  client,
+  waveform,
+  accent = '#1ed760'
+}: {
+  client: SpotilocalClient
+  waveform: SpotilocalWaveform | null | undefined
+  accent?: string
+}) {
+  const clipId = useId()
+  const clipRectRef = useRef<SVGRectElement>(null)
+  const fallbackFillRef = useRef<HTMLDivElement>(null)
+
+  const pathD = useMemo(
+    () => (waveform ? buildWaveformPath(waveform, WIDTH, HEIGHT) : ''),
+    [waveform]
+  )
+
+  useEffect(() => {
+    return client.onFrame((frame) => {
+      if (waveform && clipRectRef.current) {
+        const wfDurationMs = waveform.durationMs || frame.durationMs
+        const wfProgress =
+          wfDurationMs > 0 ? Math.min(1, Math.max(0, frame.positionMs / wfDurationMs)) : 0
+        clipRectRef.current.setAttribute('width', String(wfProgress * WIDTH))
+      } else if (fallbackFillRef.current) {
+        fallbackFillRef.current.style.transform = `scaleX(${frame.progress})`
+      }
+    })
+  }, [client, waveform])
+
+  // Graceful fallback when unavailable (`undefined`: loading, setting off, podcasts/local files; `null`: track has no waveform)
+  if (!waveform) {
+    return (
+      <div style={{ width: WIDTH, height: 4, background: 'rgba(255,255,255,0.16)' }}>
+        <div
+          ref={fallbackFillRef}
+          style={{
+            height: '100%',
+            background: accent,
+            transformOrigin: 'left center',
+            transform: 'scaleX(0)'
+          }}
+        />
+      </div>
+    )
+  }
+
+  return (
+    <svg width={WIDTH} height={HEIGHT} viewBox={`0 0 ${WIDTH} ${HEIGHT}`}>
+      <defs>
+        <clipPath id={clipId}>
+          <rect ref={clipRectRef} x={0} y={0} width={0} height={HEIGHT} />
+        </clipPath>
+      </defs>
+      <path d={pathD} fill="rgba(255,255,255,0.24)" />
+      <path d={pathD} fill={accent} clipPath={`url(#${clipId})`} />
+    </svg>
+  )
+}
+```
+
+### Pattern 2: 60fps scrolling 3-band waveform (Canvas 2D + `getWaveformWindow` + optional `beats`)
+
+Omit `waveformBins` so you get full-resolution (~50 Hz) waveforms. `getWaveformWindow` returns zero-copy `Uint8Array.subarray` views in raw **`0..255`**. Always position each sample from its timestamp (`startTimeMs + i * sampleWindowSizeMs`) rather than `i / win.sampleCount` so scrolling is sub-sample smooth and lead-in/outro empty space renders accurately:
+
+```ts
+import {
+  createSpotilocalClient,
+  getTrackMeta,
+  getWaveformWindow,
+  type SpotilocalBeats,
+  type SpotilocalWaveform
+} from '@spotilocal/client'
+
+const WINDOW_MS = 8_000 // 8 seconds visible across canvas
+const PLAYHEAD_ANCHOR = 0.5 // 0.5 = centered; use e.g. 0.25 for an off-center DJ cue view
+
+function drawScrollingWaveform(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  waveform: SpotilocalWaveform,
+  beats: SpotilocalBeats | null | undefined,
+  positionMs: number,
+  peakScale: number
+) {
+  ctx.clearRect(0, 0, width, height)
+
+  // Shift centerMs for off-center DJ anchor (`anchor === 0.5` reduces to `centerMs = positionMs`)
+  const centerMs = positionMs + (0.5 - PLAYHEAD_ANCHOR) * WINDOW_MS
+  const win = getWaveformWindow(waveform, centerMs, WINDOW_MS)
+  if (!win) return
+
+  // Optional beat & downbeat gridlines inside the same [windowStartMs, windowEndMs] span
+  if (beats) {
+    for (let b = 0; b < beats.count; b++) {
+      const t = beats.timesMs[b]
+      if (t < win.windowStartMs) continue
+      if (t > win.windowEndMs) break
+      const x = ((t - win.windowStartMs) / WINDOW_MS) * width
+      const isDownbeat = beats.beatInBar[b] === 1
+      ctx.fillStyle = isDownbeat ? 'rgba(255,255,255,0.34)' : 'rgba(255,255,255,0.12)'
+      ctx.fillRect(x, 0, isDownbeat ? 1.5 : 1, height)
+    }
+  }
+
+  // Paint overlaid 3-band continuous mirrored polygons back-to-front: lows -> mids -> highs
+  const midY = height / 2
+  const maxHalfH = midY - 2
+  const step = win.sampleWindowSizeMs
+  const xLeft = ((win.startTimeMs - win.windowStartMs) / WINDOW_MS) * width
+  const xRight =
+    ((win.startTimeMs + win.sampleCount * step - win.windowStartMs) / WINDOW_MS) * width
+  const layers: Array<[Uint8Array, Uint8Array, string]> = [
+    [waveform.lows, win.lows, '#2653ff'],
+    [waveform.mids, win.mids, '#b86f28'],
+    [waveform.highs, win.highs, '#fff1d6']
+  ]
+
+  if (win.sampleCount > 0) {
+    for (const [srcBand, band, color] of layers) {
+      const totalSamples = Math.min(waveform.sampleCount, srcBand.length)
+      // Anchor outer edges to the midpoint with adjacent samples mid-track to avoid viewport pinching
+      const hLeft =
+        win.startIndex > 0
+          ? 0.5 * (srcBand[win.startIndex - 1] + band[0]) * peakScale * maxHalfH
+          : 0
+      const hRight =
+        win.endIndex < totalSamples
+          ? 0.5 * (band[win.sampleCount - 1] + srcBand[win.endIndex]) * peakScale * maxHalfH
+          : 0
+
+      ctx.fillStyle = color
+      ctx.beginPath()
+      ctx.moveTo(xLeft, midY - hLeft)
+      for (let i = 0; i < win.sampleCount; i++) {
+        const x = ((win.startTimeMs + (i + 0.5) * step - win.windowStartMs) / WINDOW_MS) * width
+        ctx.lineTo(x, midY - band[i] * peakScale * maxHalfH)
+      }
+      ctx.lineTo(xRight, midY - hRight)
+      ctx.lineTo(xRight, midY + hRight)
+      for (let i = win.sampleCount - 1; i >= 0; i--) {
+        const x = ((win.startTimeMs + (i + 0.5) * step - win.windowStartMs) / WINDOW_MS) * width
+        ctx.lineTo(x, midY + band[i] * peakScale * maxHalfH)
+      }
+      ctx.lineTo(xLeft, midY + hLeft)
+      ctx.closePath()
+      ctx.fill()
+    }
+  }
+
+  // Playhead line at PLAYHEAD_ANCHOR
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(PLAYHEAD_ANCHOR * width - 1, 0, 2, height)
+}
+
+const client = createSpotilocalClient({ meta: ['waveform', 'beats'] })
+let cachedWf: SpotilocalWaveform | null = null
+let cachedScale = 1 / 255
+
+// Resize canvas for `devicePixelRatio` on mount / ResizeObserver, NOT inside `onFrame`.
+client.onFrame((frame, state) => {
+  const meta = getTrackMeta(state, frame.item)
+  const wf = meta?.waveform
+  if (!wf) {
+    ctx.clearRect(0, 0, cssWidth, cssHeight)
+    return
+  }
+  if (wf !== cachedWf) {
+    cachedWf = wf
+    cachedScale = getPeakScale(wf)
+  }
+  drawScrollingWaveform(ctx, cssWidth, cssHeight, wf, meta?.beats, frame.positionMs, cachedScale)
+})
+
+client.connect()
+```
+
+### Pattern 3: Real-time reactive levels (`sampleWaveformAt`) & dual-deck Mix waveforms
+
+- **Live reactive meters / glow / LEDs:** `sampleWaveformAt(waveform, positionMs)` performs a clamped floor lookup and divides by `255` for you, returning `{ peak, low, mid, high, index }` in `[0, 1]` (or `null` when unavailable):
+  ```ts
+  const sample = sampleWaveformAt(meta?.waveform, frame.positionMs)
+  if (sample) {
+    glowEl.style.opacity = String(0.25 + sample.low * 0.75) // bass-reactive glow
+  }
+  ```
+- **Dual-deck Mix / Crossfade waveforms:** `'current'` scope already includes both `transition.from` and `transition.to` during an active transition. Look up each deck's waveform separately and drive each with its own millisecond timestamp (`fromPositionMs` / `toPositionMs` — **not** `fromProgress` / `toProgress`). Combine with `evaluateCurve` (see [`examples/mix-dual-deck.ts`](https://github.com/jmswrnr/spotilocal/blob/main/examples/mix-dual-deck.ts)) if you also want to modulate band heights by live Mix volume/EQ curves:
+  ```ts
+  if (frame.transition) {
+    const wfFrom = getTrackMeta(state, frame.transition.from)?.waveform
+    const wfTo = getTrackMeta(state, frame.transition.to)?.waveform
+    if (wfFrom) renderDeck('A', wfFrom, frame.transition.fromPositionMs)
+    if (wfTo) renderDeck('B', wfTo, frame.transition.toPositionMs)
+  }
+  ```
+
+### Performance & rendering best practices
+
+- **Choose `waveformBins` vs client-side `downsampleWaveform`:**
+  - Only drawing a compact overview scrubber (or waveforms for a queue)? Set `waveformBins: 240` — Spotilocal max-pools on the server and cuts payload size ~35× on a 3-minute track (~1.4 KB vs ~48 KB, and 100×+ on long 10-minute tracks).
+  - Drawing a scrolling waveform (`getWaveformWindow`), live reactive levels (`sampleWaveformAt`), or RGB-colored bars needing `'mean'` / `'rms'` pooling? Omit `waveformBins` to receive full resolution (~50 Hz), and derive any overview scrubber client-side with `downsampleWaveform(wf, 240, 'mean')` (memoized on `wf` identity).
+- **Use fixed `waveformBins` values (never live `ResizeObserver` pixel widths):** The server caches up to **4** binned variants per track (`MAX_BINNED_VARIANTS_PER_ENTRY = 4`) before evicting older bin counts and recomputing. Pick a constant like `120`, `240`, or `320` and scale it smoothly in SVG/Canvas.
+- **`waveformBins` also bins `vocals`:** On the same connection, `waveformBins` downsamples both `waveform` and `vocals`. If you need full-resolution `vocals` alongside a compact waveform overview, omit `waveformBins` and call `downsampleWaveform` client-side.
+- **5-track unbinned cap:** Without `waveformBins`, full-resolution `waveform` and `vocals` over WebSocket are capped to the top **5** prioritized tracks (even if `queue: 10`). Pass `waveformBins` whenever you render waveforms for a longer visible queue.
+- **Memoize on `waveform` object identity:** Spotilocal keeps `waveform` `===` identical across position/playback patches. Cache SVG paths, downsampled waveforms, and per-track peak scales keyed on `waveform` so nothing recomputes at 60fps.
+- **SVG: 1 `<path>` per band, never 1 `<rect>` per sample:** Thousands of SVG DOM elements stall OBS Browser Source compositing; a single `<path>` per band keeps DOM cost constant.
+- **OBS transparent Browser Sources (`isolation: isolate`):** If you use `mix-blend-mode` on waveform overlays over a transparent OBS background, put `isolation: isolate` on the card container so blend modes composite against the card rather than punching through the transparent backdrop.
+- **Always handle `undefined` and `null` gracefully:** `meta?.waveform` is `undefined` while loading, when **Allow fetching extra metadata** is disabled, or on non-track/local items (podcasts, audiobook chapters, local files), and `null` only when Spotify confirms no waveform is available for a track. Fall back cleanly to a plain `frame.progress` bar (and if you show a loading indicator on `undefined`, gate it on `item.type === 'track' && !item.isLocal`).
 
 ## The `frame` object
 
@@ -304,7 +604,7 @@ Exported from both `@spotilocal/client` and `@spotilocal/client/helpers`:
 | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `sampleWaveformAt(waveform, positionMs)`          | Samples normalized `[0, 1]` `{ peak, low, mid, high, index }` from a `SpotilocalWaveform` (or `null` if missing).                                                                                                                         |
 | `getWaveformWindow(waveform, centerMs, windowMs)` | Extracts a zero-copy scrolling window centered on `centerMs` spanning `windowMs`: `{ windowStartMs, windowEndMs, startIndex, endIndex, sampleCount, startTimeMs, sampleWindowSizeMs, peaks, lows, mids, highs }` (`Uint8Array.subarray`). |
-| `downsampleWaveform(waveform, bins)`              | Max-pools a `SpotilocalWaveform` client-side down to `bins` bins (`sampleWindowSizeMs = durationMs / bins`; returns `waveform` unchanged when `bins >= sampleCount`).                                                                     |
+| `downsampleWaveform(waveform, bins, mode?)`       | Downsamples a `SpotilocalWaveform` client-side to `bins` bins using `mode` (`'max'` default, `'mean'`, or `'rms'`; `sampleWindowSizeMs = durationMs / bins`; returns `waveform` unchanged when `bins >= sampleCount`).                    |
 | `sampleVocalsAt(vocals, positionMs)`              | Samples normalized `[0, 1]` vocal activity from a `SpotilocalVocals` timeline (or `null` if missing).                                                                                                                                     |
 | `getBeatStateAt(beats, positionMs)`               | Returns current beat `{ index, timeMs, nextTimeMs, durationMs, progress, beatInBar, beatsPerBar, barIndex, isDownbeat }` (`null` during lead-in).                                                                                         |
 | `createBeatTracker()`                             | Stateful edge detector (`{ update(beats, positionMs), reset() }`) returning `{ beat, triggered, isDownbeatTriggered, skippedBeats }` (catches downbeats across dropped frames and auto-resets on track change via `beats` identity).      |
@@ -430,6 +730,7 @@ On **Node.js 18 / 20** without a global `WebSocket`, install `ws` and pass `crea
 Runnable recipes live in [`examples/`](https://github.com/jmswrnr/spotilocal/tree/main/examples):
 
 - **OBS Browser Source (`obs-overlay.html`)** — Single-file overlay rendering tracks, a 60fps progress bar, and eased transitions.
+- **Waveform Overlay (`waveform-overlay.html`)** — Single-file OBS overlay combining a 60fps centered scrolling 3-band Canvas waveform (with optional beat gridlines) and a single-`<path>` SVG overview scrubber, with automatic fallback when waveforms are unavailable.
 - **React (`react-overlay.tsx`)** — Ref-driven 60fps progress and transition crossfades with zero 60fps React re-renders.
 - **Node.js CLI / daemon (`node-daemon.mjs`)** — Terminal now-playing and live transition display with `intervalMs` polling.
 - **DJ / Mix dual-deck (`mix-dual-deck.ts`)** — Dual-deck controller sampling Spotify's raw Mix volume/EQ/filter curves (`evaluateCurve`) and upcoming queue transitions.

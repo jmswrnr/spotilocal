@@ -1057,7 +1057,8 @@ describe('web-widget HTTP & WebSocket server', () => {
     }))
 
     // Connect an unbinned client asking for waveform:queue + colors:queue across 10 queued tracks.
-    // Colors may demand 10+buffer tracks, while unbinned waveform MUST be capped to <= 5 tracks!
+    // Colors may demand 10+buffer tracks, while unbinned waveform MUST be capped to
+    // 5 projected + 2 lookahead tracks (never demanding d7..d10)!
     const wsUnbinned = new FakeClientSocket()
     wss.clients.add(wsUnbinned as unknown as WebSocket)
     setDemandSpy.mockClear()
@@ -1069,18 +1070,20 @@ describe('web-widget HTTP & WebSocket server', () => {
 
     const unbinnedDemand = setDemandSpy.mock.calls.at(-1)?.[0]
     expect(unbinnedDemand).toBeDefined()
-    const waveformDemandUris = unbinnedDemand!.tracks
-      .filter((t) => t.fields.has('waveform'))
-      .map((t) => t.exposedUri)
-    expect(waveformDemandUris).toEqual([
+    const waveformTargets = unbinnedDemand!.tracks.filter((t) => t.fields.has('waveform'))
+    expect(waveformTargets.map((t) => t.exposedUri)).toEqual([
       'spotify:track:d0',
       'spotify:track:d1',
       'spotify:track:d2',
       'spotify:track:d3',
-      'spotify:track:d4'
+      'spotify:track:d4',
+      'spotify:track:d5',
+      'spotify:track:d6'
     ])
+    expect(waveformTargets.slice(0, 2).every((t) => t.priority === 'high')).toBe(true)
+    expect(waveformTargets.slice(2).every((t) => t.priority === 'low')).toBe(true)
     const colorDemandCount = unbinnedDemand!.tracks.filter((t) => t.fields.has('colors')).length
-    expect(colorDemandCount).toBeGreaterThan(5)
+    expect(colorDemandCount).toBe(11)
 
     // Boot auth transition: isLoggedIn null -> true wakes fetcher immediately!
     onAuthReadySpy.mockClear()
@@ -1088,6 +1091,658 @@ describe('web-widget HTTP & WebSocket server', () => {
     expect(onAuthReadySpy).toHaveBeenCalledTimes(1)
 
     wsUnbinned.emit('close')
+    wss.clients.clear()
+  })
+
+  it('pre-warms incoming tracks across live WS scopes without leaking into WS projection or one-shot HTTP /api/state', async () => {
+    const { applicationStore } = await import('./state')
+    const { getWebWidgetApp, getWebWidgetWss } = await import('./web-widget')
+    const { extendedMetadataCache, extendedMetadataFetcher } =
+      await import('./spotify/extended-metadata')
+
+    const app = getWebWidgetApp()
+    const wss = getWebWidgetWss()
+    const setDemandSpy = vi.spyOn(extendedMetadataFetcher, 'setDemand')
+    const fetchOneShotSpy = vi
+      .spyOn(extendedMetadataFetcher, 'fetchOneShotDemand')
+      .mockResolvedValue()
+
+    const makeTrack = (id: string) => ({
+      type: 'track' as const,
+      uri: `spotify:track:${id}`,
+      name: `Track ${id}`,
+      durationMs: 180_000,
+      uid: `uid-${id}`,
+      source: 'context' as const,
+      playbackId: `pb-${id}`,
+      isLocal: false,
+      isExplicit: false,
+      canvas: null,
+      images: null,
+      album: { uri: `spotify:album:alb-${id}`, name: `Album ${id}`, images: null },
+      artists: [{ uri: `spotify:artist:art-${id}`, name: `Artist ${id}` }]
+    })
+
+    const makeWaveform = (val: number) => ({
+      sampleRate: 44100,
+      sampleWindowSizeMs: 20,
+      sampleCount: 16,
+      durationMs: 320,
+      peaks: new Uint8Array(16).fill(val),
+      lows: new Uint8Array(16).fill(val),
+      mids: new Uint8Array(16).fill(val),
+      highs: new Uint8Array(16).fill(val)
+    })
+
+    const t0 = makeTrack('p0')
+    const q = [1, 2, 3, 4, 5, 6].map((i) => ({ ...makeTrack(`q${i}`), transitionIn: null }))
+    const upcomingTo = makeTrack('up99')
+    const prev = [1, 2, 3, 4, 5].map((i) => ({ ...makeTrack(`prev${i}`), playedAt: 1000 + i }))
+
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      isStateHealthy: true,
+      isPlaying: true,
+      current: t0,
+      transition: {
+        status: 'upcoming',
+        kind: 'mix',
+        startsAtMs: 165_000,
+        durationMs: 15_000,
+        handoffMs: 7_500,
+        from: t0,
+        to: upcomingTo,
+        curves: null,
+        effects: null
+      },
+      queue: q,
+      previous: prev,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+
+    // 1. `current` scope: high-priority current + low-priority lookahead queue[0] & distinct upcoming.to
+    const wsCurrent = new FakeClientSocket()
+    wss.clients.add(wsCurrent as unknown as WebSocket)
+    setDemandSpy.mockClear()
+    wss.emit(
+      'connection',
+      wsCurrent as unknown as WebSocket,
+      { url: '/?meta=waveform,album,artist' } as http.IncomingMessage
+    )
+
+    const currentDemand = setDemandSpy.mock.calls.at(-1)![0]
+    expect(currentDemand.tracks.map((t) => ({ uri: t.exposedUri, priority: t.priority }))).toEqual([
+      { uri: 'spotify:track:p0', priority: 'high' },
+      { uri: 'spotify:track:q1', priority: 'low' },
+      { uri: 'spotify:track:up99', priority: 'low' }
+    ])
+    expect(currentDemand.albums).toEqual([
+      { uri: 'spotify:album:alb-p0', priority: 'high' },
+      { uri: 'spotify:album:alb-q1', priority: 'low' },
+      { uri: 'spotify:album:alb-up99', priority: 'low' }
+    ])
+    expect(currentDemand.artists).toEqual([
+      { uri: 'spotify:artist:art-p0', priority: 'high' },
+      { uri: 'spotify:artist:art-q1', priority: 'low' },
+      { uri: 'spotify:artist:art-up99', priority: 'low' }
+    ])
+
+    // Landing pre-warmed q1 & up99 waveforms in server cache emits ZERO WS traffic to `current`-scope client
+    wsCurrent.sent.length = 0
+    extendedMetadataCache.setWaveform('spotify:track:q1', makeWaveform(111), {
+      etag: 'wq1',
+      cacheTtlInSeconds: 600,
+      source: 'active'
+    })
+    extendedMetadataCache.setWaveform('spotify:track:up99', makeWaveform(199), {
+      etag: 'wup',
+      cacheTtlInSeconds: 600,
+      source: 'active'
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(wsCurrent.sent).toHaveLength(0)
+
+    // When track switches to q1, the track-change patch immediately includes the pre-warmed waveform!
+    applicationStore.setState({
+      current: makeTrack('q1'),
+      transition: null,
+      queue: q.slice(1)
+    })
+    expect(wsCurrent.sent).toHaveLength(1)
+    const switchMsg = JSON.parse(wsCurrent.sent[0])
+    expect(switchMsg.command).toBe('patch')
+    expect(switchMsg.value.current.uri).toBe('spotify:track:q1')
+    expect(switchMsg.value.metaPatch.tracks['spotify:track:q1'].waveform.sampleCount).toBe(16)
+
+    // Restore state with upcoming transition for remaining scope assertions
+    wss.clients.delete(wsCurrent as unknown as WebSocket)
+    wsCurrent.emit('close')
+    applicationStore.setState({
+      current: t0,
+      transition: {
+        status: 'upcoming',
+        kind: 'mix',
+        startsAtMs: 165_000,
+        durationMs: 15_000,
+        handoffMs: 7_500,
+        from: t0,
+        to: upcomingTo,
+        curves: null,
+        effects: null
+      },
+      queue: q,
+      previous: prev
+    })
+
+    // 2. `current` scope with transitions=false must NOT pre-warm upcoming.to
+    const wsCurrentNoTrans = new FakeClientSocket()
+    wss.clients.add(wsCurrentNoTrans as unknown as WebSocket)
+    setDemandSpy.mockClear()
+    wss.emit(
+      'connection',
+      wsCurrentNoTrans as unknown as WebSocket,
+      { url: '/?transitions=false&meta=waveform' } as http.IncomingMessage
+    )
+    expect(
+      setDemandSpy.mock.calls.at(-1)![0].tracks.map((t) => ({
+        uri: t.exposedUri,
+        priority: t.priority
+      }))
+    ).toEqual([
+      { uri: 'spotify:track:p0', priority: 'high' },
+      { uri: 'spotify:track:q1', priority: 'low' }
+    ])
+    wss.clients.delete(wsCurrentNoTrans as unknown as WebSocket)
+    wsCurrentNoTrans.emit('close')
+
+    // 3. `next` scope: high-priority current + queue[0] + distinct upcoming.to, low-priority queue[1],
+    //    and WS projection includes upcoming.to alongside queue[0] (without leaking queue[1])
+    extendedMetadataCache.setWaveform('spotify:track:p0', makeWaveform(100), {
+      etag: 'wp0',
+      cacheTtlInSeconds: 600,
+      source: 'active'
+    })
+    extendedMetadataCache.setWaveform('spotify:track:q2', makeWaveform(122), {
+      etag: 'wq2',
+      cacheTtlInSeconds: 600,
+      source: 'active'
+    })
+    const wsNext = new FakeClientSocket()
+    wss.clients.add(wsNext as unknown as WebSocket)
+    setDemandSpy.mockClear()
+    wss.emit(
+      'connection',
+      wsNext as unknown as WebSocket,
+      { url: '/?meta=waveform:next' } as http.IncomingMessage
+    )
+    expect(
+      setDemandSpy.mock.calls.at(-1)![0].tracks.map((t) => ({
+        uri: t.exposedUri,
+        priority: t.priority
+      }))
+    ).toEqual([
+      { uri: 'spotify:track:p0', priority: 'high' },
+      { uri: 'spotify:track:q1', priority: 'high' },
+      { uri: 'spotify:track:up99', priority: 'high' },
+      { uri: 'spotify:track:q2', priority: 'low' }
+    ])
+    const nextProjectedUris = Object.keys(JSON.parse(wsNext.sent[0]).value.meta.tracks).sort()
+    expect(nextProjectedUris).toEqual([
+      'spotify:track:p0',
+      'spotify:track:q1',
+      'spotify:track:up99'
+    ])
+    wss.clients.delete(wsNext as unknown as WebSocket)
+    wsNext.emit('close')
+
+    // 4. `queue` scope (queue=3, unbinned, no upcoming transition): WS projection sends 4 tracks (p0..q3),
+    //    server demand adds +2 low-priority lookahead (q4, q5) and excludes q6!
+    applicationStore.setState({ transition: null })
+    for (const id of ['q3', 'q4', 'q5', 'q6']) {
+      extendedMetadataCache.setWaveform(`spotify:track:${id}`, makeWaveform(130), {
+        etag: `w${id}`,
+        cacheTtlInSeconds: 600,
+        source: 'active'
+      })
+    }
+    const wsQueue3 = new FakeClientSocket()
+    wss.clients.add(wsQueue3 as unknown as WebSocket)
+    setDemandSpy.mockClear()
+    wss.emit(
+      'connection',
+      wsQueue3 as unknown as WebSocket,
+      { url: '/?queue=3&meta=waveform:queue' } as http.IncomingMessage
+    )
+    expect(
+      setDemandSpy.mock.calls.at(-1)![0].tracks.map((t) => ({
+        uri: t.exposedUri,
+        priority: t.priority
+      }))
+    ).toEqual([
+      { uri: 'spotify:track:p0', priority: 'high' },
+      { uri: 'spotify:track:q1', priority: 'high' },
+      { uri: 'spotify:track:q2', priority: 'low' },
+      { uri: 'spotify:track:q3', priority: 'low' },
+      { uri: 'spotify:track:q4', priority: 'low' },
+      { uri: 'spotify:track:q5', priority: 'low' }
+    ])
+    expect(Object.keys(JSON.parse(wsQueue3.sent[0]).value.meta.tracks)).toEqual([
+      'spotify:track:p0',
+      'spotify:track:q1',
+      'spotify:track:q2',
+      'spotify:track:q3'
+    ])
+    wss.clients.delete(wsQueue3 as unknown as WebSocket)
+    wsQueue3.emit('close')
+
+    // 5. `all` scope with queue=0 & previous=5 (unbinned): WS projection caps at 5 tracks
+    //    (p0, q1, prev1, prev2, prev3), while server demand also pre-warms q2 and excludes prev4/prev5
+    for (const id of ['prev1', 'prev2', 'prev3', 'prev4', 'prev5']) {
+      extendedMetadataCache.setWaveform(`spotify:track:${id}`, makeWaveform(140), {
+        etag: `w${id}`,
+        cacheTtlInSeconds: 600,
+        source: 'active'
+      })
+    }
+    const wsAllPrev = new FakeClientSocket()
+    wss.clients.add(wsAllPrev as unknown as WebSocket)
+    setDemandSpy.mockClear()
+    wss.emit(
+      'connection',
+      wsAllPrev as unknown as WebSocket,
+      { url: '/?previous=5&meta=waveform:all' } as http.IncomingMessage
+    )
+    expect(
+      setDemandSpy.mock.calls.at(-1)![0].tracks.map((t) => ({
+        uri: t.exposedUri,
+        priority: t.priority
+      }))
+    ).toEqual([
+      { uri: 'spotify:track:p0', priority: 'high' },
+      { uri: 'spotify:track:q1', priority: 'high' },
+      { uri: 'spotify:track:q2', priority: 'low' },
+      { uri: 'spotify:track:prev1', priority: 'low' },
+      { uri: 'spotify:track:prev2', priority: 'low' },
+      { uri: 'spotify:track:prev3', priority: 'low' }
+    ])
+    expect(Object.keys(JSON.parse(wsAllPrev.sent[0]).value.meta.tracks)).toEqual([
+      'spotify:track:p0',
+      'spotify:track:q1',
+      'spotify:track:prev1',
+      'spotify:track:prev2',
+      'spotify:track:prev3'
+    ])
+    wss.clients.delete(wsAllPrev as unknown as WebSocket)
+    wsAllPrev.emit('close')
+
+    // 6. One-shot HTTP /api/state stays strictly scoped with zero lookahead
+    applicationStore.setState({
+      transition: {
+        status: 'upcoming',
+        kind: 'mix',
+        startsAtMs: 165_000,
+        durationMs: 15_000,
+        handoffMs: 7_500,
+        from: t0,
+        to: upcomingTo,
+        curves: null,
+        effects: null
+      }
+    })
+    extendedMetadataCache.clearAll()
+    extendedMetadataFetcher.setAccessToken('tok-http-scope')
+    fetchOneShotSpy.mockClear()
+    await invokeExpress(app, '/api/state?meta=waveform')
+    expect(fetchOneShotSpy).toHaveBeenCalledTimes(1)
+    expect(fetchOneShotSpy.mock.calls[0][0].tracks.map((t) => t.exposedUri)).toEqual([
+      'spotify:track:p0'
+    ])
+
+    fetchOneShotSpy.mockClear()
+    await invokeExpress(app, '/api/state?meta=waveform:next')
+    expect(fetchOneShotSpy).toHaveBeenCalledTimes(1)
+    expect(fetchOneShotSpy.mock.calls[0][0].tracks.map((t) => t.exposedUri)).toEqual([
+      'spotify:track:p0',
+      'spotify:track:q1',
+      'spotify:track:up99'
+    ])
+
+    fetchOneShotSpy.mockRestore()
+    extendedMetadataFetcher.resetSession({ wipeToken: true })
+    wss.clients.clear()
+  })
+
+  it('handles mixed unbinned timeline scopes, non-track/duplicate queue items, active transitions, and ?patches=false lookahead cleanly', async () => {
+    const { applicationStore } = await import('./state')
+    const { getWebWidgetWss } = await import('./web-widget')
+    const { extendedMetadataCache, extendedMetadataFetcher } =
+      await import('./spotify/extended-metadata')
+
+    const wss = getWebWidgetWss()
+    const setDemandSpy = vi.spyOn(extendedMetadataFetcher, 'setDemand')
+
+    const makeTrack = (id: string, isLocal = false) => ({
+      type: 'track' as const,
+      uri: isLocal ? `spotify:local:Art:Alb:${id}:120` : `spotify:track:${id}`,
+      name: `Track ${id}`,
+      durationMs: 180_000,
+      uid: `uid-${id}`,
+      source: 'context' as const,
+      playbackId: `pb-${id}`,
+      isLocal,
+      isExplicit: false,
+      canvas: null,
+      images: null,
+      album: { uri: `spotify:album:alb-${id}`, name: `Album ${id}`, images: null },
+      artists: [{ uri: `spotify:artist:art-${id}`, name: `Artist ${id}` }]
+    })
+
+    const makeEpisode = (id: string) => ({
+      type: 'episode' as const,
+      uri: `spotify:episode:${id}`,
+      name: `Episode ${id}`,
+      durationMs: 600_000,
+      uid: `uid-ep-${id}`,
+      source: 'context' as const,
+      isExplicit: false,
+      images: null,
+      show: { uri: `spotify:show:sh-${id}`, name: `Show ${id}`, publisher: 'Pub', images: null },
+      transitionIn: null
+    })
+
+    const makeWaveform = (val: number) => ({
+      sampleRate: 44100,
+      sampleWindowSizeMs: 20,
+      sampleCount: 8,
+      durationMs: 160,
+      peaks: new Uint8Array(8).fill(val),
+      lows: new Uint8Array(8).fill(val),
+      mids: new Uint8Array(8).fill(val),
+      highs: new Uint8Array(8).fill(val)
+    })
+
+    const makeVocals = (val: number) => ({
+      sampleRate: 22050,
+      sampleWindowSizeMs: 20,
+      sampleCount: 8,
+      durationMs: 160,
+      peak: val,
+      activity: new Uint8Array(8).fill(val)
+    })
+
+    const t0 = makeTrack('m0')
+    const q = [1, 2, 3, 4, 5, 6, 7, 8].map((i) => ({ ...makeTrack(`mq${i}`), transitionIn: null }))
+    const prev = [1, 2, 3, 4, 5].map((i) => ({ ...makeTrack(`mp${i}`), playedAt: 2000 + i }))
+
+    extendedMetadataCache.clearAll()
+    for (const item of [t0, ...q, ...prev]) {
+      extendedMetadataCache.setWaveform(item.uri, makeWaveform(150), {
+        etag: `w-${item.uri}`,
+        cacheTtlInSeconds: 600,
+        source: 'active'
+      })
+      extendedMetadataCache.setVocals(item.uri, makeVocals(80), {
+        etag: `v-${item.uri}`,
+        cacheTtlInSeconds: 600,
+        source: 'active'
+      })
+    }
+
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      isStateHealthy: true,
+      isPlaying: true,
+      current: t0,
+      transition: null,
+      queue: q,
+      previous: prev,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+
+    // 1. Mixed unbinned scopes: `waveform:current,vocals:queue` with `queue=10`
+    const wsMixedQueue = new FakeClientSocket()
+    wss.clients.add(wsMixedQueue as unknown as WebSocket)
+    setDemandSpy.mockClear()
+    wss.emit(
+      'connection',
+      wsMixedQueue as unknown as WebSocket,
+      { url: '/?queue=10&meta=waveform:current,vocals:queue' } as http.IncomingMessage
+    )
+    const mixedQueueDemand = setDemandSpy.mock.calls.at(-1)![0]
+    expect(
+      mixedQueueDemand.tracks.filter((t) => t.fields.has('waveform')).map((t) => t.exposedUri)
+    ).toEqual(['spotify:track:m0', 'spotify:track:mq1'])
+    expect(
+      mixedQueueDemand.tracks.filter((t) => t.fields.has('vocals')).map((t) => t.exposedUri)
+    ).toEqual([
+      'spotify:track:m0',
+      'spotify:track:mq1',
+      'spotify:track:mq2',
+      'spotify:track:mq3',
+      'spotify:track:mq4',
+      'spotify:track:mq5',
+      'spotify:track:mq6'
+    ])
+    const mixedQueueProj = JSON.parse(wsMixedQueue.sent[0]).value.meta.tracks as Record<
+      string,
+      Record<string, unknown>
+    >
+    expect(Object.keys(mixedQueueProj).filter((u) => 'waveform' in mixedQueueProj[u])).toEqual([
+      'spotify:track:m0'
+    ])
+    expect(Object.keys(mixedQueueProj).filter((u) => 'vocals' in mixedQueueProj[u])).toEqual([
+      'spotify:track:m0',
+      'spotify:track:mq1',
+      'spotify:track:mq2',
+      'spotify:track:mq3',
+      'spotify:track:mq4'
+    ])
+    wss.clients.delete(wsMixedQueue as unknown as WebSocket)
+    wsMixedQueue.emit('close')
+
+    // 2. Mixed unbinned scopes: `waveform:current,vocals:all` with `queue=0&previous=5`
+    const wsMixedAll = new FakeClientSocket()
+    wss.clients.add(wsMixedAll as unknown as WebSocket)
+    setDemandSpy.mockClear()
+    wss.emit(
+      'connection',
+      wsMixedAll as unknown as WebSocket,
+      { url: '/?previous=5&meta=waveform:current,vocals:all' } as http.IncomingMessage
+    )
+    const mixedAllDemand = setDemandSpy.mock.calls.at(-1)![0]
+    expect(
+      mixedAllDemand.tracks.filter((t) => t.fields.has('waveform')).map((t) => t.exposedUri)
+    ).toEqual(['spotify:track:m0', 'spotify:track:mq1'])
+    expect(
+      mixedAllDemand.tracks.filter((t) => t.fields.has('vocals')).map((t) => t.exposedUri)
+    ).toEqual([
+      'spotify:track:m0',
+      'spotify:track:mq1',
+      'spotify:track:mq2',
+      'spotify:track:mp1',
+      'spotify:track:mp2',
+      'spotify:track:mp3'
+    ])
+    const mixedAllProj = JSON.parse(wsMixedAll.sent[0]).value.meta.tracks as Record<
+      string,
+      Record<string, unknown>
+    >
+    expect(Object.keys(mixedAllProj).filter((u) => 'waveform' in mixedAllProj[u])).toEqual([
+      'spotify:track:m0'
+    ])
+    expect(Object.keys(mixedAllProj).filter((u) => 'vocals' in mixedAllProj[u])).toEqual([
+      'spotify:track:m0',
+      'spotify:track:mq1',
+      'spotify:track:mp1',
+      'spotify:track:mp2',
+      'spotify:track:mp3'
+    ])
+    wss.clients.delete(wsMixedAll as unknown as WebSocket)
+    wsMixedAll.emit('close')
+
+    // 3. Non-track queue items (local file + podcast episode) & duplicate URIs in queue
+    const localQueueItem = { ...makeTrack('loc1', true), transitionIn: null }
+    const episodeQueueItem = makeEpisode('ep1')
+    applicationStore.setState({
+      queue: [
+        episodeQueueItem,
+        localQueueItem,
+        { ...makeTrack('m0'), transitionIn: null }, // duplicate of current
+        { ...makeTrack('mq1'), transitionIn: null },
+        { ...makeTrack('mq1'), transitionIn: null }, // duplicate queue track
+        { ...makeTrack('mq2'), transitionIn: null },
+        { ...makeTrack('mq3'), transitionIn: null },
+        { ...makeTrack('mq4'), transitionIn: null }
+      ]
+    })
+    const wsMixedItems = new FakeClientSocket()
+    wss.clients.add(wsMixedItems as unknown as WebSocket)
+    setDemandSpy.mockClear()
+    wss.emit(
+      'connection',
+      wsMixedItems as unknown as WebSocket,
+      { url: '/?queue=6&meta=colors:current,waveform:queue' } as http.IncomingMessage
+    )
+    const mixedItemsDemand = setDemandSpy.mock.calls.at(-1)![0]
+    // colors:current pre-warms episode at queue[0] (episodes support colors)
+    expect(
+      mixedItemsDemand.tracks
+        .filter((t) => t.fields.has('colors'))
+        .map((t) => ({
+          uri: t.exposedUri,
+          priority: t.priority
+        }))
+    ).toEqual([
+      { uri: 'spotify:track:m0', priority: 'high' },
+      { uri: 'spotify:episode:ep1', priority: 'low' }
+    ])
+    // waveform:queue skips episode, local file, and duplicate URIs while pre-warming +2 tracks
+    expect(
+      mixedItemsDemand.tracks.filter((t) => t.fields.has('waveform')).map((t) => t.exposedUri)
+    ).toEqual([
+      'spotify:track:m0',
+      'spotify:track:mq1',
+      'spotify:track:mq2',
+      'spotify:track:mq3',
+      'spotify:track:mq4'
+    ])
+    wss.clients.delete(wsMixedItems as unknown as WebSocket)
+    wsMixedItems.emit('close')
+
+    // 4. Active transition: transitions=true demands both active decks high + queue[0] low;
+    //    transitions=false demands only current high + queue[0] low
+    const fromDeck = makeTrack('deckA')
+    applicationStore.setState({
+      current: t0,
+      queue: q,
+      transition: {
+        status: 'active',
+        kind: 'mix',
+        elapsedMs: 2_000,
+        durationMs: 15_000,
+        handoffMs: 7_500,
+        from: fromDeck,
+        to: t0,
+        fromTiming: { positionMs: 165_000, durationMs: 180_000, playbackSpeed: 1 },
+        toTiming: { positionMs: 2_000, durationMs: 180_000, playbackSpeed: 1 },
+        curves: null,
+        effects: null
+      }
+    })
+    const wsActiveOn = new FakeClientSocket()
+    wss.clients.add(wsActiveOn as unknown as WebSocket)
+    setDemandSpy.mockClear()
+    wss.emit(
+      'connection',
+      wsActiveOn as unknown as WebSocket,
+      { url: '/?meta=waveform' } as http.IncomingMessage
+    )
+    expect(
+      setDemandSpy.mock.calls.at(-1)![0].tracks.map((t) => ({
+        uri: t.exposedUri,
+        priority: t.priority
+      }))
+    ).toEqual([
+      { uri: 'spotify:track:m0', priority: 'high' },
+      { uri: 'spotify:track:deckA', priority: 'high' },
+      { uri: 'spotify:track:mq1', priority: 'low' }
+    ])
+    wss.clients.delete(wsActiveOn as unknown as WebSocket)
+    wsActiveOn.emit('close')
+
+    const wsActiveOff = new FakeClientSocket()
+    wss.clients.add(wsActiveOff as unknown as WebSocket)
+    setDemandSpy.mockClear()
+    wss.emit(
+      'connection',
+      wsActiveOff as unknown as WebSocket,
+      { url: '/?transitions=false&meta=waveform' } as http.IncomingMessage
+    )
+    expect(
+      setDemandSpy.mock.calls.at(-1)![0].tracks.map((t) => ({
+        uri: t.exposedUri,
+        priority: t.priority
+      }))
+    ).toEqual([
+      { uri: 'spotify:track:m0', priority: 'high' },
+      { uri: 'spotify:track:mq1', priority: 'low' }
+    ])
+    wss.clients.delete(wsActiveOff as unknown as WebSocket)
+    wsActiveOff.emit('close')
+
+    // 5. `?patches=false` live WS caps waveform:queue -> waveform:next, pre-warms queue[1] at low
+    //    priority, and emits ZERO extra WS frames when pre-warmed queue[1] lands in cache — even
+    //    when sharing `metaProjectionKey` with another patched client that initialized separately
+    applicationStore.setState({ transition: null })
+    extendedMetadataCache.clearAll()
+    extendedMetadataCache.setWaveform('spotify:track:m0', makeWaveform(160), {
+      etag: 'w-m0-np',
+      cacheTtlInSeconds: 600,
+      source: 'active'
+    })
+    const wsPatchedPeer = new FakeClientSocket()
+    wss.clients.add(wsPatchedPeer as unknown as WebSocket)
+    wss.emit(
+      'connection',
+      wsPatchedPeer as unknown as WebSocket,
+      { url: '/?meta=waveform:next' } as http.IncomingMessage
+    )
+    const wsNoPatches = new FakeClientSocket()
+    wss.clients.add(wsNoPatches as unknown as WebSocket)
+    setDemandSpy.mockClear()
+    wss.emit(
+      'connection',
+      wsNoPatches as unknown as WebSocket,
+      { url: '/?patches=false&queue=10&meta=waveform:queue' } as http.IncomingMessage
+    )
+    expect(
+      setDemandSpy.mock.calls.at(-1)![0].tracks.map((t) => ({
+        uri: t.exposedUri,
+        priority: t.priority
+      }))
+    ).toEqual([
+      { uri: 'spotify:track:m0', priority: 'high' },
+      { uri: 'spotify:track:mq1', priority: 'high' },
+      { uri: 'spotify:track:mq2', priority: 'low' }
+    ])
+    wsPatchedPeer.sent.length = 0
+    wsNoPatches.sent.length = 0
+    extendedMetadataCache.setWaveform('spotify:track:mq2', makeWaveform(170), {
+      etag: 'w-mq2-np',
+      cacheTtlInSeconds: 600,
+      source: 'active'
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(wsPatchedPeer.sent).toHaveLength(0)
+    expect(wsNoPatches.sent).toHaveLength(0)
+
+    wss.clients.delete(wsPatchedPeer as unknown as WebSocket)
+    wsPatchedPeer.emit('close')
+    wss.clients.delete(wsNoPatches as unknown as WebSocket)
+    wsNoPatches.emit('close')
+    setDemandSpy.mockRestore()
     wss.clients.clear()
   })
 

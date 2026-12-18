@@ -425,14 +425,59 @@ export type SpotilocalTrackCatalogMeta = {
   canonicalUri: string | null
 }
 
+/**
+ * 3-band audio energy timeline (`lows`, `mids`, `highs`) plus derived overall `peaks`.
+ *
+ * - Every array contains unsigned, **non-negative** magnitudes in `0..255` (not signed `-1..1`
+ *   PCM samples — mirror above/below a centerline to draw a symmetric waveform).
+ * - Real Spotify tracks are **not normalized to `255` per track** (many tracks peak well below
+ *   `200`, and `lows` is frequently the strongest band). Divide by `255` for true cross-track
+ *   loudness, or normalize by the track's own max peak when you want every track to fill full
+ *   vertical height.
+ * - Treat `peaks`, `lows`, `mids`, and `highs` as **read-only**: they are shared across state
+ *   snapshots and zero-copy `getWaveformWindow` subarray views.
+ * - Position playheads against `waveform.durationMs` (e.g. `positionMs / waveform.durationMs`),
+ *   **not** `frame.progress` / `fromProgress` / `toProgress`, because Spotify crops
+ *   `state.durationMs` / `frame.durationMs` during Mix and Crossfade transitions while the
+ *   waveform always spans the full uncropped track.
+ */
 export type SpotilocalWaveform = {
+  /**
+   * Source audio sample rate in Hz reported by Spotify (typically `44100`).
+   * Informational only — use `sampleWindowSizeMs` (not `sampleRate`) to convert between
+   * timestamps and sample indices.
+   */
   sampleRate: number
+  /**
+   * Duration of each sample bin in milliseconds (typically `20` ms = 50 Hz unbinned, or
+   * `durationMs / sampleCount` after `waveformBins` / `downsampleWaveform`).
+   * Sample `i` spans `[i * sampleWindowSizeMs, (i + 1) * sampleWindowSizeMs)`.
+   */
   sampleWindowSizeMs: number
+  /**
+   * Number of samples in each channel (`peaks`, `lows`, `mids`, `highs`).
+   * Roughly `durationMs / sampleWindowSizeMs` (e.g. ~9,000 for a 3-minute track at 20 ms/sample,
+   * or `<= waveformBins` when binned).
+   */
   sampleCount: number
+  /**
+   * Full uncropped track duration covered by this waveform in milliseconds
+   * (`Math.round(sampleCount * sampleWindowSizeMs)`). May exceed `state.durationMs` /
+   * `frame.durationMs` when Spotify crops playback duration for a Mix or Crossfade transition.
+   */
   durationMs: number
+  /**
+   * Overall peak magnitude per sample (`0..255`, unsigned, read-only).
+   * On raw and max-pooled waveforms, `peaks[i] === Math.max(lows[i], mids[i], highs[i])` — not an
+   * independent 4th frequency band. On `'mean'`/`'rms'`-downsampled waveforms, `peaks` is pooled
+   * independently from the raw peak envelope so `peaks[i] >= Math.max(lows[i], mids[i], highs[i])`.
+   */
   peaks: Uint8Array
+  /** Low-frequency (bass/sub) energy magnitude per sample (`0..255`, unsigned, read-only). */
   lows: Uint8Array
+  /** Mid-frequency (vocals/body) energy magnitude per sample (`0..255`, unsigned, read-only). */
   mids: Uint8Array
+  /** High-frequency (treble/hi-hats/air) energy magnitude per sample (`0..255`, unsigned, read-only). */
   highs: Uint8Array
 }
 

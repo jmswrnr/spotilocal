@@ -1328,20 +1328,31 @@ export const getCanvasUrl = (
 // --- Audio timeline & lyrics sync helpers ---
 
 export type SpotilocalWaveformSample = {
-  /** Normalized overall peak energy in `[0, 1]`. */
+  /** Normalized overall peak energy in `[0, 1]` (`raw / 255`; not normalized per track to `1`). */
   peak: number
-  /** Normalized low-frequency band in `[0, 1]`. */
+  /** Normalized low-frequency band in `[0, 1]` (`raw / 255`). */
   low: number
-  /** Normalized mid-frequency band in `[0, 1]`. */
+  /** Normalized mid-frequency band in `[0, 1]` (`raw / 255`). */
   mid: number
-  /** Normalized high-frequency band in `[0, 1]`. */
+  /** Normalized high-frequency band in `[0, 1]` (`raw / 255`). */
   high: number
-  /** Sample index used. */
+  /** Clamped sample index used (`0..sampleCount - 1`). */
   index: number
 }
 
 /**
  * Sample normalized `[0, 1]` 3-band waveform amplitudes at `positionMs`.
+ *
+ * - **Scale (`0..1` vs `0..255`):** Unlike raw `SpotilocalWaveform` arrays and
+ *   `getWaveformWindow` views (which stay in raw `0..255`), this helper divides every channel by
+ *   `255`. Real Spotify tracks are not normalized per track to `255`, so values frequently stay
+ *   below `1.0`.
+ * - **Step lookup & clamping:** Uses floor step lookup
+ *   `Math.floor(positionMs / waveform.sampleWindowSizeMs)` with no linear interpolation, clamped
+ *   to `[0, sampleCount - 1]` (negative or non-finite `positionMs` clamps to index `0`; positions
+ *   past the end clamp to the last sample).
+ * - Returns `null` when `waveform` is missing/empty or has invalid `sampleCount` /
+ *   `sampleWindowSizeMs`.
  */
 export const sampleWaveformAt = (
   waveform: SpotilocalWaveform | null | undefined,
@@ -1385,23 +1396,39 @@ export type SpotilocalWaveformWindow = {
   startIndex: number
   /** Exclusive end sample index in `waveform` (`startIndex..sampleCount`). */
   endIndex: number
-  /** Number of samples in the returned views (`endIndex - startIndex`). */
+  /** Number of samples in the returned views (`endIndex - startIndex`; may be `0` if out of range). */
   sampleCount: number
   /** Timestamp (ms) corresponding to `startIndex` (`startIndex * sampleWindowSizeMs`). */
   startTimeMs: number
   /** Sample step duration in ms (mirrors `waveform.sampleWindowSizeMs`). */
   sampleWindowSizeMs: number
-  /** Zero-copy `Uint8Array.subarray` views into the source waveform for `[startIndex, endIndex)`. */
+  /** Zero-copy, read-only `Uint8Array.subarray` views in raw `0..255` for `[startIndex, endIndex)`. */
   peaks: Uint8Array
+  /** Zero-copy, read-only `Uint8Array.subarray` view of low-band magnitudes in raw `0..255`. */
   lows: Uint8Array
+  /** Zero-copy, read-only `Uint8Array.subarray` view of mid-band magnitudes in raw `0..255`. */
   mids: Uint8Array
+  /** Zero-copy, read-only `Uint8Array.subarray` view of high-band magnitudes in raw `0..255`. */
   highs: Uint8Array
 }
 
 /**
  * Extract a zero-copy scrolling window of a `SpotilocalWaveform` centered on `centerMs`
  * spanning `windowMs` (`[centerMs - windowMs / 2, centerMs + windowMs / 2]`).
- * Returns `null` when `waveform` is missing/empty or `centerMs`/`windowMs` is invalid.
+ *
+ * - **Raw `0..255`, zero-copy & read-only:** Returned `peaks`, `lows`, `mids`, and `highs` are
+ *   `Uint8Array.subarray` views into the source buffers (NOT divided by `255`). Do not mutate them.
+ * - **Sub-sample timestamp positioning:** Position sample `i` using its timestamp rather than
+ *   `i / window.sampleCount`, so scrolling is smooth and empty lead-in/tail space appears cleanly
+ *   when `windowStartMs < 0` or `windowEndMs > waveform.durationMs`:
+ *   ```ts
+ *   const timeMs = win.startTimeMs + i * win.sampleWindowSizeMs
+ *   const x = ((timeMs - win.windowStartMs) / windowMs) * width
+ *   ```
+ *   For an off-center playhead at fraction `anchor` in `[0, 1]` (e.g. `0.25` from the left), pass
+ *   `centerMs = positionMs + (0.5 - anchor) * windowMs`.
+ * - Returns `null` when `waveform` is missing/empty or `centerMs`/`windowMs` is invalid
+ *   (`windowMs <= 0` or non-finite).
  */
 export const getWaveformWindow = (
   waveform: SpotilocalWaveform | null | undefined,
@@ -1451,8 +1478,46 @@ export const getWaveformWindow = (
   }
 }
 
-const maxPoolUint8 = (src: Uint8Array, length: number, outCount: number): Uint8Array => {
+/**
+ * Pooling mode for {@link downsampleWaveform}:
+ * - `'max'` — maximum per bin (preserves sharp transient peaks; matches server `waveformBins`).
+ * - `'mean'` — rounded arithmetic mean per bin (preserves true band color balance for RGB waveforms).
+ * - `'rms'` — rounded root-mean-square per bin (preserves perceived loudness without transient saturation).
+ */
+export type SpotilocalWaveformPoolMode = 'max' | 'mean' | 'rms'
+
+const poolUint8 = (
+  src: Uint8Array,
+  length: number,
+  outCount: number,
+  mode: SpotilocalWaveformPoolMode
+): Uint8Array => {
   const out = new Uint8Array(outCount)
+  if (mode === 'mean') {
+    for (let b = 0; b < outCount; b++) {
+      const start = Math.floor((b * length) / outCount)
+      const end = Math.max(start + 1, Math.min(length, Math.floor(((b + 1) * length) / outCount)))
+      let sum = 0
+      for (let i = start; i < end; i++) {
+        sum += src[i]
+      }
+      out[b] = Math.round(sum / (end - start))
+    }
+    return out
+  }
+  if (mode === 'rms') {
+    for (let b = 0; b < outCount; b++) {
+      const start = Math.floor((b * length) / outCount)
+      const end = Math.max(start + 1, Math.min(length, Math.floor(((b + 1) * length) / outCount)))
+      let sumSq = 0
+      for (let i = start; i < end; i++) {
+        const v = src[i]
+        sumSq += v * v
+      }
+      out[b] = Math.min(255, Math.round(Math.sqrt(sumSq / (end - start))))
+    }
+    return out
+  }
   for (let b = 0; b < outCount; b++) {
     const start = Math.floor((b * length) / outCount)
     const end = Math.max(start + 1, Math.min(length, Math.floor(((b + 1) * length) / outCount)))
@@ -1466,13 +1531,27 @@ const maxPoolUint8 = (src: Uint8Array, length: number, outCount: number): Uint8A
 }
 
 /**
- * Downsample a `SpotilocalWaveform` to `bins` bins using max-pooling across all 4 channels
- * (`peaks`, `lows`, `mids`, `highs`), with `sampleWindowSizeMs = durationMs / outCount`.
- * Returns `waveform` unchanged when `bins >= sampleCount`, or `null` on invalid input.
+ * Downsample a `SpotilocalWaveform` client-side to `bins` bins across all 4 channels
+ * (`peaks`, `lows`, `mids`, `highs`), keeping values in raw `0..255` with
+ * `sampleWindowSizeMs = durationMs / outCount`.
+ *
+ * - **Pooling `mode`:** Defaults to `'max'` (matches server-side `waveformBins`). Pass `'mean'` or
+ *   `'rms'` when downsampling a full-resolution waveform for RGB frequency-colored bars so wide
+ *   bins do not wash out toward white/gray. On `'max'`, `peaks[b] === Math.max(lows[b], mids[b], highs[b])`;
+ *   on `'mean'`/`'rms'`, `peaks` is pooled independently from the source `peaks` envelope so
+ *   `peaks[b] >= Math.max(lows[b], mids[b], highs[b])`.
+ * - **Short tracks:** When `Math.floor(bins) >= waveform.sampleCount`, returns `waveform` unchanged
+ *   (preserving reference identity when array lengths match `sampleCount`). Always size bars using
+ *   `Math.max(1, out.sampleCount)` rather than the requested `bins` so short tracks still span the
+ *   full container width.
+ * - **Performance:** Memoize on `waveform` object identity instead of calling inside a 60fps loop.
+ * - Returns `null` when `waveform` is missing/empty, `bins < 1` or non-finite, or duration cannot
+ *   be determined.
  */
 export const downsampleWaveform = (
   waveform: SpotilocalWaveform | null | undefined,
-  bins: number
+  bins: number,
+  mode: SpotilocalWaveformPoolMode = 'max'
 ): SpotilocalWaveform | null => {
   if (
     !waveform ||
@@ -1502,9 +1581,12 @@ export const downsampleWaveform = (
   if (durationMs <= 0) {
     return null
   }
+  const hasValidWindowMs =
+    Number.isFinite(waveform.sampleWindowSizeMs) && waveform.sampleWindowSizeMs > 0
   const outCount = Math.floor(bins)
   if (outCount >= n) {
     if (
+      hasValidWindowMs &&
       waveform.sampleCount === n &&
       waveform.durationMs === durationMs &&
       waveform.peaks.length === n &&
@@ -1516,6 +1598,7 @@ export const downsampleWaveform = (
     }
     return {
       ...waveform,
+      sampleWindowSizeMs: hasValidWindowMs ? waveform.sampleWindowSizeMs : durationMs / n,
       sampleCount: n,
       durationMs,
       peaks: waveform.peaks.subarray(0, n),
@@ -1524,15 +1607,16 @@ export const downsampleWaveform = (
       highs: waveform.highs.subarray(0, n)
     }
   }
+  const resolvedMode: SpotilocalWaveformPoolMode = mode === 'mean' || mode === 'rms' ? mode : 'max'
   return {
     sampleRate: waveform.sampleRate,
     sampleWindowSizeMs: durationMs / outCount,
     sampleCount: outCount,
     durationMs,
-    peaks: maxPoolUint8(waveform.peaks, n, outCount),
-    lows: maxPoolUint8(waveform.lows, n, outCount),
-    mids: maxPoolUint8(waveform.mids, n, outCount),
-    highs: maxPoolUint8(waveform.highs, n, outCount)
+    peaks: poolUint8(waveform.peaks, n, outCount, resolvedMode),
+    lows: poolUint8(waveform.lows, n, outCount, resolvedMode),
+    mids: poolUint8(waveform.mids, n, outCount, resolvedMode),
+    highs: poolUint8(waveform.highs, n, outCount, resolvedMode)
   }
 }
 

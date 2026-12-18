@@ -570,10 +570,10 @@ describe('Extended metadata protobuf & lyrics decoders', () => {
   })
 
   it('decodes 237 THREEBAND_WAVEFORMS, 217 BEATS, 218 VOCAL_ACTIVITY, binning, and passive color-lyrics', () => {
-    // 237 packed + unpacked + clamping + binning
+    // 237 packed + unpacked + clamping + binning (field 2 is window duration in ms, e.g. 20 ms)
     const wfBytes = concatBytes(
       pbVarint(1, 44100),
-      pbVarint(2, 1102),
+      pbVarint(2, 20),
       pbPackedInt32(3, [-5, 100, 200, 300]),
       pbVarint(4, 10),
       pbVarint(4, 20),
@@ -582,7 +582,10 @@ describe('Extended metadata protobuf & lyrics decoders', () => {
       pbPackedInt32(5, [5, 250, 15, 25])
     )
     const wf = decodeThreeBandWaveforms(wfBytes)!
+    expect(wf.sampleRate).toBe(44100)
+    expect(wf.sampleWindowSizeMs).toBe(20)
     expect(wf.sampleCount).toBe(4)
+    expect(wf.durationMs).toBe(80)
     expect([...wf.lows]).toEqual([0, 100, 200, 255])
     expect([...wf.mids]).toEqual([10, 20, 30, 40])
     expect([...wf.highs]).toEqual([5, 250, 15, 25])
@@ -590,7 +593,8 @@ describe('Extended metadata protobuf & lyrics decoders', () => {
 
     const binnedWf = binWaveformWire(wf, 2)
     expect(binnedWf.sampleCount).toBe(2)
-    expect(binnedWf.sampleWindowSizeMs).toBeCloseTo(wf.durationMs / 2)
+    expect(binnedWf.sampleWindowSizeMs).toBeCloseTo(40)
+    expect(binnedWf.durationMs).toBe(80)
     expect([...Buffer.from(binnedWf.lows, 'base64')]).toEqual([100, 255])
     expect([...Buffer.from(binnedWf.peaks, 'base64')]).toEqual([250, 255])
 

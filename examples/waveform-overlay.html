@@ -1,0 +1,560 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Spotilocal Waveform Overlay Example</title>
+    <style>
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+      body {
+        background: transparent;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        color: #fff;
+        padding: 12px;
+      }
+      .card {
+        width: 480px;
+        padding: 12px;
+        border-radius: 14px;
+        background: rgba(16, 16, 20, 0.88);
+        backdrop-filter: blur(12px);
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+        isolation: isolate;
+        opacity: 0;
+        transform: translateY(8px);
+        transition:
+          opacity 220ms ease,
+          transform 220ms ease;
+      }
+      .card.visible {
+        opacity: 1;
+        transform: translateY(0);
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      .cover {
+        width: 52px;
+        height: 52px;
+        border-radius: 8px;
+        object-fit: cover;
+        background: rgba(255, 255, 255, 0.08);
+        flex-shrink: 0;
+      }
+      .meta {
+        flex: 1;
+        min-width: 0;
+      }
+      .title {
+        font-size: 15px;
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .subtitle {
+        font-size: 12px;
+        color: rgba(255, 255, 255, 0.72);
+        margin-top: 2px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .waveform-panels {
+        display: none;
+        flex-direction: column;
+        gap: 8px;
+        margin-top: 10px;
+      }
+      .card.has-waveform .waveform-panels {
+        display: flex;
+      }
+      .scroll-wrap {
+        position: relative;
+        width: 456px;
+        height: 64px;
+        border-radius: 8px;
+        overflow: hidden;
+        background: rgba(255, 255, 255, 0.05);
+        contain: paint;
+        transform: translateZ(0);
+      }
+      #scrollCanvas {
+        display: block;
+        width: 456px;
+        height: 64px;
+      }
+      .overview-wrap {
+        width: 456px;
+        height: 30px;
+        border-radius: 6px;
+        overflow: hidden;
+        background: rgba(255, 255, 255, 0.04);
+        contain: paint;
+        transform: translateZ(0);
+      }
+      #overviewSvg {
+        display: block;
+        width: 456px;
+        height: 30px;
+      }
+      .fallback-bar {
+        height: 4px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.16);
+        overflow: hidden;
+        margin-top: 10px;
+      }
+      .card.has-waveform .fallback-bar {
+        display: none;
+      }
+      .fallback-fill {
+        height: 100%;
+        width: 100%;
+        background: #1ed760;
+        transform-origin: left center;
+        transform: scaleX(0);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="card" class="card">
+      <div class="header">
+        <img id="cover" class="cover" alt="" />
+        <div class="meta">
+          <div id="title" class="title"></div>
+          <div id="subtitle" class="subtitle"></div>
+        </div>
+      </div>
+
+      <!-- Shown when `meta?.waveform` is available -->
+      <div class="waveform-panels">
+        <div class="scroll-wrap">
+          <canvas id="scrollCanvas"></canvas>
+        </div>
+        <div class="overview-wrap">
+          <svg
+            id="overviewSvg"
+            width="456"
+            height="30"
+            viewBox="0 0 456 30"
+            shape-rendering="crispEdges"
+          >
+            <defs>
+              <linearGradient
+                id="overviewGrad"
+                gradientUnits="userSpaceOnUse"
+                x1="0"
+                y1="0"
+                x2="456"
+                y2="0"
+              >
+                <stop id="overviewStopPlayed" offset="0%" stop-color="#1ed760" />
+                <stop
+                  id="overviewStopUnplayed"
+                  offset="0%"
+                  stop-color="rgba(255, 255, 255, 0.24)"
+                />
+              </linearGradient>
+            </defs>
+            <path id="overviewPath" fill="url(#overviewGrad)" />
+            <rect id="overviewPlayhead" x="0" y="0" width="2" height="30" fill="#ffffff" />
+          </svg>
+        </div>
+      </div>
+
+      <!-- Graceful fallback when waveform is unavailable (setting off, loading, podcast, local file) -->
+      <div class="fallback-bar">
+        <div id="fallbackFill" class="fallback-fill"></div>
+      </div>
+    </div>
+
+    <script type="module">
+      // In a standalone project outside this repo, import from your bundler
+      // or an ESM CDN such as `https://esm.sh/@spotilocal/client`.
+      import {
+        createSpotilocalClient,
+        downsampleWaveform,
+        getArtworkUrl,
+        getDisplaySubtitle,
+        getTrackMeta,
+        getWaveformWindow
+      } from '../packages/client/dist/index.js'
+
+      const params = new URLSearchParams(window.location.search)
+      const parseParam = (name) => {
+        const raw = params.get(name)
+        return raw !== null && raw.trim() !== '' ? Number(raw) : Number.NaN
+      }
+      const parsedPort = parseParam('port')
+      const port =
+        Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 24872
+      const parsedWindow = parseParam('windowMs')
+      const windowMs =
+        Number.isFinite(parsedWindow) && parsedWindow >= 1000
+          ? Math.min(60_000, parsedWindow)
+          : 8000
+      const parsedBins = parseParam('bins')
+      const overviewBins =
+        Number.isFinite(parsedBins) && parsedBins >= 16
+          ? Math.min(1024, Math.floor(parsedBins))
+          : 152
+      const parsedAnchor = parseParam('anchor')
+      const playheadAnchor =
+        Number.isFinite(parsedAnchor) && parsedAnchor >= 0 && parsedAnchor <= 1
+          ? Math.min(0.95, Math.max(0.05, parsedAnchor))
+          : 0.5
+
+      const CANVAS_WIDTH = 456
+      const CANVAS_HEIGHT = 64
+      const OVERVIEW_WIDTH = 456
+      const OVERVIEW_HEIGHT = 30
+
+      const card = document.getElementById('card')
+      const coverEl = document.getElementById('cover')
+      const titleEl = document.getElementById('title')
+      const subtitleEl = document.getElementById('subtitle')
+      const scrollCanvas = document.getElementById('scrollCanvas')
+      const overviewPath = document.getElementById('overviewPath')
+      const overviewStopPlayed = document.getElementById('overviewStopPlayed')
+      const overviewStopUnplayed = document.getElementById('overviewStopUnplayed')
+      const overviewPlayhead = document.getElementById('overviewPlayhead')
+      const fallbackFill = document.getElementById('fallbackFill')
+
+      const ctx = scrollCanvas.getContext('2d')
+      let currentDpr = 0
+
+      function syncCanvasDpr() {
+        const nextDpr = Math.min(window.devicePixelRatio || 1, 2)
+        if (nextDpr === currentDpr) return
+        currentDpr = nextDpr
+        scrollCanvas.width = Math.round(CANVAS_WIDTH * currentDpr)
+        scrollCanvas.height = Math.round(CANVAS_HEIGHT * currentDpr)
+        ctx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0)
+      }
+      syncCanvasDpr()
+
+      let lastItemKey = null
+      let lastAccent = '#1ed760'
+      let cachedOverviewWaveform = null
+      let lastOverviewX = -1
+      const peakScaleCache = new WeakMap()
+
+      function getPeakScale(waveform) {
+        const cached = peakScaleCache.get(waveform)
+        if (cached !== undefined) return cached
+        let maxPeak = 64
+        const count = Math.min(waveform.sampleCount, waveform.peaks.length)
+        for (let i = 0; i < count; i++) {
+          if (waveform.peaks[i] > maxPeak) maxPeak = waveform.peaks[i]
+        }
+        const scale = 1 / maxPeak
+        peakScaleCache.set(waveform, scale)
+        return scale
+      }
+
+      // Build ONE SVG <path> string from `peaks` snapped to integer pixels (never one <rect> per sample).
+      function buildOverviewPath(waveform, width, height, peakScale) {
+        const overview = downsampleWaveform(waveform, overviewBins, 'max')
+        if (!overview) return ''
+        const count = Math.max(1, overview.sampleCount)
+        const step = width / count
+        const barW = Math.max(1, Math.min(Math.floor(step), Math.round(step * 0.7)))
+        const midY = Math.round(height / 2)
+        const maxHalfH = midY - 2
+        const parts = []
+
+        for (let i = 0; i < overview.sampleCount; i++) {
+          const halfH = Math.max(1, Math.round(overview.peaks[i] * peakScale * maxHalfH))
+          const x = Math.round(i * step)
+          const top = midY - halfH
+          const barH = halfH * 2
+          parts.push(`M${x} ${top}h${barW}v${barH}h-${barW}Z`)
+        }
+        return parts.join('')
+      }
+
+      // Binary search for the first beat timestamp >= targetMs.
+      function findFirstBeatIndex(timesMs, count, targetMs) {
+        let lo = 0
+        let hi = count
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1
+          if (timesMs[mid] < targetMs) lo = mid + 1
+          else hi = mid
+        }
+        return lo
+      }
+
+      const easeInOut = (t) => t * t * (3 - 2 * t)
+
+      function drawWaveformLane(waveform, beats, positionMs, topY, laneHeight, alpha) {
+        const centerMs = positionMs + (0.5 - playheadAnchor) * windowMs
+        const win = getWaveformWindow(waveform, centerMs, windowMs)
+        if (!win) return
+
+        ctx.save()
+        ctx.globalAlpha = alpha
+
+        // Optional beat & downbeat gridlines inside the visible time window
+        if (beats && beats.count > 0) {
+          const beatCount = Math.min(beats.count, beats.timesMs.length, beats.beatInBar.length)
+          const startBeat = findFirstBeatIndex(beats.timesMs, beatCount, win.windowStartMs)
+          for (let b = startBeat; b < beatCount; b++) {
+            const t = beats.timesMs[b]
+            if (t > win.windowEndMs) break
+            const x = ((t - win.windowStartMs) / windowMs) * CANVAS_WIDTH
+            const isDownbeat = beats.beatInBar[b] === 1
+            ctx.fillStyle = isDownbeat ? 'rgba(255, 255, 255, 0.24)' : 'rgba(255, 255, 255, 0.08)'
+            ctx.fillRect(x, topY, isDownbeat ? 1.5 : 1, laneHeight)
+          }
+        }
+
+        // Paint overlaid 3-band continuous mirrored polygons back-to-front: lows -> mids -> highs
+        if (win.sampleCount > 0) {
+          const peakScale = getPeakScale(waveform)
+          const midY = topY + laneHeight / 2
+          const maxHalfH = Math.max(2, laneHeight / 2 - 2)
+          const step = win.sampleWindowSizeMs
+          const xLeft = ((win.startTimeMs - win.windowStartMs) / windowMs) * CANVAS_WIDTH
+          const xRight =
+            ((win.startTimeMs + win.sampleCount * step - win.windowStartMs) / windowMs) *
+            CANVAS_WIDTH
+          const layers = [
+            [waveform.lows, win.lows, '#2653ff'],
+            [waveform.mids, win.mids, '#b86f28'],
+            [waveform.highs, win.highs, '#fff1d6']
+          ]
+
+          for (const [srcBand, band, color] of layers) {
+            const totalSamples = Math.min(waveform.sampleCount, srcBand.length)
+            // Anchor outer edges to the midpoint with adjacent samples mid-track to avoid viewport pinching
+            const hLeft =
+              win.startIndex > 0
+                ? 0.5 * (srcBand[win.startIndex - 1] + band[0]) * peakScale * maxHalfH
+                : 0
+            const hRight =
+              win.endIndex < totalSamples
+                ? 0.5 * (band[win.sampleCount - 1] + srcBand[win.endIndex]) * peakScale * maxHalfH
+                : 0
+
+            ctx.fillStyle = color
+            ctx.beginPath()
+            ctx.moveTo(xLeft, midY - hLeft)
+            for (let i = 0; i < win.sampleCount; i++) {
+              const x =
+                ((win.startTimeMs + (i + 0.5) * step - win.windowStartMs) / windowMs) * CANVAS_WIDTH
+              ctx.lineTo(x, midY - band[i] * peakScale * maxHalfH)
+            }
+            ctx.lineTo(xRight, midY - hRight)
+            ctx.lineTo(xRight, midY + hRight)
+            for (let i = win.sampleCount - 1; i >= 0; i--) {
+              const x =
+                ((win.startTimeMs + (i + 0.5) * step - win.windowStartMs) / windowMs) * CANVAS_WIDTH
+              ctx.lineTo(x, midY + band[i] * peakScale * maxHalfH)
+            }
+            ctx.lineTo(xLeft, midY + hLeft)
+            ctx.closePath()
+            ctx.fill()
+          }
+        }
+
+        ctx.restore()
+      }
+
+      function drawScrollingDecks(decks) {
+        syncCanvasDpr()
+        ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT)
+
+        if (decks.length === 2) {
+          const halfH = CANVAS_HEIGHT / 2
+          drawWaveformLane(
+            decks[0].waveform,
+            decks[0].beats,
+            decks[0].positionMs,
+            0,
+            halfH,
+            decks[0].alpha
+          )
+          drawWaveformLane(
+            decks[1].waveform,
+            decks[1].beats,
+            decks[1].positionMs,
+            halfH,
+            halfH,
+            decks[1].alpha
+          )
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.08)'
+          ctx.fillRect(0, halfH - 0.5, CANVAS_WIDTH, 1)
+        } else if (decks.length === 1) {
+          drawWaveformLane(
+            decks[0].waveform,
+            decks[0].beats,
+            decks[0].positionMs,
+            0,
+            CANVAS_HEIGHT,
+            decks[0].alpha
+          )
+        }
+
+        // Subtle dim over the already-played side + crisp playhead marker
+        const playheadX = playheadAnchor * CANVAS_WIDTH
+        ctx.fillStyle = 'rgba(10, 10, 14, 0.35)'
+        ctx.fillRect(0, 0, playheadX, CANVAS_HEIGHT)
+        ctx.fillStyle = '#ffffff'
+        ctx.fillRect(playheadX - 1, 0, 2, CANVAS_HEIGHT)
+      }
+
+      function updateHeader(item, accent) {
+        const subtitle = getDisplaySubtitle(item)
+        const artUrl = getArtworkUrl(item, 'medium')
+        const key = `${item.uri ?? ''}|${item.name ?? ''}|${subtitle}|${artUrl ?? ''}`
+        if (key !== lastItemKey) {
+          lastItemKey = key
+          titleEl.textContent = item.name ?? ''
+          subtitleEl.textContent = subtitle
+          if (artUrl) {
+            coverEl.src = artUrl
+            coverEl.style.visibility = 'visible'
+          } else {
+            coverEl.removeAttribute('src')
+            coverEl.style.visibility = 'hidden'
+          }
+        }
+        if (accent !== lastAccent) {
+          lastAccent = accent
+          overviewStopPlayed.setAttribute('stop-color', accent)
+          fallbackFill.style.background = accent
+        }
+      }
+
+      // Omit `waveformBins` for full-resolution (~50 Hz) scrolling waveforms;
+      // server automatically pre-warms `queue[0]` in cache for instant track changes.
+      const client = createSpotilocalClient({
+        port,
+        meta: ['colors', 'waveform', 'beats']
+      })
+
+      const stopStatus = client.onStatusChange((status) => {
+        if (status !== 'connected') {
+          card.classList.remove('visible')
+        }
+      })
+
+      const stop = client.onFrame((frame, state) => {
+        if (!frame.item || frame.item.type === 'ad') {
+          card.classList.remove('visible')
+          return
+        }
+
+        // During an active transition, hand off the header & overview at `handoffProgress`
+        // while stacking both decks in the scrolling canvas.
+        const tr = frame.transition
+        const showingFrom = Boolean(tr && tr.progress < tr.handoffProgress)
+        const activeItem = tr ? (showingFrom ? tr.from : tr.to) : frame.item
+        const activePosMs = tr
+          ? showingFrom
+            ? tr.fromPositionMs
+            : tr.toPositionMs
+          : frame.positionMs
+        const activeFallbackProgress = tr
+          ? showingFrom
+            ? tr.fromProgress
+            : tr.toProgress
+          : frame.progress
+
+        const meta = getTrackMeta(state, activeItem)
+        const accent = meta?.colors?.accent ?? '#1ed760'
+        card.classList.add('visible')
+        updateHeader(activeItem, accent)
+
+        const decks = []
+        if (tr) {
+          const ease = easeInOut(Math.min(1, Math.max(0, tr.progress)))
+          const fromMeta = getTrackMeta(state, tr.from)
+          const toMeta = getTrackMeta(state, tr.to)
+          if (fromMeta?.waveform) {
+            decks.push({
+              waveform: fromMeta.waveform,
+              beats: fromMeta.beats,
+              positionMs: tr.fromPositionMs,
+              alpha: 0.28 + 0.72 * (1 - ease)
+            })
+          }
+          if (toMeta?.waveform) {
+            decks.push({
+              waveform: toMeta.waveform,
+              beats: toMeta.beats,
+              positionMs: tr.toPositionMs,
+              alpha: 0.28 + 0.72 * ease
+            })
+          }
+        } else if (meta?.waveform) {
+          decks.push({
+            waveform: meta.waveform,
+            beats: meta.beats,
+            positionMs: frame.positionMs,
+            alpha: 1
+          })
+        }
+
+        if (decks.length === 0) {
+          card.classList.remove('has-waveform')
+          fallbackFill.style.transform = `scaleX(${activeFallbackProgress})`
+          return
+        }
+
+        card.classList.add('has-waveform')
+
+        const overviewWaveform = meta?.waveform ?? decks[0].waveform
+        const overviewPosMs = meta?.waveform ? activePosMs : decks[0].positionMs
+
+        // Rebuild overview SVG path ONLY when `overviewWaveform` identity changes.
+        if (overviewWaveform !== cachedOverviewWaveform) {
+          cachedOverviewWaveform = overviewWaveform
+          lastOverviewX = -1
+          const pathD = buildOverviewPath(
+            overviewWaveform,
+            OVERVIEW_WIDTH,
+            OVERVIEW_HEIGHT,
+            getPeakScale(overviewWaveform)
+          )
+          overviewPath.setAttribute('d', pathD)
+        }
+
+        // Always position waveform playheads against `waveform.durationMs` (not cropped `frame.progress`),
+        // and skip SVG writes until the quantized pixel position actually moves.
+        const wfDurationMs = overviewWaveform.durationMs || frame.durationMs
+        const wfProgress =
+          wfDurationMs > 0 ? Math.min(1, Math.max(0, overviewPosMs / wfDurationMs)) : 0
+        const quantX = Math.round(wfProgress * OVERVIEW_WIDTH * currentDpr) / currentDpr
+        if (quantX !== lastOverviewX) {
+          lastOverviewX = quantX
+          const pct = `${((quantX / OVERVIEW_WIDTH) * 100).toFixed(3)}%`
+          overviewStopPlayed.setAttribute('offset', pct)
+          overviewStopUnplayed.setAttribute('offset', pct)
+          overviewPlayhead.setAttribute(
+            'x',
+            String(Math.min(OVERVIEW_WIDTH - 2, Math.max(0, Math.round(quantX - 1))))
+          )
+        }
+
+        drawScrollingDecks(decks)
+      })
+
+      client.connect()
+
+      window.addEventListener('beforeunload', () => {
+        stop()
+        stopStatus()
+        client.disconnect()
+      })
+    </script>
+  </body>
+</html>
