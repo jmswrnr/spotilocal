@@ -11,6 +11,7 @@ describe('sanitizeUserSettingsPatch', () => {
   it('accepts valid boolean, textFormat, and webWidgetPort values and rejects invalid/unknown keys', () => {
     const patch = sanitizeUserSettingsPatch({
       saveTextFiles: true,
+      allowExtraMetadata: true,
       enableHistory: 'yes',
       webWidgetPort: 24872,
       textFormat: '{artist} - {track}',
@@ -20,9 +21,11 @@ describe('sanitizeUserSettingsPatch', () => {
     })
     expect(patch).toEqual({
       saveTextFiles: true,
+      allowExtraMetadata: true,
       webWidgetPort: 24872,
       textFormat: '{artist} - {track}'
     })
+    expect(sanitizeUserSettingsPatch({ allowExtraMetadata: 'yes' })).toEqual({})
   })
 
   it('rejects prototype pollution, non-objects, out-of-range ports, and oversized textFormat', () => {

@@ -3,7 +3,43 @@ import { DEFAULT_RELEASES_URL } from './update-check'
 const ALLOWED_SPOTIFY_AUTH_HOST_RE =
   /(^|\.)(spotify\.com|accounts\.google\.com|accounts\.youtube\.com|appleid\.apple\.com|idmsa\.apple\.com|facebook\.com|auth\.meta\.com)$/i
 
+const ALLOWED_SPOTIFY_TOKEN_HOSTS = new Set([
+  'spclient.wg.spotify.com',
+  'api-partner.spotify.com',
+  'api.spotify.com'
+])
+const REGIONAL_SPCLIENT_HOST_RE = /^[a-z0-9-]+-spclient\.spotify\.com$/i
+
 const HTTP_REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308])
+
+export const isAllowedSpotifyTokenHost = (rawUrl: string): boolean => {
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'https:' || parsed.port || parsed.username || parsed.password) {
+      return false
+    }
+    const host = parsed.hostname.toLowerCase()
+    return ALLOWED_SPOTIFY_TOKEN_HOSTS.has(host) || REGIONAL_SPCLIENT_HOST_RE.test(host)
+  } catch {
+    return false
+  }
+}
+
+export const extractBearerToken = (headers: Record<string, string> | undefined): string | null => {
+  if (!headers) {
+    return null
+  }
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === 'authorization' && typeof value === 'string') {
+      const match = /^Bearer\s+([^\s]+)$/i.exec(value.trim())
+      if (match && match[1].length >= 10 && match[1].length <= 4096) {
+        return match[1]
+      }
+      return null
+    }
+  }
+  return null
+}
 
 export const ALLOWED_SPOTIFY_PERMISSIONS = new Set([
   'mediaKeySystem',

@@ -281,4 +281,141 @@ describe('Text and Album File Exports (ads, episodes, chapters, local files)', (
       expect(fs.writeFile).not.toHaveBeenCalled()
     }
   )
+
+  spotiTest(
+    'freezes text, album, and image file exports during Mix Editor transition previews while honoring disable/delete and logout reset',
+    async ({ trackData, state1337TrackPlaying }) => {
+      await import('../index')
+      const { applicationStore } = await import('../../state')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV1 } = await import('../api-handlers')
+      const { resetPlaybackState } = await import('../resolver')
+
+      applicationStore.setState({
+        userSettings: {
+          ...DEFAULT_USER_SETTINGS,
+          saveTextFiles: true,
+          saveMediumImage: true,
+          emptyFilesWhenPaused: true
+        }
+      })
+
+      handleSpotifyTrackDataV1(trackData)
+      handleSpotifyPlayerState(state1337TrackPlaying)
+
+      await vi.waitFor(() => {
+        expect(fs.writeFile).toHaveBeenCalledWith(
+          path.join('/mocked-output/dir/Output/', 'Spotilocal_Track.txt'),
+          expect.any(String)
+        )
+      })
+
+      vi.clearAllMocks()
+
+      // Entering a Mix Editor transition preview (`track.metadata.is_transition_preview === 'true'`)
+      // must FREEZE all text/album/image file writes (zero writes during preview!), while live state exposes `isTransitionPreview: true`.
+      handleSpotifyPlayerState({
+        timestamp: String(Number(state1337TrackPlaying.timestamp) + 2000),
+        duration: '200000',
+        position_as_of_timestamp: '1000',
+        is_playing: true,
+        is_paused: false,
+        playback_id: 'pb-preview-1',
+        context_uri: 'spotify:playlist:mix1',
+        track: {
+          uri: 'spotify:track:previewTrack',
+          metadata: {
+            title: 'Preview Only Song',
+            album_title: 'Preview Album',
+            artist_name: 'Preview Artist',
+            is_transition_preview: 'true'
+          }
+        }
+      })
+
+      expect(applicationStore.getState().isTransitionPreview).toBe(true)
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(fs.writeFile).not.toHaveBeenCalled()
+
+      // Exiting preview back into a real track immediately resumes text, album, and image writes!
+      handleSpotifyPlayerState({
+        timestamp: String(Number(state1337TrackPlaying.timestamp) + 4000),
+        duration: '220000',
+        position_as_of_timestamp: '500',
+        is_playing: true,
+        is_paused: false,
+        playback_id: 'pb-real-after-preview',
+        context_uri: 'spotify:playlist:mix1',
+        track: {
+          uri: 'spotify:track:afterPreview',
+          metadata: {
+            title: 'Real Resumed Song',
+            album_title: 'Real Resumed Album',
+            artist_name: 'Real Resumed Artist',
+            image_url: 'https://i.scdn.co/image/resumed-med'
+          }
+        }
+      })
+      expect(applicationStore.getState().isTransitionPreview).toBe(false)
+      await vi.waitFor(() => {
+        expect(fs.writeFile).toHaveBeenCalledWith(
+          path.join('/mocked-output/dir/Output/', 'Spotilocal_Track.txt'),
+          'Real Resumed Song'
+        )
+        expect(fs.writeFile).toHaveBeenCalledWith(
+          path.join('/mocked-output/dir/Output/', 'Spotilocal_Album.txt'),
+          'Real Resumed Album'
+        )
+        expect(fs.writeFile).toHaveBeenCalledWith(
+          path.join('/mocked-output/dir/Output/', 'Spotilocal_Medium.png'),
+          expect.anything()
+        )
+      })
+
+      // Re-enter preview before testing disable/delete and logout resets
+      vi.clearAllMocks()
+      handleSpotifyPlayerState({
+        timestamp: String(Number(state1337TrackPlaying.timestamp) + 6000),
+        duration: '200000',
+        position_as_of_timestamp: '1000',
+        is_playing: true,
+        is_paused: false,
+        playback_id: 'pb-preview-2',
+        track: {
+          uri: 'spotify:track:previewTrack2',
+          metadata: { title: 'Preview Again', is_transition_preview: 'true' }
+        }
+      })
+      expect(applicationStore.getState().isTransitionPreview).toBe(true)
+
+      // Disabling saveTextFiles while previewing STILL deletes files cleanly!
+      applicationStore.setState((s) => ({
+        userSettings: { ...s.userSettings, saveTextFiles: false }
+      }))
+      await vi.waitFor(() => {
+        expect(fs.unlink).toHaveBeenCalledWith(
+          path.join('/mocked-output/dir/Output/', 'Spotilocal_Track.txt')
+        )
+      })
+
+      // Re-enable, stay in preview, and verify logout (resetPlaybackState) clears preview & blanks files
+      vi.clearAllMocks()
+      applicationStore.setState((s) => ({
+        isTransitionPreview: true,
+        rawIsTransitionPreview: true,
+        userSettings: { ...s.userSettings, saveTextFiles: true }
+      }))
+      await Promise.resolve()
+      expect(fs.writeFile).not.toHaveBeenCalled()
+
+      resetPlaybackState()
+      await vi.waitFor(() => {
+        expect(applicationStore.getState().isTransitionPreview).toBe(false)
+        expect(fs.writeFile).toHaveBeenCalledWith(
+          path.join('/mocked-output/dir/Output/', 'Spotilocal_Track.txt'),
+          ''
+        )
+      })
+    }
+  )
 })

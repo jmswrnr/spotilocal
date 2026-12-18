@@ -36,13 +36,14 @@ export const transparent1px = Buffer.from(
 
 export const DEFAULT_USER_SETTINGS: UserSettings = {
   emptyFilesWhenPaused: true,
-  saveTextFiles: true,
+  saveTextFiles: false,
   textFormat: DEFAULT_TEXT_FORMAT,
   saveSmallImage: false,
-  saveMediumImage: true,
+  saveMediumImage: false,
   saveLargeImage: false,
-  enableWebWidget: true,
+  enableWebWidget: false,
   webWidgetPort: SPOTILOCAL_DEFAULT_PORT,
+  allowExtraMetadata: false,
   enableHistory: false,
   runOnStartup: false,
   receiveBetaUpdates: null

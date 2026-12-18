@@ -636,9 +636,10 @@ describe('Mix & Crossfade transition lifecycle', () => {
   spotiTest('diffUserState returns minimal top-level patch and null when unchanged', async () => {
     const { diffUserState } = await import('../web-widget')
     const base = {
-      schemaVersion: 2 as const,
+      schemaVersion: 3 as const,
       isPlaying: true,
-      isShuffling: false,
+      isTransitionPreview: false,
+      shuffleMode: 'off' as const,
       repeatMode: 'off' as const,
       positionMs: 1000,
       durationMs: 200000,
@@ -1166,14 +1167,15 @@ describe('Mix & Crossfade transition lifecycle', () => {
 
         // resetPlaybackState clears options, previous, and metadata caches
         applicationStore.setState({
-          isShuffling: true,
+          shuffleMode: 'smart',
           repeatMode: 'track',
           systemClockOffset: 250
         })
         resetPlaybackState()
         const afterReset = applicationStore.getState()
-        expect(afterReset.isShuffling).toBe(false)
+        expect(afterReset.shuffleMode).toBe('off')
         expect(afterReset.repeatMode).toBe('off')
+        expect(afterReset.playbackSpeed).toBe(0)
         expect(afterReset.previous).toEqual([])
         expect(afterReset.trackMap).toEqual({})
         expect(afterReset.systemClockOffset).toBe(0)
@@ -1565,6 +1567,214 @@ describe('Mix & Crossfade transition lifecycle', () => {
           ? activeAfterCanvas.to.canvas
           : null
       ).toBe('https://canvaz.scdn.co/mix-krack.mp4')
+    }
+  )
+
+  spotiTest(
+    'v3 transitions: divides overlap by incomingSpeed, guards fade_out_duration === 0, computes queue[1..].transitionIn.startsAtMs for Crossfade, and exposes Mix alignment cue fields',
+    async () => {
+      await import('./resolver')
+      const { applicationStore } = await import('../state')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } = await import('./api-handlers')
+      const { detectIncomingTransition } = await import('./transition')
+
+      // 1. detectIncomingTransition divides by incomingSpeed on beatmatched Mix & guards fade_out_duration === '0'
+      const trackA = {
+        type: 'track' as const,
+        uri: 'spotify:track:a',
+        name: 'Track A',
+        durationMs: 200_000,
+        uid: 'ua',
+        source: 'context' as const,
+        playbackId: 'pb-a',
+        isLocal: false,
+        isExplicit: false,
+        canvas: null,
+        images: null,
+        album: { uri: null, name: 'A', images: null },
+        artists: []
+      }
+      const zeroFade = detectIncomingTransition({
+        outgoing: {
+          playbackId: 'pb-a',
+          rawTrackUri: 'spotify:track:a',
+          current: trackA,
+          isPlaying: true,
+          positionMs: 199_900,
+          durationMs: 200_000,
+          metaDurationMs: 200_000,
+          playbackSpeed: 1,
+          lastUpdatedAt: 1000,
+          serverLastUpdatedAt: 1000,
+          metadata: { 'audio.fade_out_duration': '0' },
+          isPreview: false
+        },
+        incomingPlaybackId: 'pb-b0',
+        incomingTrackUri: 'spotify:track:b',
+        incomingMetadata: { 'audio.fade_overlap': '10000' },
+        incomingPositionMs: 0,
+        incomingIsPlaying: true,
+        incomingPlaybackSpeed: 1,
+        incomingAnchorAt: 1100,
+        incomingServerAnchorAt: 1100
+      })
+      expect(zeroFade).toBeNull()
+
+      const speedDivided = detectIncomingTransition({
+        outgoing: {
+          playbackId: 'pb-a',
+          rawTrackUri: 'spotify:track:a',
+          current: trackA,
+          isPlaying: true,
+          positionMs: 185_000,
+          durationMs: 185_000,
+          metaDurationMs: 200_000,
+          playbackSpeed: 1,
+          lastUpdatedAt: 1000,
+          serverLastUpdatedAt: 1000,
+          metadata: { 'audio.fade_out_duration': '15000', 'audio.fade_out_start_time': '185000' },
+          isPreview: false
+        },
+        incomingPlaybackId: 'pb-b1',
+        incomingTrackUri: 'spotify:track:b',
+        incomingMetadata: {
+          'audio.fade_in_start_time': '2000',
+          'audio.fade_overlap': '15000',
+          'audio.fade_in_curves': JSON.stringify([{ start_point: 0, end_point: 1, fade_curve: [] }])
+        },
+        incomingPositionMs: 3000, // 1000 audio ms past fade_in_start_time at 0.5x speed = 2000 wall-clock ms!
+        incomingIsPlaying: true,
+        incomingPlaybackSpeed: 0.5,
+        incomingAnchorAt: 1000,
+        incomingServerAnchorAt: 1000
+      })
+      expect(speedDivided).not.toBeNull()
+      expect(speedDivided?.initialElapsedMs).toBe(2_000)
+
+      // Crossfade also divides initialElapsedMs by incomingSpeed
+      const crossfadeSpeedDivided = detectIncomingTransition({
+        outgoing: {
+          playbackId: 'pb-a',
+          rawTrackUri: 'spotify:track:a',
+          current: trackA,
+          isPlaying: true,
+          positionMs: 195_000,
+          durationMs: 195_000,
+          metaDurationMs: 200_000,
+          playbackSpeed: 1,
+          lastUpdatedAt: 1000,
+          serverLastUpdatedAt: 1000,
+          metadata: {},
+          isPreview: false
+        },
+        incomingPlaybackId: 'pb-b2',
+        incomingTrackUri: 'spotify:track:b',
+        incomingMetadata: {},
+        incomingPositionMs: 1000, // 1000 audio ms at 2x speed = 500 wall-clock ms!
+        incomingIsPlaying: true,
+        incomingPlaybackSpeed: 2,
+        incomingAnchorAt: 1000,
+        incomingServerAnchorAt: 1000
+      })
+      expect(crossfadeSpeedDivided).not.toBeNull()
+      expect(crossfadeSpeedDivided?.kind).toBe('crossfade')
+      expect(crossfadeSpeedDivided?.initialElapsedMs).toBe(500)
+
+      // 2. Crossfade queue[1].transitionIn.startsAtMs is computed from queue[0].durationMs!
+      handleSpotifyTrackDataV2([
+        {
+          uri: 'spotify:track:cf0',
+          name: 'CF 0',
+          duration: { totalMilliseconds: 180_000 },
+          albumOfTrack: { uri: 'spotify:album:cf0', name: 'CF 0', coverArt: { sources: [] } },
+          artists: { items: [{ uri: 'spotify:artist:cf', profile: { name: 'CF' } }] }
+        },
+        {
+          uri: 'spotify:track:cf1',
+          name: 'CF 1',
+          duration: { totalMilliseconds: 200_000 },
+          albumOfTrack: { uri: 'spotify:album:cf1', name: 'CF 1', coverArt: { sources: [] } },
+          artists: { items: [{ uri: 'spotify:artist:cf', profile: { name: 'CF' } }] }
+        },
+        {
+          uri: 'spotify:track:cf2',
+          name: 'CF 2',
+          duration: { totalMilliseconds: 220_000 },
+          albumOfTrack: { uri: 'spotify:album:cf2', name: 'CF 2', coverArt: { sources: [] } },
+          artists: { items: [{ uri: 'spotify:artist:cf', profile: { name: 'CF' } }] }
+        }
+      ])
+
+      handleSpotifyPlayerState({
+        timestamp: '100000',
+        is_paused: false,
+        position_as_of_timestamp: '1000',
+        duration: '175000', // 180s - 5s crossfade
+        playback_speed: 1,
+        playback_id: 'pb-cf0',
+        track: {
+          uri: 'spotify:track:cf0',
+          metadata: { duration: '180000' }
+        },
+        next_tracks: [
+          { uri: 'spotify:track:cf1', metadata: {} },
+          { uri: 'spotify:track:cf2', metadata: {} }
+        ]
+      })
+      const cfState = applicationStore.getState()
+      expect(cfState.queue[0].transitionIn).toEqual({
+        kind: 'crossfade',
+        startsAtMs: 175_000,
+        durationMs: 5_000,
+        handoffMs: 2_500
+      })
+      // queue[1].transitionIn.startsAtMs = 200_000 - 5_000 = 195_000!
+      expect(cfState.queue[1].transitionIn).toEqual({
+        kind: 'crossfade',
+        startsAtMs: 195_000,
+        durationMs: 5_000,
+        handoffMs: 2_500
+      })
+
+      // 3. Mix upcoming transition exposes alignment cue fields (fromFadeDurationMs, toStartMs, toFadeDurationMs)
+      handleSpotifyPlayerState({
+        timestamp: '110000',
+        is_paused: false,
+        position_as_of_timestamp: '5000',
+        duration: '165000',
+        playback_speed: 1,
+        playback_id: 'pb-mix-cue',
+        track: {
+          uri: 'spotify:track:cf0',
+          metadata: {
+            duration: '180000',
+            'audio.fade_out_duration': '15000',
+            'audio.fade_out_curves': JSON.stringify([
+              { start_point: 0, end_point: 1, fade_curve: [] }
+            ])
+          }
+        },
+        next_tracks: [
+          {
+            uri: 'spotify:track:cf1',
+            metadata: {
+              'audio.fade_overlap': '15000',
+              'audio.fade_in_start_time': '4000',
+              'audio.fade_in_duration': '12000',
+              'audio.fade_in_curves': JSON.stringify([
+                { start_point: 0, end_point: 1, fade_curve: [] }
+              ])
+            }
+          }
+        ]
+      })
+      const mixState = applicationStore.getState()
+      expect(mixState.transition?.status).toBe('upcoming')
+      if (mixState.transition?.status === 'upcoming') {
+        expect(mixState.transition.fromFadeDurationMs).toBe(15_000)
+        expect(mixState.transition.toStartMs).toBe(4_000)
+        expect(mixState.transition.toFadeDurationMs).toBe(12_000)
+      }
     }
   )
 })

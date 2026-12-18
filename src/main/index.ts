@@ -18,10 +18,12 @@ import appIcon from '../../resources/icon.png?asset'
 import {
   handleSpotifyCanvasData,
   handleSpotifyClusterData,
+  handleSpotifyEpisodeDataV2,
   handleSpotifyPlayerState,
   handleSpotifyTrackDataV1,
   handleSpotifyTrackDataV2
 } from './spotify/api-handlers'
+import { extendedMetadataFetcher } from './spotify/extended-metadata'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
 import {
   applicationStore,
@@ -45,8 +47,10 @@ import { clearHistory, flushPendingHistoryWrite } from './spotify/file-exports/h
 import { sanitizeUserSettingsPatch } from './settings-sanitize'
 import {
   classifySpotifyLoginResponse,
+  extractBearerToken,
   isAllowedSpotifyNavigationUrl,
   isAllowedSpotifyPermission,
+  isAllowedSpotifyTokenHost,
   isSpotifyPlayerOrigin,
   resolveSafeExternalReleaseUrl
 } from './security'
@@ -616,6 +620,7 @@ if (!gotTheLock) {
       .getUserAgent()
       .replace(/\s*(Electron|Spotilocal)\/\S+/gi, '')
     spotifyWindow.webContents.setUserAgent(cleanUserAgent)
+    extendedMetadataFetcher.setUserAgent(cleanUserAgent)
 
     // Prevent unexpected popups, webviews, and arbitrary off-origin navigations.
     spotifyWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
@@ -649,6 +654,29 @@ if (!gotTheLock) {
       (webContents, permission, requestingOrigin) => {
         const origin = requestingOrigin || webContents?.getURL()
         return isAllowedSpotifyPermission(origin, permission)
+      }
+    )
+
+    spotifyWindow.webContents.session.webRequest.onBeforeSendHeaders(
+      { urls: ['https://*.spotify.com/*'] },
+      (details, callback) => {
+        try {
+          if (
+            !isLoggingOut &&
+            spotifyWindow &&
+            !spotifyWindow.isDestroyed() &&
+            details.webContentsId === spotifyWindow.webContents.id &&
+            applicationStore.getState().isLoggedIn !== false &&
+            isAllowedSpotifyTokenHost(details.url)
+          ) {
+            const token = extractBearerToken(details.requestHeaders)
+            if (token) {
+              extendedMetadataFetcher.setAccessToken(token)
+            }
+          }
+        } finally {
+          callback({})
+        }
       }
     )
 
@@ -940,11 +968,38 @@ if (!gotTheLock) {
       handleSpotifyTrackDataV2(tracks)
     })
 
+    ipcMain.on('spotify-episode-data-v2', (event, episodes) => {
+      if (!isFromSpotifyWindow(event)) {
+        return
+      }
+      handleSpotifyEpisodeDataV2(episodes)
+    })
+
     ipcMain.on('spotify-canvas-data', (event, canvas) => {
       if (!isFromSpotifyWindow(event)) {
         return
       }
       handleSpotifyCanvasData(canvas)
+    })
+
+    ipcMain.on('spotify-extended-metadata', (event, rawBytes) => {
+      if (!isFromSpotifyWindow(event)) {
+        return
+      }
+      if (rawBytes instanceof Uint8Array) {
+        extendedMetadataFetcher.handlePassiveExtendedMetadata(rawBytes)
+      } else if (rawBytes instanceof ArrayBuffer) {
+        extendedMetadataFetcher.handlePassiveExtendedMetadata(new Uint8Array(rawBytes))
+      }
+    })
+
+    ipcMain.on('spotify-lyrics-data', (event, payload) => {
+      if (!isFromSpotifyWindow(event) || !payload || typeof payload !== 'object') {
+        return
+      }
+      extendedMetadataFetcher.handlePassiveLyricsData(
+        payload as { trackUri?: unknown; status?: unknown; payload?: unknown }
+      )
     })
 
     ipcMain.on('spotify-dealer-status', (event, payload) => {
@@ -1089,6 +1144,7 @@ if (!gotTheLock) {
     app.on('before-quit', (event) => {
       isQuitting = true
       spotifyWatchdog.stop()
+      extendedMetadataFetcher.resetSession({ wipeToken: true })
       powerMonitor.off('suspend', handleSystemSuspend)
       powerMonitor.off('resume', handleSystemResume)
       powerMonitor.off('lock-screen', handleScreenLock)

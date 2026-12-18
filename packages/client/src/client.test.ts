@@ -3,19 +3,38 @@ import {
   SPOTILOCAL_DEFAULT_PORT,
   SPOTILOCAL_SCHEMA_VERSION,
   SpotilocalClientError,
+  applySpotilocalMessage,
+  applySpotilocalMetaPatch,
   applySpotilocalPatch,
+  createBeatTracker,
   createSpotilocalClient,
+  downsampleWaveform,
   evaluateCurve,
   fetchSpotilocalHealth,
   fetchSpotilocalState,
+  getAlbumMeta,
+  getArtistMeta,
   getArtworkUrl,
+  getBeatStateAt,
+  getCanvasMeta,
+  getCanvasUrl,
+  getCollectionUrl,
+  getContextMeta,
   getDisplaySubtitle,
+  getLyricLineAt,
   getPlaybackFrame,
   getPositionMs,
   getProgress,
   getSpotifyUrl,
+  getTrackMeta,
+  getWaveformWindow,
   parseSpotilocalMessage,
+  parseSpotifyUri,
+  sampleVocalsAt,
+  sampleWaveformAt,
   type SpotilocalCurrent,
+  type SpotilocalCurrentPlayable,
+  type SpotilocalQueuedItem,
   type SpotilocalState,
   type SpotilocalWebSocketConstructor,
   type SpotilocalWebSocketLike
@@ -26,7 +45,8 @@ type FakeWsListener = (...args: never[]) => void
 const makeTrackState = (overrides: Partial<SpotilocalState> = {}): SpotilocalState => ({
   schemaVersion: SPOTILOCAL_SCHEMA_VERSION,
   isPlaying: true,
-  isShuffling: false,
+  isTransitionPreview: false,
+  shuffleMode: 'off',
   repeatMode: 'off',
   positionMs: 10_000,
   durationMs: 100_000,
@@ -38,6 +58,10 @@ const makeTrackState = (overrides: Partial<SpotilocalState> = {}): SpotilocalSta
     type: 'track',
     uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT',
     name: 'Never Gonna Give You Up',
+    durationMs: 100_000,
+    uid: 'uid-a',
+    source: 'context',
+    playbackId: 'pb-a',
     isLocal: false,
     isExplicit: false,
     canvas: 'https://canvaz.scdn.co/test.mp4',
@@ -115,14 +139,25 @@ describe('artwork, subtitle, and URL helpers', () => {
         type: 'episode',
         uri: 'spotify:episode:abc',
         name: 'Ep 1',
+        durationMs: 600_000,
+        uid: 'uid-ep',
+        source: 'context',
+        playbackId: 'pb-ep',
         isExplicit: null,
         images: null,
         show: { uri: 'spotify:show:xyz', name: 'Great Podcast', publisher: 'Pub', images: null }
       })
     ).toBe('Great Podcast')
-    expect(getDisplaySubtitle({ type: 'ad', uri: 'spotify:ad:1', name: 'Ad', images: null })).toBe(
-      ''
-    )
+    expect(
+      getDisplaySubtitle({
+        type: 'ad',
+        uri: 'spotify:ad:1',
+        name: 'Ad',
+        uid: null,
+        playbackId: 'pb-ad',
+        images: null
+      })
+    ).toBe('')
   })
 
   it('converts Spotify URIs to open.spotify.com URLs and rejects local/ad URIs', () => {
@@ -227,7 +262,8 @@ describe('HTTP helpers', () => {
             version: '1.0.0',
             schemaVersion: SPOTILOCAL_SCHEMA_VERSION,
             isLoggedIn: true,
-            isPlaying: true
+            isPlaying: true,
+            capabilities: { extraMetadata: false, passiveLyrics: true }
           }),
           { status: 200 }
         )
@@ -238,7 +274,7 @@ describe('HTTP helpers', () => {
     const health = await fetchSpotilocalHealth({
       fetch: mockFetch as unknown as typeof globalThis.fetch
     })
-    expect(health.schemaVersion).toBe(2)
+    expect(health.schemaVersion).toBe(3)
 
     const state = await fetchSpotilocalState({
       fetch: mockFetch as unknown as typeof globalThis.fetch
@@ -248,16 +284,34 @@ describe('HTTP helpers', () => {
 })
 
 describe('transition, curve, patch, and frame-loop helpers', () => {
-  const trackB: SpotilocalCurrent = {
+  const trackB: SpotilocalCurrentPlayable = {
     type: 'track',
     uri: 'spotify:track:trackB',
     name: 'Track B',
+    durationMs: 280_890,
+    uid: 'uid-b',
+    source: 'context',
+    playbackId: 'pb-b',
     isLocal: false,
     isExplicit: null,
     canvas: 'https://canvaz.scdn.co/trackB.mp4',
     images: null,
     album: { uri: 'spotify:album:b', name: 'Album B', images: null },
     artists: [{ uri: 'spotify:artist:b', name: 'Artist B' }]
+  }
+  const queuedTrackB: SpotilocalQueuedItem = {
+    type: 'track',
+    uri: trackB.uri,
+    name: trackB.name,
+    durationMs: 280_890,
+    uid: 'uid-b',
+    source: 'context',
+    isLocal: false,
+    isExplicit: null,
+    canvas: null,
+    images: null,
+    album: trackB.album,
+    artists: trackB.artists
   }
 
   it('evaluates polyline curves including step discontinuities', () => {
@@ -296,18 +350,8 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
         startsAtMs: 227_120,
         durationMs: 15_000,
         handoffMs: 7_500,
-        from: base.current!,
-        to: {
-          type: 'track',
-          uri: trackB.uri,
-          name: trackB.name,
-          isLocal: false,
-          isExplicit: null,
-          canvas: null,
-          images: null,
-          album: trackB.album,
-          artists: trackB.artists
-        },
+        from: base.current as SpotilocalCurrentPlayable,
+        to: queuedTrackB,
         curves: null,
         effects: null
       }
@@ -333,7 +377,7 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
         elapsedMs: 0,
         durationMs: 15_000,
         handoffMs: 7_500,
-        from: base.current!,
+        from: base.current as SpotilocalCurrentPlayable,
         to: trackB,
         fromTiming: { positionMs: 227_120, durationMs: 242_120, playbackSpeed: 1 },
         toTiming: { positionMs: 21_330, durationMs: 280_890, playbackSpeed: 0.948 },
@@ -384,15 +428,7 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
     const initial = makeTrackState({
       queue: [
         {
-          type: 'track',
-          uri: trackB.uri,
-          name: trackB.name,
-          isLocal: false,
-          isExplicit: null,
-          canvas: null,
-          images: null,
-          album: trackB.album,
-          artists: trackB.artists,
+          ...queuedTrackB,
           transitionIn: null
         }
       ]
@@ -487,12 +523,12 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
         type: 'episode',
         uri: 'spotify:episode:1',
         name: 'Ep',
-        isLocal: false,
+        durationMs: 600_000,
+        uid: 'uid-e1',
+        source: 'context',
         isExplicit: null,
-        canvas: null,
         images: null,
-        album: { uri: 'spotify:show:1', name: 'My Show', images: null },
-        artists: []
+        show: { uri: 'spotify:show:1', name: 'My Show', publisher: 'Pub', images: null }
       })
     ).toBe('My Show')
     expect(
@@ -500,12 +536,17 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
         type: 'chapter',
         uri: 'spotify:chapter:1',
         name: 'Ch',
-        isLocal: false,
+        durationMs: 900_000,
+        uid: 'uid-c1',
+        source: 'context',
         isExplicit: null,
-        canvas: null,
         images: null,
-        album: { uri: 'spotify:audiobook:1', name: 'My Book', images: null },
-        artists: [{ uri: null, name: 'Author' }]
+        audiobook: {
+          uri: 'spotify:audiobook:1',
+          name: 'My Book',
+          authors: [{ uri: null, name: 'Author' }],
+          images: null
+        }
       })
     ).toBe('My Book')
   })
@@ -723,7 +764,7 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
             elapsedMs: 100,
             durationMs: Number.NaN,
             handoffMs: Number.NaN,
-            from: makeTrackState().current!,
+            from: makeTrackState().current as SpotilocalCurrentPlayable,
             to: trackB,
             fromTiming: { positionMs: 0, durationMs: 1000, playbackSpeed: 1 },
             toTiming: { positionMs: 0, durationMs: 1000, playbackSpeed: 1 },
@@ -745,7 +786,7 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
             elapsedMs: 500,
             durationMs: 1000,
             handoffMs: Number.NaN,
-            from: makeTrackState().current!,
+            from: makeTrackState().current as SpotilocalCurrentPlayable,
             to: trackB,
             fromTiming: { positionMs: 0, durationMs: 1000, playbackSpeed: 1 },
             toTiming: { positionMs: 0, durationMs: 1000, playbackSpeed: 1 },
@@ -844,7 +885,7 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
     ;(globalThis as unknown as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = undefined
     try {
       vi.setSystemTime(1_000_000)
-      const trackA = makeTrackState().current!
+      const trackA = makeTrackState().current as SpotilocalCurrentPlayable
       const sockets: Array<{ emit: (type: string, arg?: unknown) => void }> = []
       class NodeFakeSocket implements SpotilocalWebSocketLike {
         readyState = 1
@@ -977,10 +1018,29 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
       expect(typeof mod.getDisplaySubtitle).toBe('function')
       expect(typeof mod.getSpotifyUrl).toBe('function')
       expect(typeof mod.parseSpotilocalMessage).toBe('function')
+      expect(typeof mod.applySpotilocalMessage).toBe('function')
       expect(typeof mod.applySpotilocalPatch).toBe('function')
       expect(typeof mod.fetchSpotilocalHealth).toBe('function')
       expect(typeof mod.fetchSpotilocalState).toBe('function')
-      expect(mod.SPOTILOCAL_SCHEMA_VERSION).toBe(2)
+      expect(typeof mod.applySpotilocalMetaPatch).toBe('function')
+      expect(typeof mod.parseSpotifyUri).toBe('function')
+      expect(typeof mod.getCollectionUrl).toBe('function')
+      expect(typeof mod.getTrackMeta).toBe('function')
+      expect(typeof mod.getAlbumMeta).toBe('function')
+      expect(typeof mod.getArtistMeta).toBe('function')
+      expect(typeof mod.getContextMeta).toBe('function')
+      expect(typeof mod.getCanvasMeta).toBe('function')
+      expect(typeof mod.getCanvasUrl).toBe('function')
+      expect(typeof mod.sampleWaveformAt).toBe('function')
+      expect(typeof mod.getWaveformWindow).toBe('function')
+      expect(typeof mod.downsampleWaveform).toBe('function')
+      expect(typeof mod.sampleVocalsAt).toBe('function')
+      expect(typeof mod.getBeatStateAt).toBe('function')
+      expect(typeof mod.createBeatTracker).toBe('function')
+      expect(typeof mod.getLyricLineAt).toBe('function')
+      expect('DEFAULT_WAVEFORM_COLORS' in mod).toBe(false)
+      expect('DEFAULT_WAVEFORM_GAMMA' in mod).toBe(false)
+      expect(mod.SPOTILOCAL_SCHEMA_VERSION).toBe(3)
 
       const sockets: Array<{ emit: (type: string, event?: unknown) => void }> = []
       class BuiltFakeSocket implements SpotilocalWebSocketLike {
@@ -1029,7 +1089,7 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
     expect(getPlaybackFrame(null)).toBeNull()
     expect(getPlaybackFrame(undefined)).toBeNull()
 
-    const trackA = makeTrackState().current!
+    const trackA = makeTrackState().current as SpotilocalCurrentPlayable
 
     // Normal track playback (no transition)
     const normalState = makeTrackState({
@@ -1056,17 +1116,7 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
         durationMs: 10_000,
         handoffMs: 5_000,
         from: trackA,
-        to: {
-          type: 'track',
-          uri: trackB.uri,
-          name: trackB.name,
-          isLocal: false,
-          isExplicit: null,
-          canvas: null,
-          images: null,
-          album: trackB.album,
-          artists: trackB.artists
-        },
+        to: queuedTrackB,
         curves: null,
         effects: null
       }
@@ -1246,7 +1296,7 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
       sockets[0].emit('open')
 
       // 1. Track A plays -> renders track progress
-      const trackA = makeTrackState().current!
+      const trackA = makeTrackState().current as SpotilocalCurrentPlayable
       sockets[0].emit('message', {
         data: JSON.stringify({
           command: 'state',
@@ -1583,5 +1633,1011 @@ describe('transition, curve, patch, and frame-loop helpers', () => {
       name: 'SpotilocalClientError',
       code: 'invalid_message'
     })
+  })
+})
+
+const bytesToBase64 = (bytes: Uint8Array): string => {
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i])
+  }
+  return btoa(binary)
+}
+
+const float32ToBase64 = (values: number[]): string => {
+  const buf = new ArrayBuffer(values.length * 4)
+  const view = new DataView(buf)
+  values.forEach((v, i) => view.setFloat32(i * 4, v, true))
+  return bytesToBase64(new Uint8Array(buf))
+}
+
+const uint16ToBase64 = (values: number[]): string => {
+  const buf = new ArrayBuffer(values.length * 2)
+  const view = new DataView(buf)
+  values.forEach((v, i) => view.setUint16(i * 2, v, true))
+  return bytesToBase64(new Uint8Array(buf))
+}
+
+describe('v3 client features, metadata decoding, and helpers', () => {
+  it('auto-decodes Base64 waveform, beats, and vocals in parseSpotilocalMessage and fetchSpotilocalState without mutating inputs', async () => {
+    const uri = 'spotify:track:4cOdK2wGLETKBW3PvgPWqT'
+    const wireWaveform = {
+      sampleRate: 44100,
+      sampleWindowSizeMs: 25,
+      sampleCount: 3,
+      durationMs: 75,
+      peaks: bytesToBase64(new Uint8Array([40, 128, 255])),
+      lows: bytesToBase64(new Uint8Array([0, 128, 255])),
+      mids: bytesToBase64(new Uint8Array([10, 20, 30])),
+      highs: bytesToBase64(new Uint8Array([40, 50, 60]))
+    }
+    const wireBeats = {
+      beatsPerBar: 4,
+      count: 4,
+      timesMs: float32ToBase64([500, 1000, 1500, 2000]),
+      beatInBar: bytesToBase64(new Uint8Array([1, 2, 3, 4])),
+      barIndices: uint16ToBase64([0, 0, 0, 0])
+    }
+    const wireVocals = {
+      sampleRate: 44100,
+      sampleWindowSizeMs: 100,
+      sampleCount: 3,
+      durationMs: 300,
+      peak: 100,
+      activity: bytesToBase64(new Uint8Array([0, 50, 100]))
+    }
+
+    const rawState = {
+      ...makeTrackState(),
+      meta: {
+        tracks: {
+          [uri]: {
+            waveform: wireWaveform,
+            beats: wireBeats,
+            vocals: wireVocals
+          }
+        },
+        albums: {},
+        artists: {},
+        contexts: {}
+      }
+    }
+
+    // parseSpotilocalMessage decodes JSON wire format into native TypedArrays
+    const parsed = parseSpotilocalMessage(JSON.stringify({ command: 'state', value: rawState }))
+    expect(parsed.ok).toBe(true)
+    if (parsed.ok && parsed.message.command === 'state') {
+      const tm = parsed.message.value.meta?.tracks[uri]
+      expect(tm?.waveform?.peaks).toBeInstanceOf(Uint8Array)
+      expect([...(tm?.waveform?.lows ?? [])]).toEqual([0, 128, 255])
+      expect(tm?.beats?.timesMs).toBeInstanceOf(Float32Array)
+      expect([...(tm?.beats?.timesMs ?? [])]).toEqual([500, 1000, 1500, 2000])
+      expect(tm?.beats?.beatInBar).toBeInstanceOf(Uint8Array)
+      expect([...(tm?.beats?.beatInBar ?? [])]).toEqual([1, 2, 3, 4])
+      expect(tm?.beats?.barIndices).toBeInstanceOf(Uint16Array)
+      expect([...(tm?.beats?.barIndices ?? [])]).toEqual([0, 0, 0, 0])
+      expect(tm?.vocals?.activity).toBeInstanceOf(Uint8Array)
+      expect([...(tm?.vocals?.activity ?? [])]).toEqual([0, 50, 100])
+    }
+
+    // fetchSpotilocalState decodes without mutating the JSON object returned by fetch
+    const frozenInput = structuredClone(rawState)
+    const mockFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => frozenInput
+    })) as unknown as typeof globalThis.fetch
+    const fetched = await fetchSpotilocalState({ fetch: mockFetch, meta: ['waveform', 'beats'] })
+    expect(fetched.meta?.tracks[uri]?.waveform?.lows).toBeInstanceOf(Uint8Array)
+    expect(typeof frozenInput.meta.tracks[uri].waveform.lows).toBe('string')
+
+    // Corrupted base64 in waveform degrades that timeline gracefully to null instead of crashing
+    const corrupted = parseSpotilocalMessage(
+      JSON.stringify({
+        command: 'state',
+        value: {
+          ...makeTrackState(),
+          meta: {
+            tracks: {
+              [uri]: {
+                waveform: {
+                  ...wireWaveform,
+                  lows: '%%%not-valid-base64%%%'
+                }
+              }
+            },
+            albums: {},
+            artists: {},
+            contexts: {}
+          }
+        }
+      })
+    )
+    expect(corrupted.ok).toBe(true)
+    if (corrupted.ok && corrupted.message.command === 'state') {
+      expect(corrupted.message.value.meta?.tracks[uri]?.waveform).toBeNull()
+    }
+  })
+
+  it('applies lossless metaPatch with remove, null 404 distinction, reference stability, and prototype pollution guards', () => {
+    const uriA = 'spotify:track:a'
+    const uriB = 'spotify:track:b'
+    const genrePop = { id: 'pop', name: 'Pop', weight: 1, uri: null }
+    const genreRock = { id: 'rock', name: 'Rock', weight: 1, uri: null }
+    const genreSynth = { id: 'synthpop', name: 'Synthpop', weight: 1, uri: null }
+    const colorsA = {
+      accent: '#112233',
+      minContrast: null,
+      highContrast: null,
+      higherContrast: null
+    }
+    const initial = makeTrackState({
+      meta: {
+        tracks: {
+          [uriA]: {
+            colors: colorsA,
+            genres: [genrePop]
+          },
+          [uriB]: {
+            genres: [genreRock]
+          }
+        },
+        albums: {
+          'spotify:album:1': {
+            releaseType: 'ALBUM',
+            releaseDate: '1987-11-16',
+            releaseDatePrecision: 'day',
+            label: 'RCA',
+            upc: '123',
+            copyrights: [],
+            trackCount: 10,
+            totalDurationMs: 2_000_000
+          }
+        },
+        artists: {},
+        contexts: {}
+      }
+    })
+
+    // 1. Remove specific field on uriA, remove whole uriB, set null (404) on uriA.lyrics, and inject __proto__
+    const pollutedPatch = JSON.parse(
+      JSON.stringify({
+        positionMs: 12_345,
+        metaPatch: {
+          tracks: {
+            [uriA]: { lyrics: null },
+            __proto__: { polluted: true }
+          },
+          remove: {
+            tracks: {
+              [uriA]: ['genres'],
+              [uriB]: true
+            }
+          }
+        }
+      })
+    )
+    const next = applySpotilocalPatch(initial, pollutedPatch)
+    expect(next.positionMs).toBe(12_345)
+    expect('metaPatch' in next).toBe(false)
+    expect(next.meta?.albums).toBe(initial.meta?.albums)
+    expect(next.meta?.artists).toBe(initial.meta?.artists)
+    expect(next.meta?.contexts).toBe(initial.meta?.contexts)
+    expect(next.meta?.tracks[uriA]).toEqual({
+      colors: colorsA,
+      lyrics: null
+    })
+    expect(uriB in (next.meta?.tracks ?? {})).toBe(false)
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+
+    // 2. Removing all remaining fields deletes the track entry cleanly (no empty {})
+    const emptied = applySpotilocalMetaPatch(next.meta, {
+      remove: { tracks: { [uriA]: ['colors', 'lyrics'] } }
+    })
+    expect(uriA in (emptied?.tracks ?? {})).toBe(false)
+
+    // 3. Remove applied BEFORE updates allows replacing a field in the same patch
+    const replaced = applySpotilocalMetaPatch(initial.meta, {
+      remove: { tracks: { [uriA]: ['genres'] } },
+      tracks: { [uriA]: { genres: [genreSynth] } }
+    })
+    expect(replaced?.tracks[uriA]?.genres).toEqual([genreSynth])
+
+    // 4. Unchanged no-op metaPatch returns exact same meta reference
+    const same = applySpotilocalMetaPatch(initial.meta, {})
+    expect(same).toBe(initial.meta)
+  })
+
+  it('exposes v3 getPlaybackFrame fields: playbackSpeed, isTransitionPreview, and per-deck durations/speeds', () => {
+    const trackA = makeTrackState().current as SpotilocalCurrentPlayable
+    const trackB: SpotilocalCurrentPlayable = {
+      ...trackA,
+      uri: 'spotify:track:b',
+      name: 'Track B',
+      durationMs: 200_000
+    }
+    const paused = makeTrackState({ isPlaying: false, playbackSpeed: 0, isTransitionPreview: true })
+    const pausedFrame = getPlaybackFrame(paused, 1_005_000)
+    expect(pausedFrame.playbackSpeed).toBe(0)
+    expect(pausedFrame.isTransitionPreview).toBe(true)
+
+    const active = makeTrackState({
+      isPlaying: true,
+      isTransitionPreview: true,
+      playbackSpeed: 0.95,
+      positionMs: 10_000,
+      durationMs: 200_000,
+      lastUpdatedAt: 10_000,
+      current: trackB,
+      transition: {
+        status: 'active',
+        kind: 'mix',
+        elapsedMs: 0,
+        durationMs: 10_000,
+        handoffMs: 5_000,
+        from: trackA,
+        to: trackB,
+        fromTiming: { positionMs: 90_000, durationMs: 100_000, playbackSpeed: 1.05 },
+        toTiming: { positionMs: 10_000, durationMs: 200_000, playbackSpeed: 0.95 },
+        curves: null,
+        effects: null
+      }
+    })
+    const held = getPlaybackFrame(active, { switchAt: 0.5, now: 12_000 })
+    expect(held.isTransitionPreview).toBe(true)
+    expect(held.playbackSpeed).toBe(1.05)
+    expect(held.transition?.fromDurationMs).toBe(100_000)
+    expect(held.transition?.toDurationMs).toBe(200_000)
+    expect(held.transition?.fromPlaybackSpeed).toBe(1.05)
+    expect(held.transition?.toPlaybackSpeed).toBe(0.95)
+
+    const switched = getPlaybackFrame(active, { switchAt: 0.5, now: 16_000 })
+    expect(switched.playbackSpeed).toBe(0.95)
+  })
+
+  it('handles getArtworkUrl priority for ContextMeta, ArtistMeta, VisualAsset, and Album', () => {
+    const contextMeta = {
+      type: 'playlist',
+      name: 'Mix',
+      description: null,
+      owner: null,
+      contributors: [],
+      images: { small: 's', medium: 'm', large: 'l' },
+      banner: null,
+      colors: null,
+      followers: null,
+      trackCount: 10,
+      format: null,
+      isMixed: true
+    }
+    expect(getArtworkUrl(contextMeta, 'large')).toBe('l')
+    expect(
+      getArtworkUrl(
+        {
+          images: {
+            small: null,
+            medium: 'https://i.scdn.co/wide-m',
+            large: 'https://i.scdn.co/wide'
+          },
+          colors: null
+        },
+        'large'
+      )
+    ).toBe('https://i.scdn.co/wide')
+    expect(
+      getArtworkUrl(
+        {
+          name: 'Artist',
+          description: null,
+          images: { small: 'as', medium: 'am', large: 'al' },
+          banner: null,
+          colors: null,
+          followers: 1000,
+          monthlyListeners: null,
+          isVerified: true,
+          aiPersona: null
+        },
+        'medium'
+      )
+    ).toBe('am')
+  })
+
+  it('parses Spotify URIs and formats shareable vs internal URLs via parseSpotifyUri, getSpotifyUrl, getCollectionUrl', () => {
+    expect(parseSpotifyUri('spotify:track:4cOdK2wGLETKBW3PvgPWqT')).toEqual({
+      type: 'track',
+      id: '4cOdK2wGLETKBW3PvgPWqT',
+      uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT'
+    })
+    expect(parseSpotifyUri('spotify:user:spotify:playlist:37i9dQZF1DXcBWIGoYBM5M')).toEqual({
+      type: 'playlist',
+      id: '37i9dQZF1DXcBWIGoYBM5M',
+      user: 'spotify',
+      uri: 'spotify:user:spotify:playlist:37i9dQZF1DXcBWIGoYBM5M'
+    })
+    expect(parseSpotifyUri('spotify:user:alice:collection')).toEqual({
+      type: 'liked_songs',
+      id: null,
+      user: 'alice',
+      uri: 'spotify:user:alice:collection'
+    })
+    expect(parseSpotifyUri('spotify:user:alice:collection:your-episodes')).toEqual({
+      type: 'your_episodes',
+      id: null,
+      user: 'alice',
+      uri: 'spotify:user:alice:collection:your-episodes'
+    })
+    expect(parseSpotifyUri('spotify:local:Artist:Album:Title:180')).toEqual({
+      type: 'local',
+      id: null,
+      uri: 'spotify:local:Artist:Album:Title:180'
+    })
+    expect(parseSpotifyUri('spotify:ad:123')).toEqual({
+      type: 'ad',
+      id: '123',
+      uri: 'spotify:ad:123'
+    })
+    expect(parseSpotifyUri('not-a-uri')).toBeNull()
+
+    expect(getSpotifyUrl('spotify:user:alice:collection')).toBe(
+      'https://open.spotify.com/collection/tracks'
+    )
+    expect(getSpotifyUrl('spotify:user:alice:collection', { shareableOnly: true })).toBeNull()
+    expect(getSpotifyUrl('spotify:user:alice:collection:your-episodes')).toBe(
+      'https://open.spotify.com/collection/your-episodes'
+    )
+    expect(
+      getSpotifyUrl('spotify:user:alice:collection:your-episodes', { shareableOnly: true })
+    ).toBeNull()
+
+    const currentTrack = makeTrackState().current!
+    expect(getCollectionUrl(currentTrack)).toBe('https://open.spotify.com/album/1234')
+    expect(
+      getCollectionUrl({
+        type: 'episode',
+        uri: 'spotify:episode:ep1',
+        name: 'Ep',
+        durationMs: 1000,
+        uid: null,
+        source: 'context',
+        playbackId: 'pb',
+        isExplicit: null,
+        images: null,
+        show: { uri: 'spotify:show:sh1', name: 'Show', publisher: null, images: null }
+      })
+    ).toBe('https://open.spotify.com/show/sh1')
+    expect(
+      getCollectionUrl({
+        type: 'chapter',
+        uri: 'spotify:chapter:ch1',
+        name: 'Ch',
+        durationMs: 1000,
+        uid: null,
+        source: 'context',
+        playbackId: 'pb',
+        isExplicit: null,
+        images: null,
+        audiobook: { uri: 'spotify:audiobook:ab1', name: 'Book', authors: [], images: null }
+      })
+    ).toBe('https://open.spotify.com/show/ab1')
+    expect(
+      getCollectionUrl({
+        type: 'ad',
+        uri: 'spotify:ad:1',
+        name: 'Ad',
+        uid: null,
+        playbackId: 'pb',
+        images: null
+      })
+    ).toBeNull()
+  })
+
+  it('resolves metadata lookup helpers including getCanvasMeta and getCanvasUrl fallback', () => {
+    const uri = 'spotify:track:4cOdK2wGLETKBW3PvgPWqT'
+    const state = makeTrackState({
+      context: {
+        type: 'playlist',
+        uri: 'spotify:user:alice:playlist:pl1',
+        name: 'My Mix',
+        isAutoplay: false
+      },
+      meta: {
+        tracks: {
+          [uri]: {
+            canvas: {
+              url: 'https://canvaz.scdn.co/meta.mp4',
+              poster: 'https://i.scdn.co/poster',
+              type: 'video_looping',
+              artist: { uri: 'spotify:artist:5678', name: 'Rick Astley', avatar: null },
+              uploadedBy: null
+            }
+          }
+        },
+        albums: {
+          'spotify:album:1234': {
+            releaseType: 'ALBUM',
+            releaseDate: '1987-11-16',
+            releaseDatePrecision: 'day',
+            label: 'RCA',
+            upc: '012345678905',
+            copyrights: ['1987 RCA'],
+            trackCount: 10,
+            totalDurationMs: 2_000_000
+          }
+        },
+        artists: {
+          'spotify:artist:5678': {
+            name: 'Rick Astley',
+            description: null,
+            images: null,
+            banner: null,
+            colors: null,
+            followers: 5_000_000,
+            monthlyListeners: 10_000_000,
+            isVerified: true,
+            aiPersona: null
+          }
+        },
+        contexts: {
+          'spotify:playlist:pl1': {
+            type: 'playlist',
+            name: 'My Mix',
+            description: null,
+            owner: null,
+            contributors: [],
+            images: null,
+            banner: null,
+            colors: null,
+            followers: null,
+            trackCount: 42,
+            format: null,
+            isMixed: true
+          }
+        }
+      }
+    })
+
+    expect(getTrackMeta(state)?.canvas?.url).toBe('https://canvaz.scdn.co/meta.mp4')
+    expect(getAlbumMeta(state)?.upc).toBe('012345678905')
+    expect(getArtistMeta(state)?.monthlyListeners).toBe(10_000_000)
+    // Context lookup normalizes legacy user-scoped playlist URI to canonical playlist URI!
+    expect(getContextMeta(state)?.isMixed).toBe(true)
+    expect(getCanvasMeta(state)?.poster).toBe('https://i.scdn.co/poster')
+    expect(getCanvasUrl(state)).toBe('https://canvaz.scdn.co/meta.mp4')
+
+    // Fallback to passive track.canvas when meta.tracks[uri].canvas is absent
+    const passiveOnly = makeTrackState()
+    expect(getCanvasMeta(passiveOnly)).toBeNull()
+    expect(getCanvasUrl(passiveOnly)).toBe('https://canvaz.scdn.co/test.mp4')
+  })
+
+  it('samples waveforms, vocals, beats, beat tracker, and synced lyrics accurately across edge cases', () => {
+    const waveform = {
+      sampleRate: 44100,
+      sampleWindowSizeMs: 100,
+      sampleCount: 3,
+      durationMs: 300,
+      peaks: new Uint8Array([255, 128, 255]),
+      lows: new Uint8Array([0, 128, 255]),
+      mids: new Uint8Array([51, 102, 153]),
+      highs: new Uint8Array([255, 0, 127])
+    }
+    expect(sampleWaveformAt(waveform, -10)).toEqual({
+      peak: 1,
+      low: 0,
+      mid: 51 / 255,
+      high: 1,
+      index: 0
+    })
+    expect(sampleWaveformAt(waveform, 150)).toEqual({
+      peak: 128 / 255,
+      low: 128 / 255,
+      mid: 102 / 255,
+      high: 0,
+      index: 1
+    })
+    expect(sampleWaveformAt(waveform, 9999)).toEqual({
+      peak: 1,
+      low: 1,
+      mid: 153 / 255,
+      high: 127 / 255,
+      index: 2
+    })
+    expect(sampleWaveformAt(null, 100)).toBeNull()
+
+    const vocals = {
+      sampleRate: 44100,
+      sampleWindowSizeMs: 50,
+      sampleCount: 3,
+      durationMs: 150,
+      peak: 125,
+      activity: new Uint8Array([0, 50, 125])
+    }
+    expect(sampleVocalsAt(vocals, 0)).toBe(0)
+    expect(sampleVocalsAt(vocals, 75)).toBeCloseTo(0.5)
+    expect(sampleVocalsAt(vocals, 9999)).toBe(1) // clamped to 1
+    expect(sampleVocalsAt(null, 50)).toBeNull()
+
+    const beats = {
+      beatsPerBar: 4,
+      count: 5,
+      timesMs: new Float32Array([500, 1000, 1500, 2000, 2500]),
+      beatInBar: new Uint8Array([1, 2, 3, 4, 1]),
+      barIndices: new Uint16Array([0, 0, 0, 0, 1])
+    }
+    const beatsTrack2 = {
+      ...beats,
+      timesMs: new Float32Array(beats.timesMs)
+    }
+
+    // Lead-in before beat 0 -> null
+    expect(getBeatStateAt(beats, 499)).toBeNull()
+    expect(getBeatStateAt(beats, 500)).toMatchObject({
+      index: 0,
+      barIndex: 0,
+      beatInBar: 1,
+      beatsPerBar: 4,
+      isDownbeat: true,
+      progress: 0,
+      durationMs: 500
+    })
+    expect(getBeatStateAt(beats, 1250)).toMatchObject({
+      index: 1,
+      barIndex: 0,
+      beatInBar: 2,
+      isDownbeat: false,
+      progress: 0.5
+    })
+    // Final beat uses previous interval for smooth progress
+    expect(getBeatStateAt(beats, 2750)).toMatchObject({
+      index: 4,
+      barIndex: 1,
+      beatInBar: 1,
+      isDownbeat: true,
+      progress: 0.5,
+      durationMs: 500
+    })
+
+    // Beat tracker edge cases
+    const tracker = createBeatTracker()
+    // 1. Join on lead-in (pos < beat 0) -> no trigger; advancing onto beat 0 DOES trigger!
+    expect(tracker.update(beats, 200)).toEqual({
+      beat: null,
+      triggered: false,
+      isDownbeatTriggered: false,
+      skippedBeats: 0
+    })
+    const beat0 = tracker.update(beats, 510)
+    expect(beat0.triggered).toBe(true)
+    expect(beat0.isDownbeatTriggered).toBe(true)
+    expect(beat0.beat?.index).toBe(0)
+
+    // 2. Same beat does not re-trigger
+    expect(tracker.update(beats, 700).triggered).toBe(false)
+
+    // 3. Skip across downbeat (beat 1 -> beat 4 crosses downbeat at index 4)
+    const beat1 = tracker.update(beats, 1100)
+    expect(beat1.triggered).toBe(true)
+    expect(beat1.isDownbeatTriggered).toBe(false)
+    expect(beat1.beat?.index).toBe(1)
+
+    const skipped = tracker.update(beats, 2600)
+    expect(skipped.triggered).toBe(true)
+    expect(skipped.isDownbeatTriggered).toBe(true)
+    expect(skipped.skippedBeats).toBe(2)
+    expect(skipped.beat?.index).toBe(4)
+
+    // 4. Backward seek suppresses triggering
+    const rewound = tracker.update(beats, 600)
+    expect(rewound.triggered).toBe(false)
+    expect(rewound.beat?.index).toBe(0)
+    expect(tracker.update(beats, 1100).triggered).toBe(true)
+
+    // 5. Joining mid-song on a new track beats ref suppresses initial trigger
+    const midJoin = tracker.update(beatsTrack2, 1600)
+    expect(midJoin.triggered).toBe(false)
+    expect(midJoin.beat?.index).toBe(2)
+    const nextBeat = tracker.update(beatsTrack2, 2100)
+    expect(nextBeat.triggered).toBe(true)
+    expect(nextBeat.beat?.index).toBe(3)
+
+    // 6. reset() resets baseline
+    tracker.reset()
+    expect(tracker.update(beatsTrack2, 1600).triggered).toBe(false)
+
+    // Lyrics helper
+    const syncedLyrics = {
+      syncType: 'line' as const,
+      isRtl: false,
+      isCapped: false,
+      language: 'en',
+      provider: 'Musixmatch',
+      lines: [
+        { startTimeMs: 1000, words: 'Line 1' },
+        { startTimeMs: 3000, words: 'Line 2' }
+      ]
+    }
+    expect(getLyricLineAt(syncedLyrics, 999)).toBeNull()
+    expect(getLyricLineAt(syncedLyrics, 2000)).toEqual({
+      index: 0,
+      line: { startTimeMs: 1000, words: 'Line 1' },
+      nextLine: { startTimeMs: 3000, words: 'Line 2' },
+      progress: 0.5
+    })
+    expect(getLyricLineAt(syncedLyrics, 5000)).toEqual({
+      index: 1,
+      line: { startTimeMs: 3000, words: 'Line 2' },
+      nextLine: null,
+      progress: null
+    })
+    expect(getLyricLineAt({ ...syncedLyrics, syncType: 'unsynced' }, 2000)).toBeNull()
+    expect(getLyricLineAt({ ...syncedLyrics, isCapped: true, lines: [] }, 2000)).toBeNull()
+  })
+
+  it('serializes meta and waveformBins options on WS and HTTP URLs and validates /health capabilities', async () => {
+    const openedUrls: string[] = []
+    class UrlSocket {
+      readyState = 0
+      constructor(url: string) {
+        openedUrls.push(url)
+      }
+      close = vi.fn()
+      addEventListener = vi.fn()
+    }
+
+    createSpotilocalClient({
+      WebSocket: UrlSocket,
+      reconnect: false,
+      meta: true,
+      waveformBins: 200
+    }).connect()
+    createSpotilocalClient({
+      WebSocket: UrlSocket,
+      reconnect: false,
+      meta: ['colors', 'waveform', 'lyrics'],
+      waveformBins: 99999
+    }).connect()
+    createSpotilocalClient({
+      WebSocket: UrlSocket,
+      reconnect: false,
+      meta: { colors: 'queue', waveform: 'next', lyrics: true, beats: false },
+      waveformBins: 0
+    }).connect()
+
+    expect(openedUrls[0]).toBe('ws://127.0.0.1:24872/?meta=all&waveformBins=200')
+    expect(openedUrls[1]).toBe(
+      'ws://127.0.0.1:24872/?meta=colors%2Cwaveform%2Clyrics&waveformBins=4096'
+    )
+    // waveformBins < 1 is omitted (not sent as an invalid param)
+    expect(openedUrls[2]).toBe(
+      'ws://127.0.0.1:24872/?meta=colors%3Aqueue%2Cwaveform%3Anext%2Clyrics'
+    )
+
+    const mockFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        version: '1.0.0',
+        schemaVersion: SPOTILOCAL_SCHEMA_VERSION,
+        isLoggedIn: true,
+        isPlaying: false,
+        capabilities: { extraMetadata: true, passiveLyrics: true }
+      })
+    })) as unknown as typeof globalThis.fetch
+
+    const health = await fetchSpotilocalHealth({ fetch: mockFetch })
+    expect(health.capabilities).toEqual({ extraMetadata: true, passiveLyrics: true })
+  })
+
+  it('skips undefined fields in meta decoding/patching, resolves passive canvas by string URI, and parses dotted users & multi-segment stations', () => {
+    const uri = 'spotify:track:4cOdK2wGLETKBW3PvgPWqT'
+
+    // 1. JS objects with explicit `undefined` fields must NOT become `null` (confirmed 404)
+    const parsedMsg = parseSpotilocalMessage({
+      command: 'state',
+      value: {
+        ...makeTrackState(),
+        meta: {
+          tracks: {
+            [uri]: {
+              waveform: undefined,
+              colors: {
+                accent: '#123456',
+                minContrast: null,
+                highContrast: null,
+                higherContrast: null
+              }
+            }
+          },
+          albums: {},
+          artists: {},
+          contexts: {}
+        }
+      }
+    })
+    expect(parsedMsg.ok).toBe(true)
+    if (parsedMsg.ok && parsedMsg.message.command === 'state') {
+      expect('waveform' in parsedMsg.message.value.meta!.tracks[uri]).toBe(false)
+      expect(parsedMsg.message.value.meta!.tracks[uri].colors?.accent).toBe('#123456')
+
+      // applySpotilocalMetaPatch ignores undefined field patches without overwriting existing fields
+      const patched = applySpotilocalMetaPatch(parsedMsg.message.value.meta, {
+        tracks: { [uri]: { colors: undefined } }
+      })
+      expect(patched).toBe(parsedMsg.message.value.meta)
+    }
+
+    // 2. getCanvasUrl(state, uriString) falls back to passive item.canvas when meta.canvas is absent
+    const passiveState = makeTrackState({
+      current: {
+        ...makeTrackState().current!,
+        ...(makeTrackState().current?.type === 'track'
+          ? { canvas: 'https://canvaz.scdn.co/passive-loop.mp4' }
+          : {})
+      } as SpotilocalCurrent
+    })
+    expect(getCanvasUrl(passiveState, uri)).toBe('https://canvaz.scdn.co/passive-loop.mp4')
+
+    // 3. parseSpotifyUri & getSpotifyUrl handle dotted usernames and multi-segment station URIs
+    expect(parseSpotifyUri('spotify:user:john.doe')).toEqual({
+      type: 'user',
+      id: 'john.doe',
+      uri: 'spotify:user:john.doe'
+    })
+    expect(getSpotifyUrl('spotify:user:john.doe')).toBe('https://open.spotify.com/user/john.doe')
+    expect(parseSpotifyUri('spotify:station:track:4cOdK2wGLETKBW3PvgPWqT')).toEqual({
+      type: 'station',
+      id: 'track:4cOdK2wGLETKBW3PvgPWqT',
+      uri: 'spotify:station:track:4cOdK2wGLETKBW3PvgPWqT'
+    })
+    expect(getSpotifyUrl('spotify:station:track:4cOdK2wGLETKBW3PvgPWqT')).toBeNull()
+  })
+
+  it('supports applySpotilocalMessage, getWaveformWindow, downsampleWaveform, and fixed Spotify URI/URL rules', () => {
+    // 1. applySpotilocalMessage handles 'state' and 'patch' (including null baseline & lossless metaPatch)
+    const baseState = makeTrackState({
+      positionMs: 1_000,
+      meta: {
+        tracks: {
+          'spotify:track:4cOdK2wGLETKBW3PvgPWqT': {
+            audio: {
+              bpm: 113,
+              key: 'Bb',
+              mode: 'minor',
+              keyLabel: 'Bb Minor',
+              camelot: '3A',
+              camelotColor: null
+            }
+          }
+        },
+        albums: {},
+        artists: {},
+        contexts: {}
+      }
+    })
+    expect(
+      applySpotilocalMessage(null, { command: 'patch', value: { positionMs: 5_000 } })
+    ).toBeNull()
+    const initialized = applySpotilocalMessage(null, { command: 'state', value: baseState })
+    expect(initialized).toBe(baseState)
+    const patched = applySpotilocalMessage(initialized, {
+      command: 'patch',
+      value: {
+        positionMs: 2_500,
+        metaPatch: {
+          tracks: {
+            'spotify:track:4cOdK2wGLETKBW3PvgPWqT': { stats: { playCount: 42 } }
+          }
+        }
+      }
+    })
+    expect(patched?.positionMs).toBe(2_500)
+    expect(patched?.meta?.tracks['spotify:track:4cOdK2wGLETKBW3PvgPWqT']?.audio?.bpm).toBe(113)
+    expect(patched?.meta?.tracks['spotify:track:4cOdK2wGLETKBW3PvgPWqT']?.stats?.playCount).toBe(42)
+    expect(patched?.meta?.albums).toBe(baseState.meta?.albums)
+
+    // 2. getWaveformWindow extracts zero-copy subarrays across center, start, end, out-of-range, and invalid inputs
+    const wf = {
+      sampleRate: 44100,
+      sampleWindowSizeMs: 20,
+      sampleCount: 10,
+      durationMs: 200,
+      peaks: new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80, 90, 100]),
+      lows: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+      mids: new Uint8Array([11, 12, 13, 14, 15, 16, 17, 18, 19, 20]),
+      highs: new Uint8Array([21, 22, 23, 24, 25, 26, 27, 28, 29, 30])
+    }
+    const midWin = getWaveformWindow(wf, 100, 80)
+    expect(midWin).not.toBeNull()
+    expect(midWin?.windowStartMs).toBe(60)
+    expect(midWin?.windowEndMs).toBe(140)
+    expect(midWin?.startIndex).toBe(3)
+    expect(midWin?.endIndex).toBe(7)
+    expect(midWin?.sampleCount).toBe(4)
+    expect(midWin?.startTimeMs).toBe(60)
+    expect(midWin?.sampleWindowSizeMs).toBe(20)
+    expect([...(midWin?.peaks ?? [])]).toEqual([40, 50, 60, 70])
+    expect([...(midWin?.lows ?? [])]).toEqual([4, 5, 6, 7])
+    expect(midWin?.peaks.buffer).toBe(wf.peaks.buffer) // zero-copy subarray
+
+    const startWin = getWaveformWindow(wf, 0, 100)
+    expect(startWin?.windowStartMs).toBe(-50)
+    expect(startWin?.windowEndMs).toBe(50)
+    expect(startWin?.startIndex).toBe(0)
+    expect(startWin?.endIndex).toBe(3)
+    expect([...(startWin?.peaks ?? [])]).toEqual([10, 20, 30])
+
+    const endWin = getWaveformWindow(wf, 200, 100)
+    expect(endWin?.windowStartMs).toBe(150)
+    expect(endWin?.windowEndMs).toBe(250)
+    expect(endWin?.startIndex).toBe(7)
+    expect(endWin?.endIndex).toBe(10)
+    expect([...(endWin?.peaks ?? [])]).toEqual([80, 90, 100])
+
+    const outBefore = getWaveformWindow(wf, -200, 40)
+    expect(outBefore?.sampleCount).toBe(0)
+    expect(outBefore?.peaks.length).toBe(0)
+    const outAfter = getWaveformWindow(wf, 500, 40)
+    expect(outAfter?.sampleCount).toBe(0)
+
+    expect(getWaveformWindow(null, 100, 80)).toBeNull()
+    expect(getWaveformWindow(wf, 100, 0)).toBeNull()
+    expect(getWaveformWindow(wf, Number.NaN, 80)).toBeNull()
+
+    // 3. downsampleWaveform max-pools with sampleWindowSizeMs = durationMs / outCount
+    const ds5 = downsampleWaveform(wf, 5)
+    expect(ds5).not.toBeNull()
+    expect(ds5?.sampleCount).toBe(5)
+    expect(ds5?.durationMs).toBe(200)
+    expect(ds5?.sampleWindowSizeMs).toBe(40)
+    expect([...(ds5?.peaks ?? [])]).toEqual([20, 40, 60, 80, 100])
+    expect([...(ds5?.lows ?? [])]).toEqual([2, 4, 6, 8, 10])
+    expect([...(ds5?.mids ?? [])]).toEqual([12, 14, 16, 18, 20])
+    expect([...(ds5?.highs ?? [])]).toEqual([22, 24, 26, 28, 30])
+    expect(sampleWaveformAt(ds5, 45)?.peak).toBeCloseTo(40 / 255)
+
+    // Non-divisible bins (10 -> 3) and single bin (10 -> 1)
+    const ds3 = downsampleWaveform(wf, 3)
+    expect(ds3?.sampleCount).toBe(3)
+    expect(ds3?.sampleWindowSizeMs).toBeCloseTo(200 / 3)
+    expect([...(ds3?.peaks ?? [])]).toEqual([30, 60, 100])
+
+    const ds1 = downsampleWaveform(wf, 1)
+    expect(ds1?.sampleCount).toBe(1)
+    expect(ds1?.sampleWindowSizeMs).toBe(200)
+    expect([...(ds1?.peaks ?? [])]).toEqual([100])
+
+    // bins >= sampleCount returns original reference; invalid inputs return null
+    expect(downsampleWaveform(wf, 10)).toBe(wf)
+    expect(downsampleWaveform(wf, 50)).toBe(wf)
+    expect(downsampleWaveform(null, 5)).toBeNull()
+    expect(downsampleWaveform(wf, 0)).toBeNull()
+    expect(downsampleWaveform(wf, Number.NaN)).toBeNull()
+
+    // 4. getSpotifyUrl & parseSpotifyUri fixes:
+    //    chapter -> /episode/, audiobook -> /show/, genre, search, local_files, user regex & %XX handling
+    expect(getSpotifyUrl('spotify:chapter:ch42')).toBe('https://open.spotify.com/episode/ch42')
+    expect(getSpotifyUrl('spotify:chapter:ch42', { shareableOnly: true })).toBe(
+      'https://open.spotify.com/episode/ch42'
+    )
+    expect(getSpotifyUrl('spotify:audiobook:ab42')).toBe('https://open.spotify.com/show/ab42')
+    expect(getSpotifyUrl('spotify:audiobook:ab42', { shareableOnly: true })).toBe(
+      'https://open.spotify.com/show/ab42'
+    )
+    expect(getSpotifyUrl('spotify:genre:0JQ5DAqbMKFEC4WFtoNRpw')).toBe(
+      'https://open.spotify.com/genre/0JQ5DAqbMKFEC4WFtoNRpw'
+    )
+    expect(getSpotifyUrl('spotify:genre:hip-hop', { shareableOnly: true })).toBe(
+      'https://open.spotify.com/genre/hip-hop'
+    )
+
+    // Non-shareable routes: search & local_files
+    expect(parseSpotifyUri('spotify:search:daft punk')).toEqual({
+      type: 'search',
+      id: 'daft punk',
+      uri: 'spotify:search:daft punk'
+    })
+    expect(getSpotifyUrl('spotify:search:daft punk')).toBe(
+      'https://open.spotify.com/search/daft%20punk'
+    )
+    expect(getSpotifyUrl('spotify:search:daft%20punk')).toBe(
+      'https://open.spotify.com/search/daft%20punk'
+    )
+    expect(getSpotifyUrl('spotify:search:daft punk', { shareableOnly: true })).toBeNull()
+    expect(parseSpotifyUri('spotify:search:')).toBeNull()
+
+    expect(getSpotifyUrl('spotify:local-files')).toBe(
+      'https://open.spotify.com/collection/local-files'
+    )
+    expect(getSpotifyUrl('spotify:user:alice:local')).toBe(
+      'https://open.spotify.com/collection/local-files'
+    )
+    expect(getSpotifyUrl('spotify:local-files', { shareableOnly: true })).toBeNull()
+    expect(getSpotifyUrl('spotify:user:alice:local', { shareableOnly: true })).toBeNull()
+
+    // Tightened USER_PROFILE_URI_RE and non-double-encoding of %XX
+    expect(getSpotifyUrl('spotify:user:alice%20bob')).toBe(
+      'https://open.spotify.com/user/alice%20bob'
+    )
+    expect(getSpotifyUrl('spotify:user:alice+bob_~1.2-3')).toBe(
+      'https://open.spotify.com/user/alice%2Bbob_~1.2-3'
+    )
+    expect(getSpotifyUrl('spotify:user:100%+fun')).toBe(
+      'https://open.spotify.com/user/100%25%2Bfun'
+    )
+    expect(parseSpotifyUri('spotify:user:alice?foo=bar')).toBeNull()
+    expect(parseSpotifyUri('spotify:user:alice#hash')).toBeNull()
+    expect(parseSpotifyUri('spotify:user:alice/evil')).toBeNull()
+    expect(parseSpotifyUri('spotify:user:..')).toBeNull()
+    expect(parseSpotifyUri('spotify:user:%2e%2e')).toBeNull()
+    expect(parseSpotifyUri('spotify:user:%2E')).toBeNull()
+    expect(parseSpotifyUri('spotify:user:.%2e')).toBeNull()
+    expect(getSpotifyUrl('spotify:user:%2e%2e')).toBeNull()
+    expect(getSpotifyUrl('spotify:user:alice?foo=bar')).toBeNull()
+    expect(getSpotifyUrl('spotify:search:..')).toBeNull()
+    expect(getSpotifyUrl('spotify:search:%2e%2e')).toBeNull()
+    expect(getSpotifyUrl('spotify:search:\uD800')).toBeNull()
+    expect(getSpotifyUrl('spotify:constructor:123')).toBeNull()
+
+    // 5. Robustness edge cases: unknown command in applySpotilocalMessage, NaN counts, mismatched arrays, durationMs === 0
+    expect(
+      applySpotilocalMessage(baseState, {
+        command: 'unknown',
+        value: { isPlaying: false }
+      } as unknown as Parameters<typeof applySpotilocalMessage>[1])
+    ).toBe(baseState)
+
+    expect(downsampleWaveform({ ...wf, sampleCount: Number.NaN }, 5)).toBeNull()
+    expect(getWaveformWindow({ ...wf, sampleCount: Number.NaN }, 100, 80)).toBeNull()
+    expect(sampleWaveformAt({ ...wf, sampleCount: Number.NaN }, 100)).toBeNull()
+    expect(
+      sampleVocalsAt(
+        {
+          sampleRate: 22050,
+          sampleWindowSizeMs: 20,
+          sampleCount: Number.NaN,
+          durationMs: 200,
+          peak: 100,
+          activity: new Uint8Array([50, 100])
+        },
+        10
+      )
+    ).toBeNull()
+    expect(
+      getBeatStateAt(
+        {
+          beatsPerBar: 4,
+          count: Number.NaN,
+          timesMs: new Float32Array([0, 500]),
+          beatInBar: new Uint8Array([1, 2]),
+          barIndices: new Uint16Array([0, 0])
+        },
+        100
+      )
+    ).toBeNull()
+
+    // durationMs === 0 with valid sampleWindowSizeMs falls back cleanly; durationMs === 0 & sampleWindowSizeMs === 0 returns null
+    const zeroDurDs = downsampleWaveform({ ...wf, durationMs: 0 }, 5)
+    expect(zeroDurDs?.durationMs).toBe(200)
+    expect(zeroDurDs?.sampleWindowSizeMs).toBe(40)
+    expect(downsampleWaveform({ ...wf, durationMs: 0, sampleWindowSizeMs: 0 }, 5)).toBeNull()
+    expect(
+      downsampleWaveform({ ...wf, durationMs: 0, sampleWindowSizeMs: Number.NaN }, 5)
+    ).toBeNull()
+
+    // Mismatched TypedArray length (peaks shorter than sampleCount) clamps safely in both getWaveformWindow & downsampleWaveform
+    const mismatchedWf = { ...wf, durationMs: 0, peaks: new Uint8Array([10, 20, 30, 40, 50, 60]) }
+    const mismatchedWin = getWaveformWindow(mismatchedWf, 100, 120)
+    expect(mismatchedWin?.endIndex).toBe(6)
+    expect([...(mismatchedWin?.peaks ?? [])]).toEqual([30, 40, 50, 60])
+    const mismatchedTrimmed = downsampleWaveform(mismatchedWf, 8)
+    expect(mismatchedTrimmed?.sampleCount).toBe(6)
+    expect(mismatchedTrimmed?.durationMs).toBe(120)
+    expect(mismatchedTrimmed?.lows.length).toBe(6)
+    const mismatchedPooled = downsampleWaveform(mismatchedWf, 3)
+    expect(mismatchedPooled?.sampleCount).toBe(3)
+    expect(mismatchedPooled?.durationMs).toBe(120)
+    expect(mismatchedPooled?.sampleWindowSizeMs).toBe(40)
+    expect([...(mismatchedPooled?.peaks ?? [])]).toEqual([20, 40, 60])
   })
 })

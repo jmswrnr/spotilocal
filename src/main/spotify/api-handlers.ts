@@ -4,13 +4,19 @@ import {
   Album,
   ApplicationState,
   ContextTrack,
+  EpisodeRecord,
   Images,
+  SpotilocalAuthor,
+  SpotilocalCanvasType,
   SpotilocalContext,
+  SpotilocalContextType,
   SpotilocalDevice,
   SpotilocalRepeatMode,
+  SpotilocalShuffleMode,
   Track
 } from '@shared/types/state'
 import { isSafeHttpsUrl, isSafeSpotifyKey, isSyntheticTrack, spotifyImageToUrl } from './image-url'
+import { extendedMetadataCache } from './extended-metadata'
 
 type UnknownRecord = Record<string, unknown>
 
@@ -20,6 +26,7 @@ const isRecord = (value: unknown): value is UnknownRecord =>
 export type TrackDataV1 = {
   uri: string
   name: string
+  duration_ms?: number
   explicit?: boolean
   album?: {
     uri: string
@@ -43,6 +50,9 @@ type TrackDataV2 = {
   __typename?: string
   uri: string
   name: string
+  duration?: {
+    totalMilliseconds?: number
+  }
   contentRating?: {
     label?: string
   }
@@ -68,17 +78,66 @@ type TrackDataV2 = {
 }
 
 export type CanvasData = {
-  __typename: 'Track'
+  __typename?: 'Track'
   uri: string
   canvas: {
-    fileId: string
-    type: 'VIDEO_LOOPING_RANDOM'
-    uri: string
+    fileId?: string
+    type: string
+    uri?: string
     url: string
-  }
+  } | null
 }
 
-const parseContext = (player_state: UnknownRecord): SpotilocalContext | null => {
+const SPOTIFY_DJ_PLAYLIST_URI = 'spotify:playlist:37i9dQZF1EYkqdzj48dyYq'
+const USER_COLLECTION_YOUR_EPISODES_RE = /^spotify:user:[^:\s]+:collection:your-episodes$/i
+const USER_COLLECTION_LIKED_RE = /^spotify:user:[^:\s]+:collection(?::tracks)?$/i
+const USER_COLLECTION_OTHER_RE = /^spotify:user:[^:\s]+:collection:/i
+const USER_LOCAL_RE = /^spotify:user:[^:\s]+:local$/i
+const USER_PLAYLIST_RE = /^spotify:user:[^:\s]+:playlist:[A-Za-z0-9]+$/i
+
+const classifyContextType = (uri: string): SpotilocalContextType => {
+  if (uri === SPOTIFY_DJ_PLAYLIST_URI || uri.startsWith('spotify:dj:')) {
+    return 'dj'
+  }
+  if (uri === 'spotify:collection:your-episodes' || USER_COLLECTION_YOUR_EPISODES_RE.test(uri)) {
+    return 'your_episodes'
+  }
+  if (uri === 'spotify:collection:tracks' || USER_COLLECTION_LIKED_RE.test(uri)) {
+    return 'liked_songs'
+  }
+  if (
+    uri === 'spotify:local-files' ||
+    USER_LOCAL_RE.test(uri) ||
+    uri.startsWith('spotify:local:')
+  ) {
+    return 'local_files'
+  }
+  if (uri.startsWith('spotify:playlist:') || USER_PLAYLIST_RE.test(uri)) {
+    return 'playlist'
+  }
+  if (uri.startsWith('spotify:album:')) return 'album'
+  if (uri.startsWith('spotify:artist:')) return 'artist'
+  if (uri.startsWith('spotify:show:')) return 'show'
+  if (uri.startsWith('spotify:audiobook:')) return 'audiobook'
+  if (uri.startsWith('spotify:station:')) return 'station'
+  if (uri.startsWith('spotify:search:')) return 'search'
+  if (uri.startsWith('spotify:genre:') || uri.startsWith('spotify:section:')) return 'genre'
+  if (uri.startsWith('spotify:collection:') || USER_COLLECTION_OTHER_RE.test(uri)) {
+    return 'collection'
+  }
+  if (uri.startsWith('spotify:track:')) return 'track'
+  if (uri.startsWith('spotify:episode:')) return 'episode'
+  return 'unknown'
+}
+
+const isAutoplayMeta = (meta: UnknownRecord): boolean =>
+  meta['autoplay.is_autoplay'] === 'true' || meta.autoplay === 'true' || meta.is_autoplay === 'true'
+
+const parseContext = (
+  player_state: UnknownRecord,
+  trackRecord: UnknownRecord | undefined,
+  prevContext: SpotilocalContext | null
+): SpotilocalContext | null => {
   const uri = typeof player_state.context_uri === 'string' ? player_state.context_uri : ''
   if (!uri) {
     return null
@@ -88,16 +147,43 @@ const parseContext = (player_state: UnknownRecord): SpotilocalContext | null => 
     (typeof meta.context_description === 'string' && meta.context_description) ||
     (typeof meta.title === 'string' && meta.title) ||
     null
+  const trackProvider = typeof trackRecord?.provider === 'string' ? trackRecord.provider : undefined
+  const isAutoplay = trackRecord
+    ? trackProvider === 'autoplay' || isAutoplayMeta(meta)
+    : prevContext?.uri === uri
+      ? prevContext.isAutoplay
+      : isAutoplayMeta(meta)
   return {
+    type: classifyContextType(uri),
     uri,
-    name
+    name,
+    isAutoplay
   }
 }
 
 const contextEqual = (a: SpotilocalContext | null, b: SpotilocalContext | null): boolean => {
   if (a === b) return true
   if (!a || !b) return false
-  return a.uri === b.uri && a.name === b.name
+  return a.type === b.type && a.uri === b.uri && a.name === b.name && a.isAutoplay === b.isAutoplay
+}
+
+const parseShuffleMode = (
+  options: UnknownRecord,
+  contextMeta?: UnknownRecord
+): SpotilocalShuffleMode => {
+  if (!options.shuffling_context) {
+    return 'off'
+  }
+  const modes = isRecord(options.modes) ? options.modes : undefined
+  const enhancement =
+    (typeof modes?.context_enhancement === 'string' && modes.context_enhancement) ||
+    (typeof options.context_enhancement === 'string' && options.context_enhancement) ||
+    (typeof contextMeta?.context_enhancement === 'string' && contextMeta.context_enhancement) ||
+    ''
+  if (enhancement.trim().toUpperCase() === 'RECOMMENDATION') {
+    return 'smart'
+  }
+  return 'on'
 }
 
 const parseRepeatMode = (options: UnknownRecord): SpotilocalRepeatMode => {
@@ -137,6 +223,12 @@ const convertTrackDataV2ToTrackDataV1 = (track: TrackDataV2): TrackDataV1 => {
   return {
     uri: track.uri,
     name: typeof track.name === 'string' ? track.name : '',
+    duration_ms:
+      typeof track.duration?.totalMilliseconds === 'number' &&
+      Number.isFinite(track.duration.totalMilliseconds) &&
+      track.duration.totalMilliseconds > 0
+        ? Math.round(track.duration.totalMilliseconds)
+        : undefined,
     explicit: parseV2ContentRatingExplicit(track.contentRating?.label),
     album: track.albumOfTrack?.uri
       ? {
@@ -194,9 +286,50 @@ const imagesEqual = (a: Images | undefined, b: Images): boolean =>
 const MAX_TRACK_CACHE = 2_000
 const MAX_ALBUM_CACHE = 2_000
 const MAX_ARTIST_CACHE = 4_000
+const MAX_EPISODE_CACHE = 1_000
 const MAX_IMAGE_CACHE = 2_000
 const MAX_CANVAS_CACHE = 1_000
+const MAX_DURATION_CACHE = 4_000
 const CACHE_PRUNE_HYSTERESIS = 250
+
+// Bounded in-memory duration map for queue crossfade startsAtMs and item durationMs. Cleared on logout.
+const trackDurationMap = new Map<string, number>()
+
+export const recordTrackDuration = (uri: string | undefined, durationMs: unknown): void => {
+  if (!isSafeSpotifyKey(uri)) {
+    return
+  }
+  const parsed =
+    typeof durationMs === 'number'
+      ? durationMs
+      : typeof durationMs === 'string' && durationMs.trim() !== ''
+        ? Number(durationMs)
+        : Number.NaN
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return
+  }
+  const rounded = Math.round(parsed)
+  if (trackDurationMap.get(uri) === rounded) {
+    return
+  }
+  trackDurationMap.delete(uri)
+  trackDurationMap.set(uri, rounded)
+  if (trackDurationMap.size > MAX_DURATION_CACHE + CACHE_PRUNE_HYSTERESIS) {
+    const pinned = collectActiveLinkPins()
+    let remaining = trackDurationMap.size
+    for (const key of trackDurationMap.keys()) {
+      if (remaining <= MAX_DURATION_CACHE) break
+      if (pinned.has(key)) continue
+      trackDurationMap.delete(key)
+      remaining -= 1
+    }
+  }
+}
+
+export const getTrackDurationMs = (uri: string | undefined): number | null => {
+  if (!uri) return null
+  return trackDurationMap.get(uri) ?? null
+}
 
 // Tracks many-to-many (playingUri <-> requested_uri) relink pairs observed in `player_state`
 // so V2 GraphQL track responses (which lack `linked_from`) still record `linkedFromUri` for
@@ -332,10 +465,40 @@ export const getLinkedTrackUris = (uri: string): string[] => {
   return Array.from(linked)
 }
 
+/**
+ * Directional lookup: given an exposed (`requested_uri`) track URI, returns the associated
+ * playing track URIs (most-recently-observed first).
+ */
+export const getPlayingTrackUris = (exposedUri: string): string[] => {
+  const playingSet = playingUrisByRequestedUri.get(exposedUri)
+  if (!playingSet || playingSet.size === 0) {
+    return []
+  }
+  return Array.from(playingSet).reverse()
+}
+
+export type ActiveTransitionRawTrackUris = {
+  fromRawTrackUri?: string
+  toRawTrackUri?: string
+}
+
+let activeTransitionRawTrackUris: ActiveTransitionRawTrackUris | null = null
+
+export const setActiveTransitionRawTrackUris = (
+  uris: ActiveTransitionRawTrackUris | null
+): void => {
+  activeTransitionRawTrackUris = uris
+}
+
+export const getActiveTransitionRawTrackUris = (): ActiveTransitionRawTrackUris | null =>
+  activeTransitionRawTrackUris
+
 export const clearTrackLinkAliases = (retainedTrackMap?: ApplicationState['trackMap']): void => {
   requestedUrisByPlayingUri.clear()
   playingUrisByRequestedUri.clear()
   explicitV1AliasUris.clear()
+  trackDurationMap.clear()
+  activeTransitionRawTrackUris = null
   if (retainedTrackMap) {
     for (const track of Object.values(retainedTrackMap)) {
       if (track && track.linkedFromUri && track.linkedFromUri !== track.uri) {
@@ -376,6 +539,8 @@ const pruneMetadataCaches = (state: ApplicationState): void => {
     Object.keys(state.albumMap).length > MAX_ALBUM_CACHE + CACHE_PRUNE_HYSTERESIS
   const needsArtistPrune =
     Object.keys(state.artistMap).length > MAX_ARTIST_CACHE + CACHE_PRUNE_HYSTERESIS
+  const needsEpisodePrune =
+    Object.keys(state.episodeMap).length > MAX_EPISODE_CACHE + CACHE_PRUNE_HYSTERESIS
   const needsImagePrune =
     Object.keys(state.imageUriUrlMap).length > MAX_IMAGE_CACHE + CACHE_PRUNE_HYSTERESIS
   const needsCanvasPrune =
@@ -385,6 +550,7 @@ const pruneMetadataCaches = (state: ApplicationState): void => {
     !needsTrackPrune &&
     !needsAlbumPrune &&
     !needsArtistPrune &&
+    !needsEpisodePrune &&
     !needsImagePrune &&
     !needsCanvasPrune
   ) {
@@ -444,6 +610,7 @@ const pruneMetadataCaches = (state: ApplicationState): void => {
   if (needsTrackPrune) pruneRecord(state.trackMap, MAX_TRACK_CACHE, pinnedTracks)
   if (needsAlbumPrune) pruneRecord(state.albumMap, MAX_ALBUM_CACHE, pinnedAlbums)
   if (needsArtistPrune) pruneRecord(state.artistMap, MAX_ARTIST_CACHE, pinnedArtists)
+  if (needsEpisodePrune) pruneRecord(state.episodeMap, MAX_EPISODE_CACHE, pinnedTracks)
   if (needsImagePrune) pruneRecord(state.imageUriUrlMap, MAX_IMAGE_CACHE, pinnedImages)
   if (needsCanvasPrune) pruneRecord(state.canvasMap, MAX_CANVAS_CACHE, pinnedTracks)
 }
@@ -529,9 +696,15 @@ export const handleSpotifyTrackDataV1 = (tracks: TrackDataV1[] | undefined) => {
             (inferredLinkedFromUri && inferredLinkedFromUri !== track.uri
               ? inferredLinkedFromUri
               : undefined)
+          if (typeof track.duration_ms === 'number' && track.duration_ms > 0) {
+            recordTrackDuration(track.uri, track.duration_ms)
+          }
           if (linkedFromUri) {
             cleanTrack.linkedFromUri = linkedFromUri
             recordTrackLinkAlias(cleanTrack.uri, linkedFromUri)
+            if (typeof track.duration_ms === 'number' && track.duration_ms > 0) {
+              recordTrackDuration(linkedFromUri, track.duration_ms)
+            }
           }
 
           if (!preserveExistingV1Alias || explicitLinkedFromUri) {
@@ -639,32 +812,213 @@ export const handleSpotifyTrackDataV1 = (tracks: TrackDataV1[] | undefined) => {
   )
 }
 
+const parseCoverArtSources = (sources: unknown): Images | null => {
+  if (!Array.isArray(sources)) {
+    return null
+  }
+  const sorted = sources
+    .filter(
+      (img): img is { width: number; url: string } =>
+        isRecord(img) &&
+        typeof img.width === 'number' &&
+        Number.isFinite(img.width) &&
+        typeof img.url === 'string'
+    )
+    .map((img) => ({ width: img.width, url: spotifyImageToUrl(img.url) }))
+    .filter((img): img is { width: number; url: string } => Boolean(img.url))
+    .sort((a, b) => a.width - b.width)
+  const small = sorted.at(0)?.url ?? null
+  const medium = sorted.at(1)?.url ?? null
+  const large = sorted.at(-1)?.url ?? null
+  if (!small && !medium && !large) {
+    return null
+  }
+  return {
+    small: small || medium || large,
+    medium: medium || large || small,
+    large: large || medium || small
+  }
+}
+
+const optionalImagesEqual = (
+  a: Images | null | undefined,
+  b: Images | null | undefined
+): boolean => {
+  if (!a && !b) return true
+  if (!a || !b) return false
+  return imagesEqual(a, b)
+}
+
+const episodeEqual = (a: EpisodeRecord | undefined, b: EpisodeRecord): boolean =>
+  Boolean(
+    a &&
+    a.uri === b.uri &&
+    a.type === b.type &&
+    a.name === b.name &&
+    a.durationMs === b.durationMs &&
+    a.explicit === b.explicit &&
+    a.containerUri === b.containerUri &&
+    a.containerName === b.containerName &&
+    a.publisher === b.publisher &&
+    a.authors.length === b.authors.length &&
+    a.authors.every(
+      (au, idx) => au.uri === b.authors[idx]?.uri && au.name === b.authors[idx]?.name
+    ) &&
+    optionalImagesEqual(a.images, b.images) &&
+    optionalImagesEqual(a.containerImages, b.containerImages)
+  )
+
+export const handleSpotifyEpisodeDataV2 = (episodes: unknown[] | undefined) => {
+  if (!episodes || !Array.isArray(episodes)) {
+    return
+  }
+  applicationStore.setState(
+    produce<ApplicationState>((state) => {
+      for (const rawEntry of episodes) {
+        if (!isRecord(rawEntry)) continue
+        const entry =
+          (isRecord(rawEntry.episodeUnion) ? rawEntry.episodeUnion : undefined) ??
+          (isRecord(rawEntry.data) ? rawEntry.data : undefined) ??
+          rawEntry
+        const uri = entry.uri
+        const name = entry.name
+        if (!isSafeSpotifyKey(uri) || typeof name !== 'string' || !name.trim()) {
+          continue
+        }
+        const durationObj = isRecord(entry.duration) ? entry.duration : undefined
+        const rawDur = durationObj?.totalMilliseconds
+        const durationMs =
+          typeof rawDur === 'number' && Number.isFinite(rawDur) && rawDur > 0
+            ? Math.round(rawDur)
+            : undefined
+        if (durationMs !== undefined) {
+          recordTrackDuration(uri, durationMs)
+        }
+        const contentRating = isRecord(entry.contentRating) ? entry.contentRating : undefined
+        const explicit = parseV2ContentRatingExplicit(contentRating?.label)
+        const coverArt = isRecord(entry.coverArt) ? entry.coverArt : undefined
+        const images = parseCoverArtSources(coverArt?.sources)
+
+        const podcastV2 = isRecord(entry.podcastV2) ? entry.podcastV2 : undefined
+        const container =
+          (isRecord(podcastV2?.data) ? podcastV2!.data : undefined) ??
+          (isRecord(entry.audiobookV2) && isRecord(entry.audiobookV2.data)
+            ? entry.audiobookV2.data
+            : undefined)
+        const containerTypeName =
+          typeof container?.__typename === 'string' ? container.__typename : ''
+        const entryTypeName = typeof entry.__typename === 'string' ? entry.__typename : ''
+        const isChapter =
+          uri.startsWith('spotify:chapter:') ||
+          entryTypeName.toLowerCase() === 'chapter' ||
+          containerTypeName.toLowerCase() === 'audiobook'
+
+        const containerUri = isSafeSpotifyKey(container?.uri) ? container.uri : null
+        const containerName = typeof container?.name === 'string' ? container.name : ''
+        const publisherObj = isRecord(container?.publisher) ? container.publisher : undefined
+        const publisher =
+          typeof publisherObj?.name === 'string' && publisherObj.name ? publisherObj.name : null
+        const rawAuthors = Array.isArray(container?.authors) ? container.authors : []
+        const authors: SpotilocalAuthor[] = rawAuthors
+          .filter(
+            (a): a is UnknownRecord =>
+              isRecord(a) && typeof a.name === 'string' && a.name.trim().length > 0
+          )
+          .map((a) => ({
+            uri: isSafeSpotifyKey(a.uri) ? a.uri : null,
+            name: (a.name as string).trim()
+          }))
+        const containerCover = isRecord(container?.coverArt) ? container.coverArt : undefined
+        const containerImages = parseCoverArtSources(containerCover?.sources)
+
+        const record: EpisodeRecord = {
+          uri,
+          type: isChapter ? 'chapter' : 'episode',
+          name: name.trim(),
+          durationMs,
+          explicit,
+          images,
+          containerUri,
+          containerName,
+          publisher,
+          authors,
+          containerImages
+        }
+        const existing = Object.hasOwn(state.episodeMap, uri) ? state.episodeMap[uri] : undefined
+        if (!episodeEqual(existing, record)) {
+          state.episodeMap[uri] = record
+        }
+        if (images) {
+          const existingImg = Object.hasOwn(state.imageUriUrlMap, uri)
+            ? state.imageUriUrlMap[uri]
+            : undefined
+          if (!imagesEqual(existingImg, images)) {
+            state.imageUriUrlMap[uri] = images
+          }
+        }
+      }
+      pruneMetadataCaches(state)
+    })
+  )
+}
+
+const ALLOWED_CANVAS_TYPES: Record<string, SpotilocalCanvasType> = {
+  VIDEO: 'video',
+  VIDEO_LOOPING: 'video_looping',
+  VIDEO_LOOPING_RANDOM: 'video_looping_random'
+}
+
 export const handleSpotifyCanvasData = (data: CanvasData) => {
+  if (!data || !isSafeSpotifyKey(data.uri)) {
+    return
+  }
+
+  if (data.canvas === null) {
+    extendedMetadataCache.setPassiveCanvas(data.uri, null)
+    return
+  }
+
+  const canvas = data.canvas
   if (
-    !data ||
-    !isSafeSpotifyKey(data.uri) ||
-    !data.canvas ||
-    data.canvas.type !== 'VIDEO_LOOPING_RANDOM' ||
-    !isSafeHttpsUrl(data.canvas.url)
+    !canvas ||
+    typeof canvas.type !== 'string' ||
+    !Object.hasOwn(ALLOWED_CANVAS_TYPES, canvas.type) ||
+    !isSafeHttpsUrl(canvas.url)
   ) {
     return
   }
 
+  const normalizedCanvasType = ALLOWED_CANVAS_TYPES[canvas.type]
+  extendedMetadataCache.setPassiveCanvas(data.uri, {
+    url: canvas.url,
+    poster: null,
+    type: normalizedCanvasType,
+    artist: null,
+    uploadedBy: null
+  })
+
+  const fileId = typeof canvas.fileId === 'string' ? canvas.fileId : ''
+  const canvasUri = typeof canvas.uri === 'string' ? canvas.uri : ''
   const currentMap = applicationStore.getState().canvasMap
   const existing = Object.hasOwn(currentMap, data.uri) ? currentMap[data.uri] : undefined
   if (
     existing &&
-    existing.url === data.canvas.url &&
-    existing.uri === data.canvas.uri &&
-    existing.fileId === data.canvas.fileId &&
-    existing.type === data.canvas.type
+    existing.url === canvas.url &&
+    existing.uri === canvasUri &&
+    existing.fileId === fileId &&
+    existing.type === canvas.type
   ) {
     return
   }
 
   applicationStore.setState(
     produce<ApplicationState>((state) => {
-      state.canvasMap[data.uri] = data.canvas
+      state.canvasMap[data.uri] = {
+        fileId,
+        type: canvas.type,
+        uri: canvasUri,
+        url: canvas.url
+      }
       pruneMetadataCaches(state)
     })
   )
@@ -763,6 +1117,7 @@ export const handleSpotifyClusterData = (cluster: unknown, source: 'ws' | 'http'
   }
   if (isClusterNotPlaying && state.rawIsPlaying) {
     patch.rawIsPlaying = false
+    patch.rawPlaybackSpeed = 0
     if (hasValidClusterTs && (currentServerTs === undefined || clusterTs >= currentServerTs)) {
       patch.serverLastUpdatedAt = clusterTs
     }
@@ -774,13 +1129,16 @@ export const handleSpotifyClusterData = (cluster: unknown, source: 'ws' | 'http'
 }
 
 const parsePlaybackSpeed = (raw: unknown, isPlaying: boolean): number => {
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
-    return isPlaying && raw === 0 ? 1 : raw
+  if (!isPlaying) {
+    return 0
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw
   }
   if (typeof raw === 'string' && raw.trim() !== '') {
     const parsed = Number(raw)
-    if (Number.isFinite(parsed) && parsed >= 0) {
-      return isPlaying && parsed === 0 ? 1 : parsed
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed
     }
   }
   return 1
@@ -851,41 +1209,78 @@ export const handleSpotifyPlayerState = (
         state.rawPositionMs = 0
       }
       state.rawPlaybackSpeed = parsePlaybackSpeed(player_state.playback_speed, state.rawIsPlaying)
+      const contextMeta = isRecord(player_state.context_metadata)
+        ? player_state.context_metadata
+        : undefined
       if (isRecord(player_state.options)) {
-        state.isShuffling = Boolean(player_state.options.shuffling_context)
+        state.shuffleMode = parseShuffleMode(player_state.options, contextMeta)
         state.repeatMode = parseRepeatMode(player_state.options)
       } else if (nextTrackUri) {
-        state.isShuffling = false
+        state.shuffleMode = 'off'
         state.repeatMode = 'off'
       }
       if ('context_uri' in player_state) {
-        const nextContext = parseContext(player_state)
+        const nextContext = parseContext(player_state, trackRecord, state.context)
         if (!contextEqual(state.context, nextContext)) {
           state.context = nextContext
         }
       } else if (nextTrackUri && state.context !== null) {
         state.context = null
       }
-      state.currentPlaybackId =
-        typeof player_state.playback_id === 'string' ? player_state.playback_id : undefined
       state.currentTrackUri = nextTrackUri
-      state.currentTrackProvider =
-        typeof trackRecord?.provider === 'string' ? trackRecord.provider : undefined
       const rawMeta = trackRecord?.metadata
       const meta = isRecord(rawMeta) ? ({ ...rawMeta } as Record<string, string>) : undefined
-      state.currentTrackMetadata = meta
-      const parsedMetaDuration = meta?.duration ? parseInt(meta.duration, 10) : NaN
-      state.currentTrackMetaDurationMs =
-        Number.isFinite(parsedMetaDuration) && parsedMetaDuration > 0
-          ? parsedMetaDuration
-          : undefined
-      state.isTransitionPreview = meta?.is_transition_preview === 'true'
+      if (nextTrackUri) {
+        state.currentPlaybackId =
+          typeof player_state.playback_id === 'string' && player_state.playback_id.length > 0
+            ? player_state.playback_id
+            : undefined
+        state.currentTrackUid =
+          typeof trackRecord?.uid === 'string' && trackRecord.uid.length > 0
+            ? trackRecord.uid
+            : undefined
+        state.currentTrackProvider =
+          typeof trackRecord?.provider === 'string' && trackRecord.provider.length > 0
+            ? trackRecord.provider
+            : undefined
+        state.currentTrackMetadata = meta
+        const parsedMetaDuration = meta?.duration ? parseInt(meta.duration, 10) : NaN
+        state.currentTrackMetaDurationMs =
+          Number.isFinite(parsedMetaDuration) && parsedMetaDuration > 0
+            ? parsedMetaDuration
+            : undefined
+        state.rawIsTransitionPreview = meta?.is_transition_preview === 'true'
+        if (state.currentTrackMetaDurationMs) {
+          recordTrackDuration(nextTrackUri, state.currentTrackMetaDurationMs)
+          if (
+            isSafeSpotifyKey(meta?.requested_uri) &&
+            meta!.requested_uri.startsWith('spotify:track:')
+          ) {
+            recordTrackDuration(meta!.requested_uri, state.currentTrackMetaDurationMs)
+          }
+        }
+      } else if (
+        typeof player_state.playback_id === 'string' &&
+        player_state.playback_id.length > 0
+      ) {
+        state.currentPlaybackId = player_state.playback_id
+      }
       if (Array.isArray(player_state.next_tracks)) {
         state.queueNextTracks = player_state.next_tracks as ContextTrack[]
         for (const nextItem of state.queueNextTracks) {
           const nextRequestedUri = nextItem?.metadata?.requested_uri
           if (nextItem?.uri && typeof nextRequestedUri === 'string') {
             recordTrackLinkAlias(nextItem.uri, nextRequestedUri)
+          }
+          const nextMetaDur = nextItem?.metadata?.duration
+          if (nextItem?.uri && nextMetaDur) {
+            recordTrackDuration(nextItem.uri, nextMetaDur)
+            if (
+              isSafeSpotifyKey(nextRequestedUri) &&
+              nextRequestedUri.startsWith('spotify:track:')
+            ) {
+              recordTrackDuration(nextRequestedUri, nextMetaDur)
+            }
           }
         }
       } else if (nextTrackUri) {

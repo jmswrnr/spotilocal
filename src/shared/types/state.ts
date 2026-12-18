@@ -4,29 +4,60 @@ export type {
   SpotilocalActiveTransition,
   SpotilocalAd,
   SpotilocalAlbum,
+  SpotilocalAlbumMeta,
   SpotilocalArtist,
+  SpotilocalArtistMeta,
   SpotilocalAudiobook,
+  SpotilocalAuthor,
+  SpotilocalBeats,
+  SpotilocalCanvasArtist,
+  SpotilocalCanvasMeta,
+  SpotilocalCanvasType,
   SpotilocalChapter,
+  SpotilocalColorSet,
   SpotilocalContext,
+  SpotilocalContextMeta,
+  SpotilocalContextType,
+  SpotilocalContrastSet,
   SpotilocalCurrent,
+  SpotilocalCurrentPlayable,
   SpotilocalCurvePoint,
   SpotilocalDeckTiming,
   SpotilocalDevice,
   SpotilocalEpisode,
+  SpotilocalHealthCapabilities,
   SpotilocalHealthResponse,
   SpotilocalHistoryItem,
   SpotilocalImages,
   SpotilocalImageSize,
+  SpotilocalLyricLine,
+  SpotilocalLyrics,
+  SpotilocalMeta,
+  SpotilocalMetaField,
+  SpotilocalMetaFieldSpec,
+  SpotilocalMetaPatch,
+  SpotilocalMetaScope,
   SpotilocalPatchMessage,
+  SpotilocalPlayableItem,
+  SpotilocalPlaybackSource,
+  SpotilocalQueuedItem,
   SpotilocalQueueItem,
   SpotilocalQueueItemType,
   SpotilocalQueueTransition,
+  SpotilocalReleaseDatePrecision,
   SpotilocalRepeatMode,
   SpotilocalServerMessage,
   SpotilocalShow,
+  SpotilocalShuffleMode,
   SpotilocalState,
   SpotilocalStateMessage,
+  SpotilocalStatePatch,
   SpotilocalTrack,
+  SpotilocalTrackAudioMeta,
+  SpotilocalTrackCatalogMeta,
+  SpotilocalTrackGenre,
+  SpotilocalTrackMeta,
+  SpotilocalTrackStatsMeta,
   SpotilocalTransition,
   SpotilocalTransitionCurveChannel,
   SpotilocalTransitionCurves,
@@ -37,10 +68,18 @@ export type {
   SpotilocalTransitionReverbEffect,
   SpotilocalTransitionRollEffect,
   SpotilocalUnknownItem,
-  SpotilocalUpcomingTransition
+  SpotilocalUpcomingTransition,
+  SpotilocalVisualAsset,
+  SpotilocalVocals,
+  SpotilocalWaveform
 } from '@spotilocal/client/types'
 
-import type { SpotilocalArtist, SpotilocalImages, SpotilocalState } from '@spotilocal/client/types'
+import type {
+  SpotilocalArtist,
+  SpotilocalAuthor,
+  SpotilocalImages,
+  SpotilocalState
+} from '@spotilocal/client/types'
 
 // --- Internal capture & app-specific types ---
 
@@ -60,6 +99,20 @@ export type Album = {
   name: string
 }
 
+export type EpisodeRecord = {
+  uri: string
+  type: 'episode' | 'chapter'
+  name: string
+  durationMs?: number
+  explicit?: boolean
+  images?: Images | null
+  containerUri: string | null
+  containerName: string
+  publisher: string | null
+  authors: SpotilocalAuthor[]
+  containerImages?: Images | null
+}
+
 export type Images = SpotilocalImages
 
 export type CanvasFile = {
@@ -75,6 +128,7 @@ export type ContextTrack = {
   uri: string
   uid?: string
   provider?: string
+  removed?: string[]
   metadata?: Record<string, string>
 }
 
@@ -94,6 +148,7 @@ export type UserSettings = {
   saveLargeImage: boolean
   enableWebWidget: boolean
   webWidgetPort: number
+  allowExtraMetadata: boolean
   enableHistory: boolean
   runOnStartup: boolean
   // null = follow the running build's channel (beta builds stay on beta; stable builds stay on stable).
@@ -102,7 +157,7 @@ export type UserSettings = {
   dev_windowedMode?: boolean
 }
 
-export type UserExposedState = SpotilocalState
+export type UserExposedState = Omit<SpotilocalState, 'meta'>
 
 export interface RemoteApplicationState extends UserExposedState {
   isDevMode: boolean
@@ -126,12 +181,13 @@ export interface RemoteApplicationState extends UserExposedState {
 
 export interface ApplicationState extends RemoteApplicationState {
   currentTrackUri?: string
+  currentTrackUid?: string
   currentTrackProvider?: string
   currentTrackMetadata?: Record<string, string>
   /** Uncropped track duration from `player_state.track.metadata.duration`, when provided. */
   currentTrackMetaDurationMs?: number
-  /** True when Spotify tags the active playback as a Mix-editor transition preview. */
-  isTransitionPreview: boolean
+  /** Raw captured transition preview flag before any transition hold is applied. */
+  rawIsTransitionPreview: boolean
   /** Raw captured Spotify playback values before any transition hold is applied. */
   rawIsPlaying: boolean
   rawPositionMs: number
@@ -144,6 +200,7 @@ export interface ApplicationState extends RemoteApplicationState {
   trackMap: Record<string, Track | undefined>
   albumMap: Record<string, Album | undefined>
   artistMap: Record<string, Artist | undefined>
+  episodeMap: Record<string, EpisodeRecord | undefined>
   // imageUriUrlMap maps album.uri / track.uri / episode.uri to normalized image URLs
   imageUriUrlMap: Record<string, Images>
   // canvasMap maps track.uri to canvas file data

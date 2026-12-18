@@ -51,12 +51,14 @@ describe('v2 state model & resolver', () => {
       })
 
       const state = applicationStore.getState()
-      expect(state.schemaVersion).toBe(2)
-      expect(state.isShuffling).toBe(true)
+      expect(state.schemaVersion).toBe(3)
+      expect(state.shuffleMode).toBe('on')
       expect(state.repeatMode).toBe('context')
       expect(state.context).toEqual({
+        type: 'playlist',
         uri: 'spotify:playlist:abc123',
-        name: 'Stream Mix'
+        name: 'Stream Mix',
+        isAutoplay: false
       })
       expect(state.current?.type).toBe('track')
       if (state.current?.type === 'track') {
@@ -241,7 +243,7 @@ describe('metadata fallback for local files, episodes, chapters, and ads (#5/#10
     expect(applicationStore.getState().current).toMatchObject({
       type: 'chapter',
       name: 'Chapter 1',
-      audiobook: { name: 'Dune', authors: ['Frank Herbert'] }
+      audiobook: { name: 'Dune', authors: [{ uri: null, name: 'Frank Herbert' }] }
     })
 
     // Ad
@@ -801,7 +803,7 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
       })
       expect(applicationStore.getState().current?.uri).toBe(requestedUri)
 
-      // 5. Repeat-track (Play 2 with new playbackId) stays on requestedUri and pushes no ghost previous[0]
+      // 5. Repeat-track (Play 2 with new playbackId) stays on requestedUri and records distinct Play 1 (pb-krack-1) in previous[0]
       handleSpotifyPlayerState({
         timestamp: '1796997550000',
         is_paused: false,
@@ -815,7 +817,11 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         }
       })
       expect(applicationStore.getState().current?.uri).toBe(requestedUri)
-      expect(applicationStore.getState().previous).toHaveLength(0)
+      expect(applicationStore.getState().previous).toHaveLength(1)
+      expect(applicationStore.getState().previous[0]).toMatchObject({
+        uri: requestedUri,
+        playbackId: 'pb-krack-1'
+      })
 
       // 6. V1 linked_from overwrites trackMap[requestedUri] in place mid-playback -> pinned current stays put
       handleSpotifyTrackDataV1([
@@ -883,9 +889,8 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         }
       })
       expect(applicationStore.getState().previous[0]?.uri).toBe(requestedUri)
-      expect(applicationStore.getState().previous[0]?.canvas).toBe(
-        'https://canvaz.scdn.co/krack.mp4'
-      )
+      const prev0 = applicationStore.getState().previous[0]
+      expect(prev0?.type === 'track' ? prev0.canvas : null).toBe('https://canvaz.scdn.co/krack.mp4')
 
       unsub()
     }
@@ -1398,7 +1403,8 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         isExplicit: true
       })
 
-      // 3. Repeat-track after mid-song V1 alias must NOT push a ghost or duplicate previous[0]
+      // 3. Repeat-track after mid-song V1 alias records pb-v1-rep-1 cleanly on reqFast (no ghost playFast)
+      //    and does not duplicate on subsequent updates for pb-v1-rep-2
       handleSpotifyPlayerState({
         timestamp: '3000',
         is_paused: false,
@@ -1429,7 +1435,20 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         playback_id: 'pb-v1-rep-2',
         track: { uri: playFast, metadata: { requested_uri: reqFast } }
       })
-      expect(applicationStore.getState().previous).toHaveLength(prevLenBeforeRepeat)
+      expect(applicationStore.getState().previous).toHaveLength(prevLenBeforeRepeat + 1)
+      expect(applicationStore.getState().previous[0]).toMatchObject({
+        uri: reqFast,
+        playbackId: 'pb-v1-rep-1'
+      })
+      handleSpotifyPlayerState({
+        timestamp: '3600',
+        is_paused: false,
+        position_as_of_timestamp: '100',
+        duration: '200000',
+        playback_id: 'pb-v1-rep-2',
+        track: { uri: playFast, metadata: { requested_uri: reqFast } }
+      })
+      expect(applicationStore.getState().previous).toHaveLength(prevLenBeforeRepeat + 1)
 
       // 4. Logout retains linked track's album & artists too (no dangling albumUri)
       applicationStore.setState({
@@ -1441,6 +1460,521 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
       expect(afterLogout.albumMap['spotify:album:req-edge']).toBeDefined()
       expect(afterLogout.albumMap['spotify:album:play-edge']).toBeDefined()
       expect(afterLogout.artistMap['spotify:artist:edge']).toBeDefined()
+    }
+  )
+
+  spotiTest(
+    'v3 state model: uid/source/playbackId/playedAt, back-to-back identical plays, shuffleMode smart, context.type + isAutoplay, episode V2, paused speed 0, bare pause preservation, and queue effectiveIndex',
+    async () => {
+      await import('./resolver')
+      const { applicationStore } = await import('../state')
+      const { handleSpotifyEpisodeDataV2, handleSpotifyPlayerState, handleSpotifyTrackDataV2 } =
+        await import('./api-handlers')
+
+      handleSpotifyTrackDataV2([
+        {
+          uri: 'spotify:track:x',
+          name: 'Track X',
+          duration: { totalMilliseconds: 180_000 },
+          albumOfTrack: { uri: 'spotify:album:ax', name: 'Album X', coverArt: { sources: [] } },
+          artists: { items: [{ uri: 'spotify:artist:arx', profile: { name: 'Artist X' } }] }
+        },
+        {
+          uri: 'spotify:track:y',
+          name: 'Track Y',
+          duration: { totalMilliseconds: 210_000 },
+          albumOfTrack: { uri: 'spotify:album:ay', name: 'Album Y', coverArt: { sources: [] } },
+          artists: { items: [{ uri: 'spotify:artist:ary', profile: { name: 'Artist Y' } }] }
+        }
+      ])
+
+      // 1. Back-to-back identical requests (@alice(X) -> @bob(X) -> @charlie(Y)) all preserved with distinct playbackId/uid/playedAt
+      handleSpotifyPlayerState({
+        timestamp: '10000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '180000',
+        playback_speed: 1,
+        playback_id: 'pb-alice',
+        context_uri: 'spotify:playlist:37i9dQZF1EYkqdzj48dyYq', // DJ playlist
+        options: { shuffling_context: true, modes: { context_enhancement: 'RECOMMENDATION' } },
+        track: {
+          uri: 'spotify:track:x',
+          uid: 'q1',
+          provider: 'queue',
+          metadata: { iteration: '0' }
+        },
+        next_tracks: [
+          { uri: 'spotify:track:x', uid: 'q2', provider: 'queue', metadata: { iteration: '1' } },
+          { uri: 'spotify:meta:page_loader', metadata: {} },
+          { uri: 'spotify:track:y', uid: 'q3', provider: 'autoplay', metadata: {} }
+        ]
+      })
+
+      let s = applicationStore.getState()
+      expect(s.shuffleMode).toBe('smart')
+      expect(s.context).toMatchObject({ type: 'dj', isAutoplay: false })
+      expect(s.current).toMatchObject({
+        uri: 'spotify:track:x',
+        uid: 'q1', // iteration '0' omitted
+        source: 'queue',
+        playbackId: 'pb-alice',
+        durationMs: 180_000
+      })
+      expect(s.queue).toHaveLength(2)
+      expect(s.queue[0]).toMatchObject({ uri: 'spotify:track:x', uid: 'q2:1', source: 'queue' })
+      expect(s.queue[1]).toMatchObject({ uri: 'spotify:track:y', uid: 'q3', source: 'autoplay' })
+      const queue0RefBefore = s.queue[0]
+
+      // Changing queue[1] only preserves queue[0] object reference!
+      handleSpotifyPlayerState({
+        timestamp: '10500',
+        is_paused: false,
+        position_as_of_timestamp: '500',
+        duration: '180000',
+        playback_speed: 1,
+        playback_id: 'pb-alice',
+        track: { uri: 'spotify:track:x', uid: 'q1', provider: 'queue', metadata: {} },
+        next_tracks: [
+          { uri: 'spotify:track:x', uid: 'q2', provider: 'queue', metadata: { iteration: '1' } }
+        ]
+      })
+      expect(applicationStore.getState().queue[0]).toBe(queue0RefBefore)
+
+      // Advance to @bob(X) then @charlie(Y)
+      handleSpotifyPlayerState({
+        timestamp: '20000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '180000',
+        playback_speed: 1,
+        playback_id: 'pb-bob',
+        context_uri: 'spotify:user:alice:collection',
+        context_metadata: { 'autoplay.is_autoplay': 'true' },
+        track: {
+          uri: 'spotify:track:x',
+          uid: 'q2',
+          provider: 'queue',
+          metadata: { iteration: '1' }
+        }
+      })
+      handleSpotifyPlayerState({
+        timestamp: '30000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '210000',
+        playback_speed: 1,
+        playback_id: 'pb-charlie',
+        context_uri: 'spotify:user:alice:collection:your-episodes',
+        track: { uri: 'spotify:track:y', uid: 'q3', provider: 'autoplay', metadata: {} }
+      })
+
+      s = applicationStore.getState()
+      expect(s.context).toMatchObject({ type: 'your_episodes', isAutoplay: true })
+      expect(s.previous).toHaveLength(2)
+      expect(s.previous[0]).toMatchObject({
+        uri: 'spotify:track:x',
+        playbackId: 'pb-bob',
+        uid: 'q2:1',
+        source: 'queue'
+      })
+      expect(s.previous[1]).toMatchObject({
+        uri: 'spotify:track:x',
+        playbackId: 'pb-alice',
+        uid: 'q1',
+        source: 'queue'
+      })
+      expect(typeof s.previous[0].playedAt).toBe('number')
+
+      // 2. Bare pause preserves currentPlaybackId & sets playbackSpeed === 0
+      handleSpotifyPlayerState({
+        timestamp: '35000',
+        is_paused: true,
+        position_as_of_timestamp: '5000'
+      })
+      s = applicationStore.getState()
+      expect(s.isPlaying).toBe(false)
+      expect(s.playbackSpeed).toBe(0)
+      expect(s.currentPlaybackId).toBe('pb-charlie')
+
+      // 3. Episode V2 data resolves episodes in current AND queue[]
+      handleSpotifyEpisodeDataV2([
+        {
+          uri: 'spotify:episode:ep99',
+          name: 'Deep Dive Ep 99',
+          duration: { totalMilliseconds: 3_600_000 },
+          contentRating: { label: 'EXPLICIT' },
+          coverArt: { sources: [{ width: 640, height: 640, url: 'https://i.scdn.co/image/ep99' }] },
+          podcastV2: {
+            data: {
+              uri: 'spotify:show:sh99',
+              name: 'Deep Dive Show',
+              publisher: { name: 'Deep Media' },
+              coverArt: {
+                sources: [{ width: 640, height: 640, url: 'https://i.scdn.co/image/sh99' }]
+              }
+            }
+          }
+        }
+      ])
+      handleSpotifyPlayerState({
+        timestamp: '40000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '3600000',
+        playback_speed: 1.25,
+        playback_id: 'pb-ep99',
+        track: { uri: 'spotify:episode:ep99', provider: 'context', metadata: {} }
+      })
+      s = applicationStore.getState()
+      expect(s.current).toMatchObject({
+        type: 'episode',
+        uri: 'spotify:episode:ep99',
+        name: 'Deep Dive Ep 99',
+        durationMs: 3_600_000,
+        isExplicit: true,
+        show: { uri: 'spotify:show:sh99', name: 'Deep Dive Show', publisher: 'Deep Media' }
+      })
+
+      // 4. Cold requested_uri fallback (spotify:track:-guarded) works without trackMap entry
+      handleSpotifyPlayerState({
+        timestamp: '50000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '190000',
+        playback_speed: 1,
+        playback_id: 'pb-cold',
+        track: {
+          uri: 'spotify:track:coldPlaying',
+          metadata: {
+            requested_uri: 'spotify:track:coldRequested',
+            title: 'Cold Relink',
+            artist_name: 'Cold Artist',
+            album_title: 'Cold Album'
+          }
+        }
+      })
+      expect(applicationStore.getState().current).toMatchObject({
+        type: 'track',
+        uri: 'spotify:track:coldRequested',
+        name: 'Cold Relink'
+      })
+
+      // 5. Real Spotify Connect context_metadata['autoplay.is_autoplay'] === 'true' & user:collection:tracks / albums
+      handleSpotifyPlayerState({
+        timestamp: '55000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '180000',
+        playback_speed: 1,
+        playback_id: 'pb-ctx-1',
+        context_uri: 'spotify:user:alice:collection:tracks',
+        context_metadata: { 'autoplay.is_autoplay': 'true' },
+        track: { uri: 'spotify:track:x', provider: 'queue', metadata: {} }
+      })
+      expect(applicationStore.getState().context).toMatchObject({
+        type: 'liked_songs',
+        isAutoplay: true
+      })
+      expect(applicationStore.getState().current).toMatchObject({ source: 'queue' })
+
+      handleSpotifyPlayerState({
+        timestamp: '56000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '180000',
+        playback_speed: 1,
+        playback_id: 'pb-ctx-2',
+        context_uri: 'spotify:user:alice:collection:albums',
+        track: { uri: 'spotify:track:x', provider: 'context', metadata: {} }
+      })
+      expect(applicationStore.getState().context).toMatchObject({
+        type: 'collection',
+        isAutoplay: false
+      })
+
+      // 6. Queue wrap-around spotify:delimiter preserves transitionIn under repeatMode='context'
+      //    and breaks adjacency under repeatMode='off'; hidden_in_queue & ad break adjacency.
+      const mixInMeta = {
+        'audio.fade_overlap': '8000',
+        'audio.fade_in_start_time': '0',
+        'audio.fade_in_duration': '8000'
+      }
+      handleSpotifyPlayerState({
+        timestamp: '60000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '180000',
+        playback_speed: 1,
+        playback_id: 'pb-delim-ctx',
+        options: { shuffling_context: false, repeating_context: true, repeating_track: false },
+        track: {
+          uri: 'spotify:track:x',
+          metadata: { 'audio.fade_out_start_time': '172000', 'audio.fade_out_duration': '8000' }
+        },
+        next_tracks: [
+          { uri: 'spotify:delimiter', metadata: {} },
+          { uri: 'spotify:track:y', uid: 'wrap-1', metadata: mixInMeta }
+        ]
+      })
+      expect(applicationStore.getState().queue).toHaveLength(1)
+      expect(applicationStore.getState().queue[0].transitionIn).toMatchObject({
+        kind: 'mix',
+        durationMs: 8000
+      })
+
+      // Same delimiter under repeatMode='off' breaks adjacency -> transitionIn === null
+      handleSpotifyPlayerState({
+        timestamp: '61000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '180000',
+        playback_speed: 1,
+        playback_id: 'pb-delim-off',
+        options: { shuffling_context: false, repeating_context: false, repeating_track: false },
+        track: {
+          uri: 'spotify:track:x',
+          metadata: { 'audio.fade_out_start_time': '172000', 'audio.fade_out_duration': '8000' }
+        },
+        next_tracks: [
+          { uri: 'spotify:delimiter', metadata: {} },
+          { uri: 'spotify:track:y', uid: 'wrap-2', metadata: mixInMeta }
+        ]
+      })
+      expect(applicationStore.getState().queue).toHaveLength(1)
+      expect(applicationStore.getState().queue[0].transitionIn).toBeNull()
+
+      // Omitted audible ad & hidden_in_queue both break adjacency for following queued items
+      handleSpotifyPlayerState({
+        timestamp: '62000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '180000',
+        playback_speed: 1,
+        playback_id: 'pb-hidden-ad',
+        options: { shuffling_context: false, repeating_context: false, repeating_track: false },
+        track: {
+          uri: 'spotify:track:x',
+          metadata: { 'audio.fade_out_start_time': '172000', 'audio.fade_out_duration': '8000' }
+        },
+        next_tracks: [
+          { uri: 'spotify:ad:break1', provider: 'ad', metadata: { is_advertisement: 'true' } },
+          {
+            uri: 'spotify:track:y',
+            uid: 'after-ad',
+            metadata: {
+              ...mixInMeta,
+              'audio.fade_out_start_time': '200000',
+              'audio.fade_out_duration': '8000'
+            }
+          },
+          { uri: 'spotify:track:x', metadata: { hidden_in_queue: 'true' } },
+          { uri: 'spotify:track:x', uid: 'after-hidden', metadata: mixInMeta }
+        ]
+      })
+      const qAfterHidden = applicationStore.getState().queue
+      expect(qAfterHidden).toHaveLength(2)
+      expect(qAfterHidden[0].transitionIn).toBeNull()
+      expect(qAfterHidden[1].transitionIn).toBeNull()
+    }
+  )
+
+  spotiTest(
+    'detects audiobook chapters via is_audiobook_chapter and content_type in current and queue, and extracts author_* / authors / audiobook_* / show_uri metadata',
+    async () => {
+      await import('./index')
+      const { handleSpotifyPlayerState } = await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      // 1. Current chapter detected via is_audiobook_chapter='true', extracting author_name/author_uri + author_name:1 + audiobook_uri/audiobook_title
+      handleSpotifyPlayerState({
+        timestamp: '100',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '600000',
+        playback_id: 'pb-ch-1',
+        track: {
+          uri: 'spotify:episode:chFromFlag',
+          metadata: {
+            title: 'Prologue',
+            is_audiobook_chapter: 'true',
+            audiobook_uri: 'spotify:audiobook:book1',
+            audiobook_title: 'The Hobbit',
+            album_title: 'Fallback Album',
+            author_name: 'J.R.R. Tolkien',
+            author_uri: 'spotify:author:tolkien',
+            'author_name:1': 'Andy Serkis',
+            'author_uri:1': 'spotify:author:serkis',
+            artist_name: 'Wrong Artist Fallback'
+          }
+        },
+        next_tracks: [
+          {
+            uri: 'spotify:episode:chFromContentType',
+            metadata: {
+              title: 'Chapter 1',
+              content_type: 'chapter',
+              show_uri: 'spotify:show:book2',
+              show_name: 'Project Hail Mary',
+              authors: 'Andy Weir, Ray Porter'
+            }
+          },
+          {
+            uri: 'spotify:episode:chFromJsonAuthors',
+            metadata: {
+              title: 'Chapter 2',
+              is_audiobook_chapter: 'true',
+              audiobook_uri: 'spotify:audiobook:book3',
+              audiobook_title: 'Foundation',
+              authors: '[{"name":"Isaac Asimov","uri":"spotify:author:asimov"}]'
+            }
+          },
+          {
+            uri: 'spotify:episode:chFallbackArtist',
+            metadata: {
+              title: 'Chapter 3',
+              content_type: 'chapter',
+              album_title: 'Dune',
+              artist_name: 'Frank Herbert'
+            }
+          }
+        ]
+      })
+
+      const state = applicationStore.getState()
+      expect(state.current).toMatchObject({
+        type: 'chapter',
+        uri: 'spotify:episode:chFromFlag',
+        name: 'Prologue',
+        audiobook: {
+          uri: 'spotify:audiobook:book1',
+          name: 'The Hobbit',
+          authors: [
+            { uri: 'spotify:author:tolkien', name: 'J.R.R. Tolkien' },
+            { uri: 'spotify:author:serkis', name: 'Andy Serkis' }
+          ]
+        }
+      })
+
+      expect(state.queue).toHaveLength(3)
+      expect(state.queue[0]).toMatchObject({
+        type: 'chapter',
+        uri: 'spotify:episode:chFromContentType',
+        name: 'Chapter 1',
+        audiobook: {
+          uri: 'spotify:show:book2',
+          name: 'Project Hail Mary',
+          authors: [
+            { uri: null, name: 'Andy Weir' },
+            { uri: null, name: 'Ray Porter' }
+          ]
+        }
+      })
+      expect(state.queue[1]).toMatchObject({
+        type: 'chapter',
+        uri: 'spotify:episode:chFromJsonAuthors',
+        name: 'Chapter 2',
+        audiobook: {
+          uri: 'spotify:audiobook:book3',
+          name: 'Foundation',
+          authors: [{ uri: 'spotify:author:asimov', name: 'Isaac Asimov' }]
+        }
+      })
+      expect(state.queue[2]).toMatchObject({
+        type: 'chapter',
+        uri: 'spotify:episode:chFallbackArtist',
+        name: 'Chapter 3',
+        audiobook: {
+          uri: null,
+          name: 'Dune',
+          authors: [{ uri: null, name: 'Frank Herbert' }]
+        }
+      })
+
+      // 2. Current chapter detected via content_type='chapter' with show_uri fallback
+      handleSpotifyPlayerState({
+        timestamp: '200',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '500000',
+        playback_id: 'pb-ch-2',
+        track: {
+          uri: 'spotify:episode:chCurrentContentType',
+          metadata: {
+            title: 'Epilogue',
+            content_type: 'chapter',
+            show_uri: 'spotify:show:book4',
+            audiobook_title: 'Neuromancer',
+            'author_name:0': 'William Gibson',
+            'author_uri:0': 'spotify:author:gibson'
+          }
+        }
+      })
+      expect(applicationStore.getState().current).toMatchObject({
+        type: 'chapter',
+        uri: 'spotify:episode:chCurrentContentType',
+        name: 'Epilogue',
+        audiobook: {
+          uri: 'spotify:show:book4',
+          name: 'Neuromancer',
+          authors: [{ uri: 'spotify:author:gibson', name: 'William Gibson' }]
+        }
+      })
+
+      // 3. Multi-author `authors` preserved alongside primary `author_name`/`author_uri`, whitespace URIs/titles trimmed,
+      //    and `author_name` takes priority over single-entry `authors`
+      handleSpotifyPlayerState({
+        timestamp: '300',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '500000',
+        playback_id: 'pb-ch-3',
+        track: {
+          uri: 'spotify:episode:chMultiAuthors',
+          metadata: {
+            title: 'Chapter 4',
+            is_audiobook_chapter: 'true',
+            audiobook_uri: '   ',
+            show_uri: 'spotify:show:book5',
+            audiobook_title: '   ',
+            show_name: 'Co-Authored Book',
+            author_name: 'Andy Weir',
+            author_uri: 'spotify:author:weir',
+            authors: 'Andy Weir, Ray Porter'
+          }
+        },
+        next_tracks: [
+          {
+            uri: 'spotify:episode:chPrimaryOverSingleAuthors',
+            metadata: {
+              title: 'Chapter 5',
+              content_type: 'chapter',
+              author_name: 'Primary Author',
+              author_uri: '   ',
+              authors: 'Fallback Author'
+            }
+          }
+        ]
+      })
+      expect(applicationStore.getState().current).toMatchObject({
+        type: 'chapter',
+        uri: 'spotify:episode:chMultiAuthors',
+        audiobook: {
+          uri: 'spotify:show:book5',
+          name: 'Co-Authored Book',
+          authors: [
+            { uri: 'spotify:author:weir', name: 'Andy Weir' },
+            { uri: null, name: 'Ray Porter' }
+          ]
+        }
+      })
+      expect(applicationStore.getState().queue[0]).toMatchObject({
+        type: 'chapter',
+        uri: 'spotify:episode:chPrimaryOverSingleAuthors',
+        audiobook: {
+          authors: [{ uri: null, name: 'Primary Author' }]
+        }
+      })
     }
   )
 })

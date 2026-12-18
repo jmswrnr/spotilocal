@@ -16,7 +16,8 @@ import { App } from './App'
 const makeState = (overrides: Partial<SpotilocalState> = {}): SpotilocalState => ({
   schemaVersion: SPOTILOCAL_SCHEMA_VERSION,
   isPlaying: true,
-  isShuffling: false,
+  isTransitionPreview: false,
+  shuffleMode: 'off',
   repeatMode: 'off',
   positionMs: 1000,
   durationMs: 180_000,
@@ -26,6 +27,7 @@ const makeState = (overrides: Partial<SpotilocalState> = {}): SpotilocalState =>
     type: 'track',
     uri: 'spotify:track:1',
     name: 'Midnight City',
+    durationMs: 180_000,
     isLocal: false,
     isExplicit: false,
     canvas: null,
@@ -39,7 +41,10 @@ const makeState = (overrides: Partial<SpotilocalState> = {}): SpotilocalState =>
       name: 'Hurry Up',
       images: null
     },
-    artists: [{ uri: 'spotify:artist:1', name: 'M83' }]
+    artists: [{ uri: 'spotify:artist:1', name: 'M83' }],
+    uid: null,
+    source: 'context',
+    playbackId: null
   },
   transition: null,
   context: null,
@@ -62,7 +67,14 @@ describe('Web Widget App', () => {
 
     storeState.current = makeState({
       isPlaying: true,
-      current: { type: 'ad', uri: 'spotify:ad:1', name: 'Advertisement', images: null }
+      current: {
+        type: 'ad',
+        uri: 'spotify:ad:1',
+        name: 'Advertisement',
+        images: null,
+        playbackId: null,
+        uid: null
+      }
     })
     expect(renderToStaticMarkup(<App />)).toBe('')
   })
@@ -80,12 +92,16 @@ describe('Web Widget App', () => {
         type: 'track',
         uri: 'spotify:track:2',
         name: 'Local Demo',
+        durationMs: 180_000,
         isLocal: true,
         isExplicit: null,
         canvas: null,
         images: null,
         album: { uri: null, name: 'Local Album', images: null },
-        artists: [{ uri: null, name: 'Indie Artist' }]
+        artists: [{ uri: null, name: 'Indie Artist' }],
+        uid: null,
+        source: 'context',
+        playbackId: null
       }
     })
     const noCover = renderToStaticMarkup(<App />)
@@ -101,9 +117,13 @@ describe('Web Widget App', () => {
         type: 'episode',
         uri: 'spotify:episode:ep1',
         name: 'Episode 42',
+        durationMs: 1_800_000,
         isExplicit: null,
         images: null,
-        show: { uri: 'spotify:show:s1', name: 'Tech Talk', publisher: 'Net', images: null }
+        show: { uri: 'spotify:show:s1', name: 'Tech Talk', publisher: 'Net', images: null },
+        uid: null,
+        source: 'context',
+        playbackId: null
       }
     })
     const html = renderToStaticMarkup(<App />)

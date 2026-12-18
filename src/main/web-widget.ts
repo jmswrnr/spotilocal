@@ -2,9 +2,17 @@ import {
   ApplicationState,
   SPOTILOCAL_DEFAULT_PORT,
   SPOTILOCAL_SCHEMA_VERSION,
+  SpotilocalAlbumMeta,
+  SpotilocalArtistMeta,
+  SpotilocalContextMeta,
+  SpotilocalCurrent,
   SpotilocalHealthResponse,
   SpotilocalHistoryItem,
+  SpotilocalMetaField,
+  SpotilocalMetaScope,
+  SpotilocalPlayableItem,
   SpotilocalQueueItem,
+  SpotilocalTrackMeta,
   SpotilocalTransition,
   UserExposedState
 } from '@shared/types/state'
@@ -18,18 +26,102 @@ import { is } from '@electron-toolkit/utils'
 import { join } from 'node:path'
 import { shallow } from 'zustand/shallow'
 import { logger } from './logger'
+import { getActiveTransitionRawTrackUris, getPlayingTrackUris } from './spotify/api-handlers'
+import {
+  canonicalizeContextUriForFetch,
+  extendedMetadataCache,
+  extendedMetadataFetcher,
+  MetadataDemand,
+  SpotilocalBeatsWire,
+  SpotilocalVocalsWire,
+  SpotilocalWaveformWire,
+  TrackDemandTarget
+} from './spotify/extended-metadata'
 
 const BIND_HOST = '127.0.0.1'
 const WS_PING_INTERVAL_MS = 30_000
 const WS_MAX_PAYLOAD_BYTES = 4_096
 const WS_MAX_CLIENTS = 64
 const WS_MAX_BUFFERED_BYTES = 1_048_576 // 1 MiB slow-consumer cap
+const WS_MAX_BUFFERED_BYTES_TIMELINE = 4_194_304 // 4 MiB cap for timeline-opted sockets
 const DEFAULT_OPT_IN_LIST_LIMIT = 5
 const MAX_OPT_IN_LIST_LIMIT = 20
+const MAX_WAVEFORM_BINS = 4_096
+const MAX_UNBINNED_TIMELINE_TRACKS = 5
+const QUEUE_PREFETCH_BUFFER = 2
+const COLD_HTTP_META_WAIT_MS = 1_500
 
 const EMPTY_QUEUE: SpotilocalQueueItem[] = []
 const EMPTY_PREVIOUS: SpotilocalHistoryItem[] = []
 const strippedQueueItemCache = new WeakMap<SpotilocalQueueItem, SpotilocalQueueItem>()
+
+const ALL_META_FIELDS: readonly SpotilocalMetaField[] = [
+  'colors',
+  'widescreen',
+  'canvas',
+  'audio',
+  'stats',
+  'genres',
+  'catalog',
+  'waveform',
+  'beats',
+  'vocals',
+  'lyrics',
+  'album',
+  'artist',
+  'context'
+]
+
+const META_FIELD_SET = new Set<string>(ALL_META_FIELDS)
+const TIMELINE_META_FIELDS = new Set<SpotilocalMetaField>(['waveform', 'beats', 'vocals'])
+const SCOPE_RANK: Record<SpotilocalMetaScope, number> = {
+  current: 1,
+  next: 2,
+  queue: 3,
+  all: 4
+}
+
+const TRACK_META_FIELDS: ReadonlyArray<keyof SpotilocalTrackMeta> = [
+  'colors',
+  'widescreen',
+  'canvas',
+  'audio',
+  'stats',
+  'genres',
+  'catalog',
+  'waveform',
+  'beats',
+  'vocals',
+  'lyrics'
+]
+
+export type WireTrackMeta = Omit<SpotilocalTrackMeta, 'waveform' | 'beats' | 'vocals'> & {
+  waveform?: SpotilocalWaveformWire | null
+  beats?: SpotilocalBeatsWire | null
+  vocals?: SpotilocalVocalsWire | null
+}
+
+export type WireMeta = {
+  tracks: Record<string, WireTrackMeta>
+  albums: Record<string, SpotilocalAlbumMeta | null>
+  artists: Record<string, SpotilocalArtistMeta | null>
+  contexts: Record<string, SpotilocalContextMeta | null>
+}
+
+export type WireMetaPatch = {
+  tracks?: Record<string, Partial<WireTrackMeta>>
+  albums?: Record<string, SpotilocalAlbumMeta | null>
+  artists?: Record<string, SpotilocalArtistMeta | null>
+  contexts?: Record<string, SpotilocalContextMeta | null>
+  remove?: {
+    tracks?: Record<string, true | ReadonlyArray<keyof SpotilocalTrackMeta>>
+    albums?: string[]
+    artists?: string[]
+    contexts?: string[]
+  }
+}
+
+type WireStateWithMeta = UserExposedState & { meta?: WireMeta }
 
 const stripQueueTransition = (item: SpotilocalQueueItem): SpotilocalQueueItem => {
   if (item.transitionIn === null) {
@@ -48,6 +140,11 @@ export type StateProjectionOptions = {
   curves: boolean
   queue: number
   previous: number
+  meta: Partial<Record<SpotilocalMetaField, SpotilocalMetaScope>> | null
+  waveformBins: number | null
+  hasTimelines: boolean
+  projectionKey: string
+  metaProjectionKey: string
 }
 
 const parseListLimit = (raw: string | null): number => {
@@ -68,12 +165,120 @@ const parseListLimit = (raw: string | null): number => {
   return Math.min(MAX_OPT_IN_LIST_LIMIT, Math.floor(parsed))
 }
 
-export const parseStateQueryOptions = (searchParams: URLSearchParams): StateProjectionOptions => {
+const isMetaScope = (value: string): value is SpotilocalMetaScope =>
+  value === 'current' || value === 'next' || value === 'queue' || value === 'all'
+
+const maxMetaScope = (
+  a: SpotilocalMetaScope | undefined,
+  b: SpotilocalMetaScope
+): SpotilocalMetaScope => (!a || SCOPE_RANK[b] > SCOPE_RANK[a] ? b : a)
+
+const parseMetaQuery = (
+  raw: string | null,
+  disablePatches: boolean
+): Partial<Record<SpotilocalMetaField, SpotilocalMetaScope>> | null => {
+  if (!raw) {
+    return null
+  }
+  const trimmed = raw.trim().toLowerCase()
+  if (!trimmed || trimmed === 'false' || trimmed === '0') {
+    return null
+  }
+  const parsed: Partial<Record<SpotilocalMetaField, SpotilocalMetaScope>> = {}
+  let count = 0
+
+  for (const part of trimmed.split(',')) {
+    const token = part.trim()
+    if (!token) continue
+    const [rawField, rawScope] = token.split(':')
+    const scope: SpotilocalMetaScope = rawScope && isMetaScope(rawScope) ? rawScope : 'current'
+    if (rawScope && !isMetaScope(rawScope)) {
+      continue
+    }
+    if (rawField === 'all' || rawField === 'true') {
+      for (const field of ALL_META_FIELDS) {
+        parsed[field] = maxMetaScope(parsed[field], scope)
+        count += 1
+      }
+      continue
+    }
+    if (META_FIELD_SET.has(rawField)) {
+      const field = rawField as SpotilocalMetaField
+      parsed[field] = maxMetaScope(parsed[field], scope)
+      count += 1
+    }
+  }
+
+  if (count === 0) {
+    return null
+  }
+
+  // Cap `?patches=false` timelines (`waveform`, `beats`, `vocals`) to `'next'` so full-snapshot
+  // clients never flood megabytes on every position/state update.
+  if (disablePatches) {
+    for (const field of TIMELINE_META_FIELDS) {
+      const s = parsed[field]
+      if (s === 'queue' || s === 'all') {
+        parsed[field] = 'next'
+      }
+    }
+  }
+
+  return parsed
+}
+
+const parseWaveformBins = (raw: string | null): number | null => {
+  if (!raw) return null
+  const parsed = Number(raw.trim())
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return null
+  }
+  return Math.min(MAX_WAVEFORM_BINS, Math.floor(parsed))
+}
+
+const buildMetaKeySuffix = (
+  meta: Partial<Record<SpotilocalMetaField, SpotilocalMetaScope>> | null,
+  waveformBins: number | null
+): string => {
+  if (!meta) return ''
+  const parts: string[] = []
+  for (const field of ALL_META_FIELDS) {
+    const scope = meta[field]
+    if (scope) {
+      parts.push(`${field}:${scope}`)
+    }
+  }
+  return `${parts.join(',')}|b=${waveformBins ?? ''}`
+}
+
+export const parseStateQueryOptions = (
+  searchParams: URLSearchParams,
+  extra?: { disablePatches?: boolean }
+): StateProjectionOptions => {
+  const disablePatches = Boolean(extra?.disablePatches)
   const transitions = searchParams.get('transitions')?.trim().toLowerCase() !== 'false'
   const curves = transitions && searchParams.get('curves')?.trim().toLowerCase() === 'true'
   const queue = parseListLimit(searchParams.get('queue'))
   const previous = parseListLimit(searchParams.get('previous') ?? searchParams.get('history'))
-  return { transitions, curves, queue, previous }
+  const meta = parseMetaQuery(searchParams.get('meta'), disablePatches)
+  const waveformBins = meta ? parseWaveformBins(searchParams.get('waveformBins')) : null
+  const hasTimelines = Boolean(meta && (meta.waveform || meta.beats || meta.vocals))
+  const metaSuffix = buildMetaKeySuffix(meta, waveformBins)
+  const metaProjectionKey = meta
+    ? `t=${transitions ? 1 : 0}|q=${queue}|p=${previous}|m=${metaSuffix}`
+    : ''
+  const projectionKey = `t=${transitions ? 1 : 0}|c=${curves ? 1 : 0}|q=${queue}|p=${previous}|m=${metaSuffix}`
+  return {
+    transitions,
+    curves,
+    queue,
+    previous,
+    meta,
+    waveformBins,
+    hasTimelines,
+    projectionKey,
+    metaProjectionKey
+  }
 }
 
 const parseUrlSearchParams = (rawUrl: string | undefined): URLSearchParams => {
@@ -105,7 +310,12 @@ const transitionCoreEqual = (
     return false
   }
   if (a.status === 'upcoming' && b.status === 'upcoming') {
-    return a.startsAtMs === b.startsAtMs
+    return (
+      a.startsAtMs === b.startsAtMs &&
+      (a.fromFadeDurationMs ?? null) === (b.fromFadeDurationMs ?? null) &&
+      (a.toStartMs ?? null) === (b.toStartMs ?? null) &&
+      (a.toFadeDurationMs ?? null) === (b.toFadeDurationMs ?? null)
+    )
   }
   if (a.status === 'active' && b.status === 'active') {
     return (
@@ -174,6 +384,528 @@ export const projectUserState = (
   }
 }
 
+// --- Extended metadata projection & lossless metaPatch diffing ---
+
+type ScopedPlayableItem = {
+  item: SpotilocalPlayableItem
+  bucket: 'current' | 'next' | 'queue' | 'previous'
+}
+
+const scopeMatchesBucket = (
+  scope: SpotilocalMetaScope,
+  bucket: ScopedPlayableItem['bucket']
+): boolean => {
+  if (bucket === 'current') return true
+  if (bucket === 'next') return scope === 'next' || scope === 'queue' || scope === 'all'
+  if (bucket === 'queue') return scope === 'queue' || scope === 'all'
+  return scope === 'all'
+}
+
+const collectScopedItems = (
+  state: UserExposedState,
+  options: StateProjectionOptions
+): ScopedPlayableItem[] => {
+  const result: ScopedPlayableItem[] = []
+  const seenBuckets = new Map<string, Set<ScopedPlayableItem['bucket']>>()
+
+  const add = (
+    item: SpotilocalCurrent | SpotilocalPlayableItem | null | undefined,
+    bucket: ScopedPlayableItem['bucket']
+  ) => {
+    if (!item || item.type === 'ad') return
+    let set = seenBuckets.get(item.uri)
+    if (!set) {
+      set = new Set()
+      seenBuckets.set(item.uri, set)
+    }
+    if (set.has(bucket)) return
+    set.add(bucket)
+    result.push({ item, bucket })
+  }
+
+  // Priority 1: current & active transition decks
+  add(state.current, 'current')
+  if (options.transitions && state.transition?.status === 'active') {
+    add(state.transition.from, 'current')
+    add(state.transition.to, 'current')
+  }
+
+  // Priority 2: immediate next item (pre-warmed for `:next` / `:all` even when `queue === 0`)
+  if (state.queue.length > 0) {
+    add(state.queue[0], 'next')
+  } else if (options.transitions && state.transition?.status === 'upcoming') {
+    add(state.transition.to, 'next')
+  }
+
+  // Priority 3: visible queue items
+  if (options.queue > 0 && state.queue.length > 0) {
+    const limit = Math.min(options.queue, state.queue.length)
+    for (let i = 0; i < limit; i++) {
+      add(state.queue[i], 'queue')
+    }
+  }
+
+  // Priority 4: visible previous items
+  if (options.previous > 0 && state.previous.length > 0) {
+    const limit = Math.min(options.previous, state.previous.length)
+    for (let i = 0; i < limit; i++) {
+      add(state.previous[i], 'previous')
+    }
+  }
+
+  return result
+}
+
+const getPlayingUriCandidates = (exposedUri: string, state: UserExposedState): string[] => {
+  const candidates: string[] = []
+  const addUnique = (uri: string | undefined) => {
+    if (uri && uri !== exposedUri && !candidates.includes(uri)) {
+      candidates.push(uri)
+    }
+  }
+  const appState = applicationStore.getState()
+  if (state.current && state.current.type === 'track' && state.current.uri === exposedUri) {
+    addUnique(appState.currentTrackUri)
+  }
+  const activeRaw = getActiveTransitionRawTrackUris()
+  if (activeRaw && state.transition?.status === 'active') {
+    if (state.transition.from.uri === exposedUri) {
+      addUnique(activeRaw.fromRawTrackUri)
+    }
+    if (state.transition.to.uri === exposedUri) {
+      addUnique(activeRaw.toRawTrackUri)
+    }
+  }
+  for (const playingUri of getPlayingTrackUris(exposedUri)) {
+    addUnique(playingUri)
+  }
+  return candidates
+}
+
+const resolveRelinkedField = <T>(
+  primaryUris: readonly string[],
+  fallbackUri: string,
+  getter: (uri: string) => T | null | undefined,
+  treatPrimaryNullAsFinal = false
+): T | null | undefined => {
+  let sawPrimaryNull = false
+  for (const uri of primaryUris) {
+    const val = getter(uri)
+    if (val !== undefined && val !== null) {
+      return val
+    }
+    if (val === null) {
+      sawPrimaryNull = true
+    }
+  }
+  const fallbackVal = getter(fallbackUri)
+  if (fallbackVal !== undefined) {
+    return fallbackVal
+  }
+  if (sawPrimaryNull && (treatPrimaryNullAsFinal || primaryUris.length === 0)) {
+    return null
+  }
+  return undefined
+}
+
+const resolveDescriptiveField = <T>(
+  exposedUri: string,
+  playingUris: readonly string[],
+  getter: (uri: string) => T | null | undefined
+): T | null | undefined => {
+  const direct = getter(exposedUri)
+  if (direct !== undefined && direct !== null) {
+    return direct
+  }
+  let sawFallbackNull = false
+  for (const playingUri of playingUris) {
+    const val = getter(playingUri)
+    if (val !== undefined && val !== null) {
+      return val
+    }
+    if (val === null) {
+      sawFallbackNull = true
+    }
+  }
+  if (direct === null && (playingUris.length === 0 || sawFallbackNull)) {
+    return null
+  }
+  return undefined
+}
+
+const recordShallowEqual = <T>(a: Record<string, T> | undefined, b: Record<string, T>): boolean => {
+  if (!a) return false
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  for (const key of keysB) {
+    if (!Object.hasOwn(a, key) || !Object.is(a[key], b[key])) {
+      return false
+    }
+  }
+  return true
+}
+
+const collectUnbinnedAllowedUris = (
+  scopedItems: readonly ScopedPlayableItem[],
+  options: StateProjectionOptions
+): Set<string> | null => {
+  const metaOpts = options.meta
+  if (!metaOpts || options.waveformBins !== null || (!metaOpts.waveform && !metaOpts.vocals)) {
+    return null
+  }
+  const allowed = new Set<string>()
+  for (const { item, bucket } of scopedItems) {
+    if (allowed.size >= MAX_UNBINNED_TIMELINE_TRACKS) break
+    if (item.type !== 'track' || item.isLocal) continue
+    const wantsWave = metaOpts.waveform && scopeMatchesBucket(metaOpts.waveform, bucket)
+    const wantsVocals = metaOpts.vocals && scopeMatchesBucket(metaOpts.vocals, bucket)
+    if (wantsWave || wantsVocals) {
+      allowed.add(item.uri)
+    }
+  }
+  return allowed
+}
+
+export const projectWireMeta = (
+  state: UserExposedState,
+  options: StateProjectionOptions,
+  prevMeta?: WireMeta
+): WireMeta | undefined => {
+  const metaOpts = options.meta
+  if (!metaOpts) {
+    return undefined
+  }
+
+  const scopedItems = collectScopedItems(state, options)
+
+  // Determine which tracks are allowed unbinned full-res waveform/vocals (<= 5, prioritized).
+  const unbinnedAllowedUris = collectUnbinnedAllowedUris(scopedItems, options)
+
+  // Aggregate demanded fields per track URI across matching buckets.
+  const fieldsByTrackUri = new Map<string, Set<keyof SpotilocalTrackMeta>>()
+  const itemByUri = new Map<string, SpotilocalPlayableItem>()
+  const albumUris = new Set<string>()
+  const artistUris = new Set<string>()
+
+  for (const { item, bucket } of scopedItems) {
+    if (!itemByUri.has(item.uri)) {
+      itemByUri.set(item.uri, item)
+    }
+    let fieldSet = fieldsByTrackUri.get(item.uri)
+    for (const field of TRACK_META_FIELDS) {
+      const scope = metaOpts[field]
+      if (!scope || !scopeMatchesBucket(scope, bucket)) continue
+      if (
+        (field === 'waveform' || field === 'vocals') &&
+        unbinnedAllowedUris !== null &&
+        !unbinnedAllowedUris.has(item.uri)
+      ) {
+        continue
+      }
+      if (!fieldSet) {
+        fieldSet = new Set()
+        fieldsByTrackUri.set(item.uri, fieldSet)
+      }
+      fieldSet.add(field)
+    }
+
+    if (item.type === 'track' && !item.isLocal) {
+      if (metaOpts.album && scopeMatchesBucket(metaOpts.album, bucket) && item.album.uri) {
+        albumUris.add(item.album.uri)
+      }
+      if (metaOpts.artist && scopeMatchesBucket(metaOpts.artist, bucket)) {
+        for (const artist of item.artists) {
+          if (artist.uri) {
+            artistUris.add(artist.uri)
+          }
+        }
+      }
+    }
+  }
+
+  const nextTracks: Record<string, WireTrackMeta> = {}
+  for (const [uri, fields] of fieldsByTrackUri) {
+    const item = itemByUri.get(uri)
+    if (!item) continue
+    if (item.type === 'track' && item.isLocal) continue
+
+    const playingUris = item.type === 'track' ? getPlayingUriCandidates(uri, state) : []
+    const entry: WireTrackMeta = {}
+    let hasAnyField = false
+
+    for (const field of fields) {
+      let val: unknown = undefined
+      switch (field) {
+        case 'colors':
+          val = resolveDescriptiveField(uri, playingUris, (u) =>
+            extendedMetadataCache.getTrackColors(u)
+          )
+          break
+        case 'widescreen':
+          val = resolveDescriptiveField(uri, playingUris, (u) =>
+            extendedMetadataCache.getTrackWidescreen(u)
+          )
+          break
+        case 'canvas':
+          if (item.type === 'track') {
+            val = resolveDescriptiveField(uri, playingUris, (u) =>
+              extendedMetadataCache.getTrackCanvas(u)
+            )
+          }
+          break
+        case 'audio':
+          if (item.type === 'track') {
+            val = resolveRelinkedField(playingUris, uri, (u) =>
+              extendedMetadataCache.getTrackAudio(u)
+            )
+          }
+          break
+        case 'stats':
+          if (item.type === 'track') {
+            val = resolveDescriptiveField(uri, playingUris, (u) =>
+              extendedMetadataCache.getTrackStats(u)
+            )
+          }
+          break
+        case 'genres':
+          if (item.type === 'track') {
+            val = resolveDescriptiveField(uri, playingUris, (u) =>
+              extendedMetadataCache.getTrackGenres(u)
+            )
+          }
+          break
+        case 'catalog':
+          if (item.type === 'track') {
+            val = extendedMetadataCache.getTrackCatalogWithFallback(uri, playingUris)
+          }
+          break
+        case 'waveform':
+          if (item.type === 'track') {
+            val = resolveRelinkedField(playingUris, uri, (u) =>
+              extendedMetadataCache.getTrackWaveformWire(u, options.waveformBins)
+            )
+          }
+          break
+        case 'beats':
+          if (item.type === 'track') {
+            val = resolveRelinkedField(playingUris, uri, (u) =>
+              extendedMetadataCache.getTrackBeatsWire(u)
+            )
+          }
+          break
+        case 'vocals':
+          if (item.type === 'track') {
+            val = resolveRelinkedField(playingUris, uri, (u) =>
+              extendedMetadataCache.getTrackVocalsWire(u, options.waveformBins)
+            )
+          }
+          break
+        case 'lyrics':
+          if (item.type === 'track') {
+            // Passive lyrics are captured from Spotify's own request on playingUri.
+            val = resolveRelinkedField(
+              playingUris,
+              uri,
+              (u) => extendedMetadataCache.getTrackLyrics(u),
+              true
+            )
+          }
+          break
+      }
+      if (val !== undefined) {
+        ;(entry as Record<string, unknown>)[field] = val
+        hasAnyField = true
+      }
+    }
+
+    if (hasAnyField) {
+      const prevEntry =
+        prevMeta?.tracks && Object.hasOwn(prevMeta.tracks, uri) ? prevMeta.tracks[uri] : undefined
+      nextTracks[uri] = recordShallowEqual(
+        prevEntry as Record<string, unknown> | undefined,
+        entry as Record<string, unknown>
+      )
+        ? prevEntry!
+        : entry
+    }
+  }
+
+  const nextAlbums: Record<string, SpotilocalAlbumMeta | null> = {}
+  for (const albumUri of albumUris) {
+    const val = extendedMetadataCache.getAlbumMeta(albumUri)
+    if (val !== undefined) {
+      nextAlbums[albumUri] = val
+    }
+  }
+
+  const nextArtists: Record<string, SpotilocalArtistMeta | null> = {}
+  for (const artistUri of artistUris) {
+    const val = extendedMetadataCache.getArtistMeta(artistUri)
+    if (val !== undefined) {
+      nextArtists[artistUri] = val
+    }
+  }
+
+  const nextContexts: Record<string, SpotilocalContextMeta | null> = {}
+  if (metaOpts.context && state.context) {
+    const spec = canonicalizeContextUriForFetch(state.context.uri, state.context.type)
+    if (spec) {
+      const val = extendedMetadataCache.getContextMeta(spec.fetchUri, spec.isPlaylist)
+      if (val !== undefined) {
+        nextContexts[state.context.uri] = val
+      }
+    } else if (applicationStore.getState().userSettings.allowExtraMetadata) {
+      nextContexts[state.context.uri] = null
+    }
+  }
+
+  const tracks =
+    prevMeta && recordShallowEqual(prevMeta.tracks, nextTracks) ? prevMeta.tracks : nextTracks
+  const albums =
+    prevMeta && recordShallowEqual(prevMeta.albums, nextAlbums) ? prevMeta.albums : nextAlbums
+  const artists =
+    prevMeta && recordShallowEqual(prevMeta.artists, nextArtists) ? prevMeta.artists : nextArtists
+  const contexts =
+    prevMeta && recordShallowEqual(prevMeta.contexts, nextContexts)
+      ? prevMeta.contexts
+      : nextContexts
+
+  if (
+    prevMeta &&
+    tracks === prevMeta.tracks &&
+    albums === prevMeta.albums &&
+    artists === prevMeta.artists &&
+    contexts === prevMeta.contexts
+  ) {
+    return prevMeta
+  }
+
+  return { tracks, albums, artists, contexts }
+}
+
+const diffBucket = <T>(
+  prev: Record<string, T>,
+  next: Record<string, T>
+): { set?: Record<string, T>; removed?: string[] } => {
+  if (prev === next) {
+    return {}
+  }
+  let set: Record<string, T> | undefined
+  let removed: string[] | undefined
+
+  for (const key of Object.keys(prev)) {
+    if (!Object.hasOwn(next, key)) {
+      if (!removed) removed = []
+      removed.push(key)
+    }
+  }
+  for (const [key, val] of Object.entries(next)) {
+    if (!Object.hasOwn(prev, key) || !Object.is(prev[key], val)) {
+      if (!set) set = {}
+      set[key] = val
+    }
+  }
+  return { set, removed }
+}
+
+export const diffWireMeta = (prev: WireMeta, next: WireMeta): WireMetaPatch | null => {
+  if (prev === next) {
+    return null
+  }
+  const patch: WireMetaPatch = {}
+  let changed = false
+
+  if (prev.tracks !== next.tracks) {
+    let tracksSet: Record<string, Partial<WireTrackMeta>> | undefined
+    let tracksRemove: Record<string, true | Array<keyof SpotilocalTrackMeta>> | undefined
+
+    for (const uri of Object.keys(prev.tracks)) {
+      if (!Object.hasOwn(next.tracks, uri)) {
+        if (!tracksRemove) tracksRemove = {}
+        tracksRemove[uri] = true
+      } else {
+        const prevEntry = prev.tracks[uri]
+        const nextEntry = next.tracks[uri]
+        if (prevEntry === nextEntry) continue
+        const removedFields: Array<keyof SpotilocalTrackMeta> = []
+        for (const field of Object.keys(prevEntry) as Array<keyof SpotilocalTrackMeta>) {
+          if (!Object.hasOwn(nextEntry, field)) {
+            removedFields.push(field)
+          }
+        }
+        if (removedFields.length > 0) {
+          if (!tracksRemove) tracksRemove = {}
+          tracksRemove[uri] = removedFields
+        }
+      }
+    }
+
+    for (const [uri, nextEntry] of Object.entries(next.tracks)) {
+      const prevEntry = Object.hasOwn(prev.tracks, uri) ? prev.tracks[uri] : undefined
+      if (prevEntry === nextEntry) continue
+      let fieldPatch: Partial<WireTrackMeta> | undefined
+      for (const [field, val] of Object.entries(nextEntry) as Array<
+        [keyof SpotilocalTrackMeta, unknown]
+      >) {
+        if (
+          !prevEntry ||
+          !Object.hasOwn(prevEntry, field) ||
+          !Object.is((prevEntry as Record<string, unknown>)[field], val)
+        ) {
+          if (!fieldPatch) fieldPatch = {}
+          ;(fieldPatch as Record<string, unknown>)[field] = val
+        }
+      }
+      if (fieldPatch) {
+        if (!tracksSet) tracksSet = {}
+        tracksSet[uri] = fieldPatch
+      }
+    }
+
+    if (tracksSet) {
+      patch.tracks = tracksSet
+      changed = true
+    }
+    if (tracksRemove) {
+      patch.remove = { ...patch.remove, tracks: tracksRemove }
+      changed = true
+    }
+  }
+
+  const albumDiff = diffBucket(prev.albums, next.albums)
+  if (albumDiff.set) {
+    patch.albums = albumDiff.set
+    changed = true
+  }
+  if (albumDiff.removed) {
+    patch.remove = { ...patch.remove, albums: albumDiff.removed }
+    changed = true
+  }
+
+  const artistDiff = diffBucket(prev.artists, next.artists)
+  if (artistDiff.set) {
+    patch.artists = artistDiff.set
+    changed = true
+  }
+  if (artistDiff.removed) {
+    patch.remove = { ...patch.remove, artists: artistDiff.removed }
+    changed = true
+  }
+
+  const contextDiff = diffBucket(prev.contexts, next.contexts)
+  if (contextDiff.set) {
+    patch.contexts = contextDiff.set
+    changed = true
+  }
+  if (contextDiff.removed) {
+    patch.remove = { ...patch.remove, contexts: contextDiff.removed }
+    changed = true
+  }
+
+  return changed ? patch : null
+}
+
 const LOCAL_HOST_HEADER_RE = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i
 const LOCAL_WS_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i
 const ALLOWED_WIDGET_ASSET_RE = /^\/assets\/web-widget-[A-Za-z0-9_-]+\.(js|css)$/
@@ -218,7 +950,8 @@ export const buildWidgetCsp = (port: string | number): string =>
 const USER_STATE_KEYS: ReadonlyArray<keyof UserExposedState> = [
   'schemaVersion',
   'isPlaying',
-  'isShuffling',
+  'isTransitionPreview',
+  'shuffleMode',
   'repeatMode',
   'positionMs',
   'durationMs',
@@ -249,6 +982,7 @@ export const diffUserState = (
 
 let lastHealthyState: UserExposedState = userStateSlice(applicationStore.getState())
 let isInitialized = false
+let metaBroadcastScheduled = false
 
 const app = express()
 app.disable('x-powered-by')
@@ -301,17 +1035,209 @@ app.get('/health', (req, res) => {
     version: __VERSION__,
     schemaVersion: SPOTILOCAL_SCHEMA_VERSION,
     isLoggedIn: state.isLoggedIn,
-    isPlaying: state.isPlaying
+    isPlaying: state.isPlaying,
+    capabilities: {
+      extraMetadata: Boolean(state.userSettings.allowExtraMetadata),
+      passiveLyrics: true
+    }
   }
   res.json(payload)
 })
+
+const buildOneShotMetaDemand = (
+  state: UserExposedState,
+  options: StateProjectionOptions
+): MetadataDemand | null => {
+  const metaOpts = options.meta
+  if (!metaOpts) {
+    return null
+  }
+  const scopedItems = collectScopedItems(state, options)
+  const unbinnedAllowedUris = collectUnbinnedAllowedUris(scopedItems, options)
+
+  const trackTargets = new Map<
+    string,
+    {
+      exposedUri: string
+      playingUri?: string
+      itemType: TrackDemandTarget['itemType']
+      isLocal: boolean
+      fields: Set<SpotilocalMetaField>
+      priority: 'high'
+    }
+  >()
+  const albumUris = new Set<string>()
+  const artistUris = new Set<string>()
+
+  for (const { item, bucket } of scopedItems) {
+    if (item.type === 'track' && item.isLocal) continue
+
+    for (const field of TRACK_META_FIELDS) {
+      const scope = metaOpts[field]
+      if (!scope || !scopeMatchesBucket(scope, bucket)) continue
+      if (
+        (field === 'waveform' || field === 'vocals') &&
+        unbinnedAllowedUris !== null &&
+        !unbinnedAllowedUris.has(item.uri)
+      ) {
+        continue
+      }
+      let target = trackTargets.get(item.uri)
+      if (!target) {
+        const playingCandidates =
+          item.type === 'track' ? getPlayingUriCandidates(item.uri, state) : []
+        target = {
+          exposedUri: item.uri,
+          playingUri: playingCandidates[0],
+          itemType: item.type,
+          isLocal: false,
+          fields: new Set(),
+          priority: 'high'
+        }
+        trackTargets.set(item.uri, target)
+      }
+      target.fields.add(field)
+    }
+
+    if (item.type === 'track') {
+      if (metaOpts.album && scopeMatchesBucket(metaOpts.album, bucket) && item.album.uri) {
+        albumUris.add(item.album.uri)
+      }
+      if (metaOpts.artist && scopeMatchesBucket(metaOpts.artist, bucket)) {
+        for (const artist of item.artists) {
+          if (artist.uri) {
+            artistUris.add(artist.uri)
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    tracks: Array.from(trackTargets.values()),
+    albums: Array.from(albumUris, (uri) => ({ uri, priority: 'high' as const })),
+    artists: Array.from(artistUris, (uri) => ({ uri, priority: 'high' as const })),
+    context:
+      metaOpts.context && state.context
+        ? { uri: state.context.uri, type: state.context.type }
+        : null,
+    pinnedUris: []
+  }
+}
 
 app.get('/api/state', (req, res) => {
   applyLocalCorsHeaders(req, res)
   res.setHeader('X-Content-Type-Options', 'nosniff')
   res.setHeader('Cache-Control', 'no-store')
-  const options = parseStateQueryOptions(parseUrlSearchParams(req.url))
-  res.json(projectUserState(lastHealthyState, options))
+  const options = parseStateQueryOptions(parseUrlSearchParams(req.url), { disablePatches: true })
+
+  const sendStateSnapshot = () => {
+    if (res.headersSent || res.writableEnded || res.destroyed) {
+      return
+    }
+    const projected = projectUserState(lastHealthyState, options)
+    const meta = projectWireMeta(lastHealthyState, options)
+    const payload: WireStateWithMeta = meta ? { ...projected, meta } : projected
+    res.json(payload)
+  }
+
+  // Sync fast path (0 ms): no meta demanded, active fetching unavailable/disabled/backed off,
+  // or all actively fetchable demanded entries are already cached.
+  if (!options.meta || !extendedMetadataFetcher.canActivelyFetchNow()) {
+    sendStateSnapshot()
+    return
+  }
+
+  const oneShotDemand = buildOneShotMetaDemand(lastHealthyState, options)
+  if (!oneShotDemand || !extendedMetadataFetcher.hasUnsatisfiedDemand(oneShotDemand)) {
+    sendStateSnapshot()
+    return
+  }
+
+  if (res.destroyed || res.writableEnded) {
+    return
+  }
+
+  // Bounded cold wait (<= 1500 ms): trigger an immediate one-shot priority fetch for missing
+  // demanded entries without leaving permanent demand behind, resolving early as soon as entries
+  // land in cache, the one-shot fetch settles, or the client disconnects.
+  let settled = false
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let unsubscribeCache: (() => void) | null = null
+  let unsubscribeRuntime: (() => void) | null = null
+
+  const cleanup = () => {
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+    if (unsubscribeCache) {
+      unsubscribeCache()
+      unsubscribeCache = null
+    }
+    if (unsubscribeRuntime) {
+      unsubscribeRuntime()
+      unsubscribeRuntime = null
+    }
+    req.off?.('close', onReqClose)
+    res.off?.('close', onResClose)
+  }
+
+  const finish = (sendResponse: boolean) => {
+    if (settled) {
+      return
+    }
+    settled = true
+    cleanup()
+    if (sendResponse) {
+      sendStateSnapshot()
+    }
+  }
+
+  const onReqClose = () => {
+    // On Node 16+, normal GET EOF emits req 'close' with req.complete === true while res.destroyed
+    // is false; only cancel when the request was aborted/incomplete or the socket was destroyed.
+    if (!req.complete || res.destroyed) {
+      finish(false)
+    }
+  }
+
+  const onResClose = () => {
+    if (!res.writableEnded) {
+      finish(false)
+    }
+  }
+
+  req.on?.('close', onReqClose)
+  res.on?.('close', onResClose)
+
+  unsubscribeCache = extendedMetadataCache.subscribe(() => {
+    if (
+      !extendedMetadataFetcher.canActivelyFetchNow() ||
+      !extendedMetadataFetcher.hasUnsatisfiedDemand(oneShotDemand)
+    ) {
+      finish(true)
+    }
+  })
+
+  unsubscribeRuntime = applicationStore.subscribe(
+    (s) =>
+      s.isLoggedIn === true && s.userSettings.enableWebWidget && s.userSettings.allowExtraMetadata,
+    (canFetch) => {
+      if (!canFetch) {
+        finish(true)
+      }
+    }
+  )
+
+  timer = setTimeout(() => {
+    finish(true)
+  }, COLD_HTTP_META_WAIT_MS)
+  timer.unref?.()
+
+  void extendedMetadataFetcher.fetchOneShotDemand(oneShotDemand).finally(() => {
+    finish(true)
+  })
 })
 
 app.use((req, res, next) => {
@@ -364,11 +1290,221 @@ wss.on('error', (err) => {
   logger.error('web-widget', 'WebSocket server error', err)
 })
 
+type ClientSubscription = {
+  disablePatches: boolean
+  options: StateProjectionOptions
+  lastProjected?: UserExposedState
+  lastMetaSnapshot?: WireMeta
+}
+
+const aliveSockets = new WeakMap<WebSocket, boolean>()
+const initializedClients = new WeakSet<WebSocket>()
+const clientSubscriptions = new WeakMap<WebSocket, ClientSubscription>()
+
+const DEFAULT_SUBSCRIPTION_OPTIONS: StateProjectionOptions = parseStateQueryOptions(
+  new URLSearchParams()
+)
+
+const recomputeMetaDemand = () => {
+  const state = lastHealthyState
+  const trackTargets = new Map<
+    string,
+    {
+      exposedUri: string
+      playingUri?: string
+      itemType: TrackDemandTarget['itemType']
+      isLocal: boolean
+      fields: Set<SpotilocalMetaField>
+      priority: 'high' | 'low'
+    }
+  >()
+  const albumPriority = new Map<string, 'high' | 'low'>()
+  const artistPriority = new Map<string, 'high' | 'low'>()
+  let wantsContext = false
+
+  const addTrackDemand = (
+    item: SpotilocalCurrent | SpotilocalPlayableItem | null | undefined,
+    field: SpotilocalMetaField,
+    priority: 'high' | 'low'
+  ) => {
+    if (!item || item.type === 'ad') return
+    if (item.type === 'track' && item.isLocal) return
+    let target = trackTargets.get(item.uri)
+    if (!target) {
+      const playingCandidates =
+        item.type === 'track' ? getPlayingUriCandidates(item.uri, state) : []
+      target = {
+        exposedUri: item.uri,
+        playingUri: playingCandidates[0],
+        itemType: item.type,
+        isLocal: item.type === 'track' ? item.isLocal : false,
+        fields: new Set(),
+        priority
+      }
+      trackTargets.set(item.uri, target)
+    }
+    target.fields.add(field)
+    if (priority === 'high') {
+      target.priority = 'high'
+    }
+  }
+
+  const addAlbumDemand = (uri: string | null | undefined, priority: 'high' | 'low') => {
+    if (!uri) return
+    const prev = albumPriority.get(uri)
+    if (!prev || priority === 'high') {
+      albumPriority.set(uri, priority)
+    }
+  }
+
+  const addArtistDemand = (uri: string | null | undefined, priority: 'high' | 'low') => {
+    if (!uri) return
+    const prev = artistPriority.get(uri)
+    if (!prev || priority === 'high') {
+      artistPriority.set(uri, priority)
+    }
+  }
+
+  const applyItemForField = (
+    item: SpotilocalCurrent | SpotilocalPlayableItem | null | undefined,
+    field: SpotilocalMetaField,
+    priority: 'high' | 'low'
+  ) => {
+    if (!item || item.type === 'ad') return
+    if (field === 'album') {
+      if (item.type === 'track' && !item.isLocal) {
+        addAlbumDemand(item.album.uri, priority)
+      }
+      return
+    }
+    if (field === 'artist') {
+      if (item.type === 'track' && !item.isLocal) {
+        for (const artist of item.artists) {
+          addArtistDemand(artist.uri, priority)
+        }
+      }
+      return
+    }
+    if (field === 'context') {
+      return
+    }
+    addTrackDemand(item, field, priority)
+  }
+
+  for (const client of wss.clients) {
+    if (client.readyState !== WebSocket.OPEN) continue
+    const sub = clientSubscriptions.get(client)
+    const metaOpts = sub?.options.meta
+    if (!sub || !metaOpts) continue
+
+    const clientUnbinnedAllowedUris = collectUnbinnedAllowedUris(
+      collectScopedItems(state, sub.options),
+      sub.options
+    )
+    const applyForClient = (
+      item: SpotilocalCurrent | SpotilocalPlayableItem | null | undefined,
+      field: SpotilocalMetaField,
+      priority: 'high' | 'low'
+    ) => {
+      if (!item || item.type === 'ad') return
+      if (
+        (field === 'waveform' || field === 'vocals') &&
+        clientUnbinnedAllowedUris !== null &&
+        !clientUnbinnedAllowedUris.has(item.uri)
+      ) {
+        return
+      }
+      applyItemForField(item, field, priority)
+    }
+
+    for (const [rawField, scope] of Object.entries(metaOpts) as Array<
+      [SpotilocalMetaField, SpotilocalMetaScope]
+    >) {
+      if (rawField === 'context') {
+        wantsContext = true
+        continue
+      }
+
+      // 1. Current + active transition decks -> high priority
+      applyForClient(state.current, rawField, 'high')
+      if (sub.options.transitions && state.transition?.status === 'active') {
+        applyForClient(state.transition.from, rawField, 'high')
+        applyForClient(state.transition.to, rawField, 'high')
+      }
+
+      // 2. `:next` / `:queue` / `:all` -> pre-warm `queue[0]` even when `client.options.queue === 0`
+      if (scope === 'next' || scope === 'queue' || scope === 'all') {
+        const nextHead =
+          state.queue[0] ??
+          (sub.options.transitions && state.transition?.status === 'upcoming'
+            ? state.transition.to
+            : undefined)
+        applyForClient(nextHead, rawField, 'high')
+      }
+
+      // 3. `:queue` / `:all` -> bounded to `client.options.queue` (+2 pre-queue buffer when `queue > 0`)
+      if ((scope === 'queue' || scope === 'all') && sub.options.queue > 0) {
+        const queueLimit = Math.min(state.queue.length, sub.options.queue + QUEUE_PREFETCH_BUFFER)
+        for (let i = 0; i < queueLimit; i++) {
+          applyForClient(state.queue[i], rawField, i === 0 ? 'high' : 'low')
+        }
+      }
+
+      // 4. `:all` -> bounded to `client.options.previous`
+      if (scope === 'all' && sub.options.previous > 0) {
+        const prevLimit = Math.min(state.previous.length, sub.options.previous)
+        for (let i = 0; i < prevLimit; i++) {
+          applyForClient(state.previous[i], rawField, 'low')
+        }
+      }
+    }
+  }
+
+  // Always pin currently referenced playback URIs (including relinked playingUris) so LRU never evicts them.
+  const pinnedSet = new Set<string>()
+  const pinItem = (item: SpotilocalCurrent | SpotilocalPlayableItem | null | undefined) => {
+    if (!item || item.type === 'ad') return
+    pinnedSet.add(item.uri)
+    if (item.type === 'track') {
+      for (const playingUri of getPlayingUriCandidates(item.uri, state)) {
+        pinnedSet.add(playingUri)
+      }
+      if (item.album.uri) pinnedSet.add(item.album.uri)
+      for (const artist of item.artists) {
+        if (artist.uri) pinnedSet.add(artist.uri)
+      }
+    }
+  }
+  pinItem(state.current)
+  if (state.transition) {
+    pinItem(state.transition.from)
+    pinItem(state.transition.to)
+  }
+  for (const qItem of state.queue) pinItem(qItem)
+  for (const pItem of state.previous) pinItem(pItem)
+  if (state.context) {
+    pinnedSet.add(state.context.uri)
+    const spec = canonicalizeContextUriForFetch(state.context.uri, state.context.type)
+    if (spec) pinnedSet.add(spec.fetchUri)
+  }
+
+  const demand: MetadataDemand = {
+    tracks: Array.from(trackTargets.values()),
+    albums: Array.from(albumPriority.entries()).map(([uri, priority]) => ({ uri, priority })),
+    artists: Array.from(artistPriority.entries()).map(([uri, priority]) => ({ uri, priority })),
+    context:
+      wantsContext && state.context ? { uri: state.context.uri, type: state.context.type } : null,
+    pinnedUris: Array.from(pinnedSet)
+  }
+  extendedMetadataFetcher.setDemand(demand)
+}
+
 const terminateAllClientsAndClose = () => {
   for (const client of wss.clients) {
     initializedClients.delete(client)
     client.terminate()
   }
+  recomputeMetaDemand()
   server.close()
   server.closeAllConnections()
 }
@@ -397,20 +1533,13 @@ server.on('close', () => {
   }
 })
 
-type ClientSubscription = {
-  disablePatches: boolean
-  options: StateProjectionOptions
-  lastProjected?: UserExposedState
-}
-
-const aliveSockets = new WeakMap<WebSocket, boolean>()
-const initializedClients = new WeakSet<WebSocket>()
-const clientSubscriptions = new WeakMap<WebSocket, ClientSubscription>()
-
 const heartbeatInterval = setInterval(() => {
+  let terminatedAny = false
   for (const client of wss.clients) {
     if (aliveSockets.get(client) === false) {
+      initializedClients.delete(client)
       client.terminate()
+      terminatedAny = true
       continue
     }
     aliveSockets.set(client, false)
@@ -422,6 +1551,9 @@ const heartbeatInterval = setInterval(() => {
       }
     }
   }
+  if (terminatedAny) {
+    recomputeMetaDemand()
+  }
 }, WS_PING_INTERVAL_MS)
 heartbeatInterval.unref?.()
 
@@ -429,7 +1561,7 @@ wss.on('connection', (ws, req) => {
   aliveSockets.set(ws, true)
   const searchParams = parseUrlSearchParams(req.url)
   const disablePatches = searchParams.get('patches') === 'false'
-  const options = parseStateQueryOptions(searchParams)
+  const options = parseStateQueryOptions(searchParams, { disablePatches })
   const subscription: ClientSubscription = { disablePatches, options }
   clientSubscriptions.set(ws, subscription)
 
@@ -439,31 +1571,160 @@ wss.on('connection', (ws, req) => {
   ws.on('error', (error) => {
     logger.warn('web-widget', 'WebSocket client error', error)
   })
+  ws.on('close', () => {
+    initializedClients.delete(ws)
+    recomputeMetaDemand()
+  })
 
   if (ws.readyState === WebSocket.OPEN) {
     try {
       const projected = projectUserState(lastHealthyState, options)
+      const projectedMeta = projectWireMeta(lastHealthyState, options)
+      const value: WireStateWithMeta = projectedMeta
+        ? { ...projected, meta: projectedMeta }
+        : projected
       ws.send(
         JSON.stringify({
           command: 'state',
-          value: projected
+          value
         })
       )
       subscription.lastProjected = projected
+      subscription.lastMetaSnapshot = projectedMeta
       initializedClients.add(ws)
     } catch (error) {
       initializedClients.delete(ws)
       logger.warn('web-widget', 'Failed initial WS state send', error)
     }
   }
+
+  // Recompute demand AFTER initializing baseline snapshot & initializedClients.
+  recomputeMetaDemand()
 })
 
-const DEFAULT_SUBSCRIPTION_OPTIONS: StateProjectionOptions = {
-  transitions: true,
-  curves: false,
-  queue: 0,
-  previous: 0
+const getMaxBufferedBytes = (subscription: ClientSubscription): number =>
+  subscription.options.hasTimelines ? WS_MAX_BUFFERED_BYTES_TIMELINE : WS_MAX_BUFFERED_BYTES
+
+const broadcastMetaUpdate = () => {
+  if (wss.clients.size === 0) {
+    return
+  }
+
+  // Memoize projected meta per `metaProjectionKey`, and serialized meta-only patch per `(metaProjectionKey, lastMetaRef)`.
+  const metaByKey = new Map<string, WireMeta | undefined>()
+  const patchPayloadByKeyAndPrev = new Map<string, WeakMap<WireMeta, string | null>>()
+  const fullPayloadByKey = new Map<string, string>()
+  let terminatedAny = false
+
+  for (const client of wss.clients) {
+    if (client.readyState !== WebSocket.OPEN) {
+      continue
+    }
+    const subscription = clientSubscriptions.get(client)
+    if (!subscription || !subscription.options.meta) {
+      continue
+    }
+    if (client.bufferedAmount > getMaxBufferedBytes(subscription)) {
+      logger.warn('web-widget', 'Terminating slow WebSocket consumer exceeding backpressure limit')
+      initializedClients.delete(client)
+      client.terminate()
+      terminatedAny = true
+      continue
+    }
+
+    const isInitializedClient =
+      initializedClients.has(client) && Boolean(subscription.lastProjected)
+    if (!isInitializedClient) {
+      continue
+    }
+
+    const mKey = subscription.options.metaProjectionKey
+    let nextMeta: WireMeta | undefined
+    if (metaByKey.has(mKey)) {
+      nextMeta = metaByKey.get(mKey)
+    } else {
+      nextMeta = projectWireMeta(
+        lastHealthyState,
+        subscription.options,
+        subscription.lastMetaSnapshot
+      )
+      metaByKey.set(mKey, nextMeta)
+    }
+    if (!nextMeta) {
+      continue
+    }
+
+    const prevMeta = subscription.lastMetaSnapshot
+    if (prevMeta === nextMeta) {
+      continue
+    }
+
+    try {
+      if (subscription.disablePatches || !prevMeta) {
+        const fullKey = subscription.options.projectionKey
+        let payload = fullPayloadByKey.get(fullKey)
+        if (payload === undefined) {
+          const projected = projectUserState(
+            lastHealthyState,
+            subscription.options,
+            subscription.lastProjected
+          )
+          payload = JSON.stringify({
+            command: 'state',
+            value: { ...projected, meta: nextMeta }
+          })
+          fullPayloadByKey.set(fullKey, payload)
+        }
+        client.send(payload)
+      } else {
+        let byPrev = patchPayloadByKeyAndPrev.get(mKey)
+        if (!byPrev) {
+          byPrev = new WeakMap()
+          patchPayloadByKeyAndPrev.set(mKey, byPrev)
+        }
+        let payload = byPrev.get(prevMeta)
+        if (payload === undefined) {
+          const metaPatch = diffWireMeta(prevMeta, nextMeta)
+          payload = metaPatch
+            ? JSON.stringify({
+                command: 'patch',
+                value: { metaPatch }
+              })
+            : null
+          byPrev.set(prevMeta, payload)
+        }
+        if (payload === null) {
+          subscription.lastMetaSnapshot = nextMeta
+          continue
+        }
+        client.send(payload)
+      }
+      subscription.lastMetaSnapshot = nextMeta
+    } catch (error) {
+      initializedClients.delete(client)
+      logger.warn('web-widget', 'Failed WS meta broadcast', error)
+    }
+  }
+
+  if (terminatedAny) {
+    recomputeMetaDemand()
+  }
 }
+
+const scheduleMetaBroadcast = () => {
+  if (metaBroadcastScheduled) {
+    return
+  }
+  metaBroadcastScheduled = true
+  queueMicrotask(() => {
+    metaBroadcastScheduled = false
+    broadcastMetaUpdate()
+  })
+}
+
+extendedMetadataCache.subscribe(() => {
+  scheduleMetaBroadcast()
+})
 
 const broadcastStateUpdate = (nextState: UserExposedState) => {
   const fullDiff = diffUserState(lastHealthyState, nextState)
@@ -471,60 +1732,125 @@ const broadcastStateUpdate = (nextState: UserExposedState) => {
     return
   }
   lastHealthyState = nextState
+  recomputeMetaDemand()
 
   if (wss.clients.size === 0) {
     return
   }
 
+  const projectedByKey = new Map<string, UserExposedState>()
+  const metaByKey = new Map<string, WireMeta | undefined>()
+  const fullPayloadByKey = new Map<string, string>()
+  const patchPayloadCache = new Map<
+    string,
+    WeakMap<UserExposedState, Map<WireMeta | undefined, string | null>>
+  >()
+  let terminatedAny = false
+
   for (const client of wss.clients) {
     if (client.readyState !== WebSocket.OPEN) {
-      continue
-    }
-    if (client.bufferedAmount > WS_MAX_BUFFERED_BYTES) {
-      logger.warn('web-widget', 'Terminating slow WebSocket consumer exceeding backpressure limit')
-      initializedClients.delete(client)
-      client.terminate()
       continue
     }
     const subscription = clientSubscriptions.get(client) ?? {
       disablePatches: false,
       options: DEFAULT_SUBSCRIPTION_OPTIONS
     }
-    const nextProjected = projectUserState(
-      nextState,
-      subscription.options,
-      subscription.lastProjected
-    )
-    const isInitializedClient =
-      initializedClients.has(client) && Boolean(subscription.lastProjected)
-    const clientPatch = isInitializedClient
-      ? diffUserState(subscription.lastProjected!, nextProjected)
-      : null
-    if (isInitializedClient && !clientPatch) {
+    if (client.bufferedAmount > getMaxBufferedBytes(subscription)) {
+      logger.warn('web-widget', 'Terminating slow WebSocket consumer exceeding backpressure limit')
+      initializedClients.delete(client)
+      client.terminate()
+      terminatedAny = true
       continue
     }
+
+    const pKey = subscription.options.projectionKey
+    let nextProjected = projectedByKey.get(pKey)
+    if (!nextProjected) {
+      nextProjected = projectUserState(nextState, subscription.options, subscription.lastProjected)
+      projectedByKey.set(pKey, nextProjected)
+    }
+
+    let nextMeta: WireMeta | undefined
+    if (subscription.options.meta) {
+      const mKey = subscription.options.metaProjectionKey
+      if (metaByKey.has(mKey)) {
+        nextMeta = metaByKey.get(mKey)
+      } else {
+        nextMeta = projectWireMeta(nextState, subscription.options, subscription.lastMetaSnapshot)
+        metaByKey.set(mKey, nextMeta)
+      }
+    }
+
+    const isInitializedClient =
+      initializedClients.has(client) && Boolean(subscription.lastProjected)
+
     try {
       if (!isInitializedClient || subscription.disablePatches) {
-        client.send(
-          JSON.stringify({
+        let payload = fullPayloadByKey.get(pKey)
+        if (payload === undefined) {
+          const value: WireStateWithMeta = nextMeta
+            ? { ...nextProjected, meta: nextMeta }
+            : nextProjected
+          payload = JSON.stringify({
             command: 'state',
-            value: nextProjected
+            value
           })
-        )
+          fullPayloadByKey.set(pKey, payload)
+        }
+        client.send(payload)
         initializedClients.add(client)
       } else {
-        client.send(
-          JSON.stringify({
-            command: 'patch',
-            value: clientPatch
-          })
-        )
+        const prevProjected = subscription.lastProjected!
+        const prevMeta = subscription.lastMetaSnapshot
+        let byProj = patchPayloadCache.get(pKey)
+        if (!byProj) {
+          byProj = new WeakMap()
+          patchPayloadCache.set(pKey, byProj)
+        }
+        let byMeta = byProj.get(prevProjected)
+        if (!byMeta) {
+          byMeta = new Map()
+          byProj.set(prevProjected, byMeta)
+        }
+
+        let payload = byMeta.get(prevMeta)
+        if (payload === undefined) {
+          const statePatch = diffUserState(prevProjected, nextProjected)
+          const metaPatch = prevMeta && nextMeta ? diffWireMeta(prevMeta, nextMeta) : null
+          if (!statePatch && !metaPatch && !(nextMeta && !prevMeta)) {
+            payload = null
+          } else {
+            const combined: Record<string, unknown> = statePatch ? { ...statePatch } : {}
+            if (nextMeta && !prevMeta) {
+              combined.meta = nextMeta
+            } else if (metaPatch) {
+              combined.metaPatch = metaPatch
+            }
+            payload = JSON.stringify({
+              command: 'patch',
+              value: combined
+            })
+          }
+          byMeta.set(prevMeta, payload)
+        }
+
+        if (payload === null) {
+          subscription.lastProjected = nextProjected
+          subscription.lastMetaSnapshot = nextMeta
+          continue
+        }
+        client.send(payload)
       }
       subscription.lastProjected = nextProjected
+      subscription.lastMetaSnapshot = nextMeta
     } catch (error) {
       initializedClients.delete(client)
       logger.warn('web-widget', 'Failed WS broadcast', error)
     }
+  }
+
+  if (terminatedAny) {
+    recomputeMetaDemand()
   }
 }
 
@@ -538,6 +1864,36 @@ applicationStore.subscribe((state) => {
   }
   broadcastStateUpdate(userStateSlice(state))
 })
+
+applicationStore.subscribe(
+  (state) => state.userSettings.allowExtraMetadata,
+  (allowExtraMetadata) => {
+    extendedMetadataFetcher.onAllowExtraMetadataChanged(allowExtraMetadata)
+    recomputeMetaDemand()
+    scheduleMetaBroadcast()
+  }
+)
+
+applicationStore.subscribe(
+  (state) => state.userSettings.enableWebWidget,
+  (enableWebWidget) => {
+    if (!enableWebWidget) {
+      extendedMetadataFetcher.resetSession({ wipeToken: true })
+    }
+  }
+)
+
+applicationStore.subscribe(
+  (state) => state.isLoggedIn,
+  (isLoggedIn) => {
+    if (isLoggedIn === true) {
+      recomputeMetaDemand()
+      extendedMetadataFetcher.onAuthReady()
+    } else if (isLoggedIn === false) {
+      extendedMetadataFetcher.resetSession({ wipeToken: true })
+    }
+  }
+)
 
 const isValidPort = (port: number): boolean => Number.isInteger(port) && port >= 1 && port <= 65535
 

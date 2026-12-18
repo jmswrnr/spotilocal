@@ -8,6 +8,7 @@ const makeTrack = (
   type: 'track',
   uri: 'spotify:track:1',
   name: overrides.name ?? 'Song',
+  durationMs: 180_000,
   isLocal: false,
   isExplicit: false,
   canvas: null,
@@ -18,7 +19,12 @@ const makeTrack = (
     images: null
   },
   artists:
-    overrides.artist === '' ? [] : [{ uri: 'spotify:artist:1', name: overrides.artist ?? 'Artist' }]
+    overrides.artist === ''
+      ? []
+      : [{ uri: 'spotify:artist:1', name: overrides.artist ?? 'Artist' }],
+  uid: null,
+  source: 'context',
+  playbackId: null
 })
 
 describe('formatTrackText', () => {
@@ -63,23 +69,38 @@ describe('formatTrackText', () => {
       type: 'episode',
       uri: 'spotify:episode:1',
       name: 'Ep 1',
+      durationMs: 600_000,
       isExplicit: null,
       images: null,
-      show: { uri: 'spotify:show:1', name: 'My Podcast', publisher: 'Pub', images: null }
+      show: { uri: 'spotify:show:1', name: 'My Podcast', publisher: 'Pub', images: null },
+      uid: null,
+      source: 'context',
+      playbackId: null
     }
     const chapter: SpotilocalCurrent = {
       type: 'chapter',
       uri: 'spotify:chapter:1',
       name: 'Ch 1',
+      durationMs: 900_000,
       isExplicit: null,
       images: null,
-      audiobook: { uri: 'spotify:audiobook:1', name: 'My Book', authors: ['Author'], images: null }
+      audiobook: {
+        uri: 'spotify:audiobook:1',
+        name: 'My Book',
+        authors: [{ uri: null, name: 'Author' }],
+        images: null
+      },
+      uid: null,
+      source: 'context',
+      playbackId: null
     }
     const ad: SpotilocalCurrent = {
       type: 'ad',
       uri: 'spotify:ad:1',
       name: 'Ad',
-      images: null
+      images: null,
+      playbackId: null,
+      uid: null
     }
     expect(formatTrackText('{track} ({album})', episode)).toBe('Ep 1 (My Podcast)')
     expect(formatTrackText('{track} - {album}', chapter)).toBe('Ch 1 - My Book')

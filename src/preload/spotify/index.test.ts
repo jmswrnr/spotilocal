@@ -2,10 +2,13 @@ import { gzipSync } from 'node:zlib'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   createDealerWsHostMatcher,
+  ensureRightSidebarNowPlayingView,
+  extractLyricsTrackUri,
   extractRequestUrl,
   handleDealerMessageData,
   handleSpotifyJsonByPath,
   isSpotifyPlayerLocation,
+  MAX_PASSIVE_LYRICS_BYTES,
   parseSpotifyHttpsUrl
 } from './helpers'
 
@@ -244,6 +247,53 @@ describe('spotify preload boundary helpers', () => {
     expect(isSpotifyPlayerLocation('https://accounts.google.com/o/oauth2/v2/auth')).toBe(false)
     expect(isSpotifyPlayerLocation('http://open.spotify.com/')).toBe(false)
   })
+
+  it('extracts episode v2 data, negative canvas nulls, lyrics track URIs, and guards right sidebar now_playing_view', () => {
+    const ipc = { send: vi.fn() }
+    handleSpotifyJsonByPath(
+      '/pathfinder/v2/query',
+      {
+        data: {
+          episodes: [{ uri: 'spotify:episode:ep1', name: 'Ep 1' }],
+          trackUnion: { uri: 'spotify:track:noCanvas', canvas: null }
+        }
+      },
+      ipc
+    )
+    expect(ipc.send).toHaveBeenCalledWith('spotify-episode-data-v2', [
+      { uri: 'spotify:episode:ep1', name: 'Ep 1' }
+    ])
+    expect(ipc.send).toHaveBeenCalledWith('spotify-canvas-data', {
+      uri: 'spotify:track:noCanvas',
+      canvas: null
+    })
+
+    expect(extractLyricsTrackUri('/color-lyrics/v2/track/4cOdK2wGLETKBW3PvgPWqT')).toBe(
+      'spotify:track:4cOdK2wGLETKBW3PvgPWqT'
+    )
+    expect(extractLyricsTrackUri('/color-lyrics/v2/track/4cOdK2wGLETKBW3PvgPWqT/image/abc')).toBe(
+      'spotify:track:4cOdK2wGLETKBW3PvgPWqT'
+    )
+    expect(extractLyricsTrackUri('/color-lyrics/v2/other/123')).toBeNull()
+
+    const backing = new Map<string, string>([
+      ['user123:ui.right_sidebar_content', '"queue"'],
+      ['other.key', '"keep"']
+    ])
+    const fakeStorage = {
+      get length() {
+        return backing.size
+      },
+      key: (i: number) => Array.from(backing.keys())[i] ?? null,
+      getItem: (k: string) => backing.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        backing.set(k, v)
+      }
+    } as unknown as Storage
+    ensureRightSidebarNowPlayingView(fakeStorage)
+    expect(backing.get('user123:ui.right_sidebar_content')).toBe('"now_playing_view"')
+    expect(backing.get('other.key')).toBe('"keep"')
+  })
 })
 
 describe('spotify preload window.fetch and window.WebSocket runtime hooks', () => {
@@ -427,5 +477,213 @@ describe('spotify preload window.fetch and window.WebSocket runtime hooks', () =
     expect(mockWindow.fetch).toBe(nativeLikeFetch)
     expect(mockWindow.WebSocket).toBe(FakeWebSocket)
     expect(mockIpcSend).not.toHaveBeenCalled()
+  })
+
+  it('taps passive /extended-metadata binary bytes and /color-lyrics/v2 200 and 404 responses', async () => {
+    const extBytes = new Uint8Array([1, 2, 3, 4])
+    const nativeLikeFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = extractRequestUrl(input) ?? ''
+      if (url.includes('/extended-metadata/v0/extended-metadata')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-length': String(extBytes.byteLength) }),
+          clone: () => ({
+            arrayBuffer: async () => extBytes.slice().buffer
+          })
+        } as unknown as Response
+      }
+      if (url.includes('/color-lyrics/v2/track/abc123')) {
+        return {
+          ok: true,
+          status: 200,
+          clone: () => ({
+            json: async () => ({ lyrics: { syncType: 'LINE_SYNCED', lines: [] } })
+          })
+        } as unknown as Response
+      }
+      if (url.includes('/color-lyrics/v2/track/missing404')) {
+        return {
+          ok: false,
+          status: 404,
+          clone: () => ({
+            json: async () => ({})
+          })
+        } as unknown as Response
+      }
+      return {
+        ok: true,
+        status: 200,
+        clone: () => ({ json: async () => ({}) })
+      } as unknown as Response
+    })
+    Object.defineProperty(nativeLikeFetch, 'toString', {
+      value: () => 'function fetch() { [native code] }'
+    })
+    class FakeWebSocket extends EventTarget {}
+    Object.defineProperty(FakeWebSocket, 'toString', {
+      value: () => 'function WebSocket() { [native code] }'
+    })
+
+    const mockWindow = {
+      location: { href: 'https://open.spotify.com/' },
+      fetch: nativeLikeFetch as unknown as typeof fetch,
+      WebSocket: FakeWebSocket as unknown as typeof WebSocket,
+      addEventListener: vi.fn()
+    }
+    ;(globalThis as Record<string, unknown>).window = mockWindow
+    ;(globalThis as Record<string, unknown>).WebSocket = FakeWebSocket
+
+    await import('./index')
+
+    await mockWindow.fetch('https://spclient.wg.spotify.com/extended-metadata/v0/extended-metadata')
+    await mockWindow.fetch('https://spclient.wg.spotify.com/color-lyrics/v2/track/abc123')
+    await mockWindow.fetch('https://spclient.wg.spotify.com/color-lyrics/v2/track/missing404')
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(mockIpcSend).toHaveBeenCalledWith('spotify-extended-metadata', expect.any(Uint8Array))
+    expect(mockIpcSend).toHaveBeenCalledWith('spotify-lyrics-data', {
+      trackUri: 'spotify:track:abc123',
+      status: 200,
+      payload: { lyrics: { syncType: 'LINE_SYNCED', lines: [] } }
+    })
+    expect(mockIpcSend).toHaveBeenCalledWith('spotify-lyrics-data', {
+      trackUri: 'spotify:track:missing404',
+      status: 404,
+      payload: null
+    })
+  })
+
+  it('enforces 512 KB cap on passive /color-lyrics/v2 responses before cloning and before JSON.parse', async () => {
+    expect(MAX_PASSIVE_LYRICS_BYTES).toBe(512 * 1024)
+
+    const oversizedHeaderCloneSpy = vi.fn()
+    const exactPrefix = '{"lyrics":{"syncType":"LINE_SYNCED","lines":[{"startTimeMs":"0","words":"'
+    const exactSuffix = '"}]}}'
+    const exactPadLen = MAX_PASSIVE_LYRICS_BYTES - exactPrefix.length - exactSuffix.length
+    const exactBody = `${exactPrefix}${'a'.repeat(exactPadLen)}${exactSuffix}`
+    expect(Buffer.byteLength(exactBody, 'utf8')).toBe(MAX_PASSIVE_LYRICS_BYTES)
+
+    const overByOneBody = `${exactPrefix}${'a'.repeat(exactPadLen + 1)}${exactSuffix}`
+    expect(Buffer.byteLength(overByOneBody, 'utf8')).toBe(MAX_PASSIVE_LYRICS_BYTES + 1)
+
+    // Multi-byte UTF-8: < 512*1024 UTF-16 chars, > 512*1024 UTF-8 bytes (each 🎵 is 2 UTF-16 code units, 4 UTF-8 bytes)
+    const multiByteBody = `${exactPrefix}${'é'.repeat(300_000)}${exactSuffix}`
+    expect(multiByteBody.length).toBeLessThan(MAX_PASSIVE_LYRICS_BYTES)
+    expect(Buffer.byteLength(multiByteBody, 'utf8')).toBeGreaterThan(MAX_PASSIVE_LYRICS_BYTES)
+
+    let overStreamCancelled = false
+
+    const nativeLikeFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = extractRequestUrl(input) ?? ''
+      if (url.includes('/track/headerOver')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-length': String(MAX_PASSIVE_LYRICS_BYTES + 1) }),
+          clone: oversizedHeaderCloneSpy
+        } as unknown as Response
+      }
+      if (url.includes('/track/exact512k')) {
+        return new Response(exactBody, {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+      if (url.includes('/track/streamOver')) {
+        const chunk = new TextEncoder().encode(overByOneBody)
+        let sent = false
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(), // no content-length header
+          clone: () => ({
+            body: new ReadableStream<Uint8Array>({
+              pull(controller) {
+                if (!sent) {
+                  sent = true
+                  controller.enqueue(chunk)
+                } else {
+                  controller.close()
+                }
+              },
+              cancel() {
+                overStreamCancelled = true
+              }
+            })
+          })
+        } as unknown as Response
+      }
+      if (url.includes('/track/spoofedHeader')) {
+        return new Response(overByOneBody, {
+          status: 200,
+          headers: { 'content-length': '16', 'content-type': 'application/json' }
+        })
+      }
+      if (url.includes('/track/multibyteOver')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          clone: () => ({
+            text: async () => multiByteBody
+          })
+        } as unknown as Response
+      }
+      return new Response('{}', { status: 200 })
+    })
+    Object.defineProperty(nativeLikeFetch, 'toString', {
+      value: () => 'function fetch() { [native code] }'
+    })
+    class FakeWebSocket extends EventTarget {}
+    Object.defineProperty(FakeWebSocket, 'toString', {
+      value: () => 'function WebSocket() { [native code] }'
+    })
+
+    const mockWindow = {
+      location: { href: 'https://open.spotify.com/' },
+      fetch: nativeLikeFetch as unknown as typeof fetch,
+      WebSocket: FakeWebSocket as unknown as typeof WebSocket,
+      addEventListener: vi.fn()
+    }
+    ;(globalThis as Record<string, unknown>).window = mockWindow
+    ;(globalThis as Record<string, unknown>).WebSocket = FakeWebSocket
+
+    await import('./index')
+
+    const parseSpy = vi.spyOn(JSON, 'parse')
+    try {
+      await mockWindow.fetch('https://spclient.wg.spotify.com/color-lyrics/v2/track/headerOver')
+      await mockWindow.fetch('https://spclient.wg.spotify.com/color-lyrics/v2/track/streamOver')
+      await mockWindow.fetch('https://spclient.wg.spotify.com/color-lyrics/v2/track/spoofedHeader')
+      await mockWindow.fetch('https://spclient.wg.spotify.com/color-lyrics/v2/track/multibyteOver')
+      await new Promise((r) => setTimeout(r, 20))
+
+      // Oversized Content-Length rejected BEFORE response.clone()
+      expect(oversizedHeaderCloneSpy).not.toHaveBeenCalled()
+      // Oversized stream cancelled cleanly
+      expect(overStreamCancelled).toBe(true)
+      // NONE of the 4 oversized responses invoked JSON.parse on lyrics payload or sent IPC!
+      const parsedLyricsCalls = parseSpy.mock.calls.filter(
+        ([arg]) => typeof arg === 'string' && arg.includes('LINE_SYNCED')
+      )
+      expect(parsedLyricsCalls).toHaveLength(0)
+      expect(mockIpcSend).not.toHaveBeenCalled()
+
+      // Exact 512 KB response IS accepted and sent over IPC
+      await mockWindow.fetch('https://spclient.wg.spotify.com/color-lyrics/v2/track/exact512k')
+      await vi.waitFor(() => {
+        expect(mockIpcSend).toHaveBeenCalledWith(
+          'spotify-lyrics-data',
+          expect.objectContaining({
+            trackUri: 'spotify:track:exact512k',
+            status: 200
+          })
+        )
+      })
+    } finally {
+      parseSpy.mockRestore()
+    }
   })
 })

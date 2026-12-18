@@ -2,7 +2,7 @@ import {
   SpotilocalCurrent,
   SpotilocalCurvePoint,
   SpotilocalDeckTiming,
-  SpotilocalHistoryItem,
+  SpotilocalQueuedItem,
   SpotilocalQueueTransition,
   SpotilocalRepeatMode,
   SpotilocalTransition,
@@ -345,14 +345,15 @@ export const hasMixFadeOutMetadata = (meta?: Record<string, string>): boolean =>
   if (!meta) {
     return false
   }
+  const fadeOutDuration = parseNumericMeta(meta, 'audio.fade_out_duration')
+  const fadeOutStart = parseNumericMeta(meta, 'audio.fade_out_start_time')
   return (
-    parseNumericMeta(meta, 'audio.fade_out_duration') !== null ||
-    parseNumericMeta(meta, 'audio.fade_out_start_time') !== null
+    (fadeOutDuration !== null && fadeOutDuration > 0) || (fadeOutStart !== null && fadeOutStart > 0)
   )
 }
 
 const isCrossfadeEligibleTrack = (
-  item: SpotilocalCurrent | SpotilocalHistoryItem | null | undefined
+  item: SpotilocalCurrent | SpotilocalQueuedItem | null | undefined
 ): boolean => Boolean(item && item.type === 'track' && !item.isLocal)
 
 export const measureCrossfadeMs = (
@@ -373,9 +374,7 @@ export const measureCrossfadeMs = (
   return null
 }
 
-const getAlbumIdentity = (
-  item: SpotilocalCurrent | SpotilocalHistoryItem | null
-): string | null => {
+const getAlbumIdentity = (item: SpotilocalCurrent | SpotilocalQueuedItem | null): string | null => {
   if (!item || item.type !== 'track') {
     return null
   }
@@ -388,8 +387,8 @@ const getAlbumIdentity = (
  */
 export const buildQueueTransitionIn = (params: {
   isHead: boolean
-  prevItem: SpotilocalCurrent | SpotilocalHistoryItem | null
-  currItem: SpotilocalHistoryItem
+  prevItem: SpotilocalCurrent | SpotilocalQueuedItem | null
+  currItem: SpotilocalQueuedItem
   prevMetadata?: Record<string, string>
   currMetadata?: Record<string, string>
   currentDurationMs?: number
@@ -466,9 +465,16 @@ export const buildQueueTransitionIn = (params: {
     const prevAlbum = getAlbumIdentity(prevItem)
     const currAlbum = getAlbumIdentity(currItem)
     if (!(prevAlbum && currAlbum && prevAlbum === currAlbum)) {
+      const prevDurationMs =
+        typeof prevItem.durationMs === 'number' &&
+        Number.isFinite(prevItem.durationMs) &&
+        prevItem.durationMs > inferredCrossfadeMs
+          ? prevItem.durationMs
+          : null
       return {
         kind: 'crossfade',
-        startsAtMs: null,
+        startsAtMs:
+          prevDurationMs !== null ? Math.round(prevDurationMs - inferredCrossfadeMs) : null,
         durationMs: inferredCrossfadeMs,
         handoffMs: Math.round(inferredCrossfadeMs * 0.5)
       }
@@ -497,7 +503,7 @@ export const buildUpcomingTransition = (params: {
   currentDurationMs: number
   currentMetaDurationMs?: number
   currentMetadata?: Record<string, string>
-  nextItem: SpotilocalHistoryItem | undefined
+  nextItem: SpotilocalQueuedItem | undefined
   nextMetadata?: Record<string, string>
   repeatMode: SpotilocalRepeatMode
   isTransitionPreview: boolean
@@ -540,6 +546,16 @@ export const buildUpcomingTransition = (params: {
     const fadeOutStartMs = parseNumericMeta(currentMetadata, 'audio.fade_out_start_time')
     const startsAtMs =
       fadeOutStartMs !== null && fadeOutStartMs > 0 ? fadeOutStartMs : currentDurationMs
+    const rawFadeOutDuration = parseNumericMeta(currentMetadata, 'audio.fade_out_duration')
+    const fromFadeDurationMs =
+      rawFadeOutDuration !== null && rawFadeOutDuration > 0
+        ? Math.round(rawFadeOutDuration)
+        : Math.round(mixOverlapMs)
+    const rawToStart = parseNumericMeta(nextMetadata, 'audio.fade_in_start_time')
+    const toStartMs = rawToStart !== null ? Math.round(rawToStart) : null
+    const rawToFadeDur = parseNumericMeta(nextMetadata, 'audio.fade_in_duration')
+    const toFadeDurationMs =
+      rawToFadeDur !== null && rawToFadeDur > 0 ? Math.round(rawToFadeDur) : null
     const curves = parseTransitionCurves(currentMetadata, nextMetadata)
     const effects = parseTransitionEffects(currentMetadata, nextMetadata)
     const handoffRatio = estimateHandoffRatio(curves)
@@ -549,6 +565,9 @@ export const buildUpcomingTransition = (params: {
       startsAtMs,
       durationMs: Math.round(mixOverlapMs),
       handoffMs: Math.round(mixOverlapMs * handoffRatio),
+      fromFadeDurationMs,
+      toStartMs,
+      toFadeDurationMs,
       from: current,
       to: nextItem,
       curves,
@@ -572,6 +591,9 @@ export const buildUpcomingTransition = (params: {
         startsAtMs: currentDurationMs,
         durationMs: diffMs,
         handoffMs: Math.round(diffMs * 0.5),
+        fromFadeDurationMs: diffMs,
+        toStartMs: 0,
+        toFadeDurationMs: diffMs,
         from: current,
         to: nextItem,
         curves: null,
@@ -614,6 +636,7 @@ export const detectIncomingTransition = (params: {
   incomingTrackUri?: string
   incomingPositionMs: number
   incomingIsPlaying: boolean
+  incomingPlaybackSpeed?: number
   incomingMetadata?: Record<string, string>
   incomingAnchorAt: number
   incomingServerAnchorAt?: number
@@ -626,6 +649,7 @@ export const detectIncomingTransition = (params: {
     incomingTrackUri,
     incomingPositionMs,
     incomingIsPlaying,
+    incomingPlaybackSpeed,
     incomingMetadata,
     incomingAnchorAt,
     incomingServerAnchorAt,
@@ -652,6 +676,12 @@ export const detectIncomingTransition = (params: {
   }
 
   const speed = outgoing.playbackSpeed > 0 ? outgoing.playbackSpeed : 1
+  const incomingSpeed =
+    typeof incomingPlaybackSpeed === 'number' &&
+    Number.isFinite(incomingPlaybackSpeed) &&
+    incomingPlaybackSpeed > 0
+      ? incomingPlaybackSpeed
+      : 1
   const elapsedOnOutgoing =
     outgoing.serverLastUpdatedAt !== undefined && incomingServerAnchorAt !== undefined
       ? Math.max(0, incomingServerAnchorAt - outgoing.serverLastUpdatedAt) * speed
@@ -676,7 +706,7 @@ export const detectIncomingTransition = (params: {
     const durationMs = Math.round(mixOverlapMs)
     const initialElapsedMs = Math.min(
       durationMs,
-      Math.max(0, Math.round(incomingPositionMs - fadeInStartMs))
+      Math.max(0, Math.round((incomingPositionMs - fadeInStartMs) / incomingSpeed))
     )
     if (
       fadeOutStartMs > 0 &&
@@ -687,8 +717,11 @@ export const detectIncomingTransition = (params: {
       const curves = parseTransitionCurves(outgoing.metadata, incomingMetadata)
       const effects = parseTransitionEffects(outgoing.metadata, incomingMetadata)
       const handoffRatio = estimateHandoffRatio(curves)
+      const rawFadeOutDurationMs = parseNumericMeta(outgoing.metadata, 'audio.fade_out_duration')
       const fadeOutDurationMs =
-        parseNumericMeta(outgoing.metadata, 'audio.fade_out_duration') ?? mixOverlapMs
+        rawFadeOutDurationMs !== null && rawFadeOutDurationMs > 0
+          ? rawFadeOutDurationMs
+          : mixOverlapMs
       const fromDurationMs = Math.round(fadeOutStartMs + fadeOutDurationMs)
       return {
         kind: 'mix',
@@ -721,7 +754,10 @@ export const detectIncomingTransition = (params: {
     incomingPositionMs <= CROSSFADE_ENTRY_TOLERANCE_MS
   ) {
     const crossfadeMs = Math.round(outgoing.metaDurationMs - outgoing.durationMs)
-    const initialElapsedMs = Math.min(crossfadeMs, Math.max(0, Math.round(incomingPositionMs)))
+    const initialElapsedMs = Math.min(
+      crossfadeMs,
+      Math.max(0, Math.round(incomingPositionMs / incomingSpeed))
+    )
     if (
       crossfadeMs >= MIN_TRANSITION_MS &&
       crossfadeMs <= MAX_CROSSFADE_MS &&
@@ -822,7 +858,7 @@ export const transitionEqual = (
   a: SpotilocalTransition | null,
   b: SpotilocalTransition | null,
   currentEq: (x: SpotilocalCurrent | null, y: SpotilocalCurrent | null) => boolean,
-  historyItemEq: (x: SpotilocalHistoryItem, y: SpotilocalHistoryItem) => boolean
+  queuedItemEq: (x: SpotilocalQueuedItem, y: SpotilocalQueuedItem) => boolean
 ): boolean => {
   if (a === b) return true
   if (!a || !b || a.status !== b.status) return false
@@ -837,7 +873,13 @@ export const transitionEqual = (
     return false
   }
   if (a.status === 'upcoming' && b.status === 'upcoming') {
-    return a.startsAtMs === b.startsAtMs && historyItemEq(a.to, b.to)
+    return (
+      a.startsAtMs === b.startsAtMs &&
+      (a.fromFadeDurationMs ?? null) === (b.fromFadeDurationMs ?? null) &&
+      (a.toStartMs ?? null) === (b.toStartMs ?? null) &&
+      (a.toFadeDurationMs ?? null) === (b.toFadeDurationMs ?? null) &&
+      queuedItemEq(a.to, b.to)
+    )
   }
   if (a.status === 'active' && b.status === 'active') {
     return (

@@ -1,0 +1,1647 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+const mockNetFetch = vi.fn()
+
+vi.mock('electron', () => ({
+  app: {
+    isPackaged: false,
+    getPath: vi.fn().mockReturnValue('/mocked-output/dir/')
+  },
+  net: {
+    fetch: (...args: unknown[]) => mockNetFetch(...args)
+  }
+}))
+
+vi.mock('../../disk-storage', () => ({
+  settingsDiskStore: { store: {} }
+}))
+
+vi.mock('../../logger', () => ({
+  logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+}))
+
+vi.mock('node:fs', () => ({
+  default: {
+    readFileSync: vi.fn(() => {
+      throw new Error('ENOENT')
+    }),
+    existsSync: vi.fn().mockReturnValue(false)
+  }
+}))
+
+vi.mock('@electron-toolkit/utils', () => ({
+  is: { dev: false }
+}))
+
+import { ProtoDecodeError, ProtoReader } from './proto-reader'
+import {
+  binVocalsWire,
+  binWaveformWire,
+  decodeAlbumV4,
+  decodeAudioAttributesV2,
+  decodeBatchedExtensionResponse,
+  decodeBeats,
+  decodeCanvasV1,
+  decodeColorLyrics,
+  decodeConsumptionExperience,
+  decodeIdentityTrait,
+  decodeListMetadataV2,
+  decodeMixState,
+  decodePublishingMetadata,
+  decodeReputationTrait,
+  decodeThreeBandWaveforms,
+  decodeTrackDescriptors,
+  decodeTrackV4,
+  decodeVisualIdentity,
+  decodeVocalActivity,
+  encodeBeatsWire,
+  EXT_AUDIO_ATTRIBUTES_V2,
+  EXT_IDENTITY_TRAIT,
+  EXT_MIX_STATE,
+  EXT_ON_PLATFORM_REPUTATION_TRAIT,
+  EXT_PUBLISHING_METADATA_TRAIT,
+  EXT_THREEBAND_WAVEFORMS,
+  EXT_TRACK_V4,
+  EXT_VISUAL_IDENTITY_TRAIT
+} from './decoders'
+import { ExtendedMetadataCache } from './cache'
+import {
+  canonicalizeContextUriForFetch,
+  EXTENDED_METADATA_ENDPOINT,
+  ExtendedMetadataFetcher
+} from './fetcher'
+import { applicationStore } from '../../state'
+
+// --- Minimal test-only Protobuf wire encoder ---
+
+const concatBytes = (...parts: Uint8Array[]): Uint8Array => {
+  const total = parts.reduce((acc, p) => acc + p.byteLength, 0)
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const p of parts) {
+    out.set(p, offset)
+    offset += p.byteLength
+  }
+  return out
+}
+
+const varint = (value: number | bigint): Uint8Array => {
+  let v = typeof value === 'bigint' ? value : BigInt(value)
+  if (v < 0n) {
+    v = (1n << 64n) + v
+  }
+  const bytes: number[] = []
+  do {
+    let b = Number(v & 0x7fn)
+    v >>= 7n
+    if (v !== 0n) b |= 0x80
+    bytes.push(b)
+  } while (v !== 0n)
+  return new Uint8Array(bytes)
+}
+
+const zigzag32 = (n: number): number => ((n << 1) ^ (n >> 31)) >>> 0
+
+const tag = (fieldNumber: number, wireType: number): Uint8Array =>
+  varint((fieldNumber << 3) | wireType)
+
+const pbVarint = (fieldNumber: number, value: number | bigint): Uint8Array =>
+  concatBytes(tag(fieldNumber, 0), varint(value))
+
+const pbSint32 = (fieldNumber: number, value: number): Uint8Array =>
+  pbVarint(fieldNumber, zigzag32(value))
+
+const pbFloat32 = (fieldNumber: number, value: number): Uint8Array => {
+  const buf = new ArrayBuffer(4)
+  new DataView(buf).setFloat32(0, value, true)
+  return concatBytes(tag(fieldNumber, 5), new Uint8Array(buf))
+}
+
+const pbFloat64 = (fieldNumber: number, value: number): Uint8Array => {
+  const buf = new ArrayBuffer(8)
+  new DataView(buf).setFloat64(0, value, true)
+  return concatBytes(tag(fieldNumber, 1), new Uint8Array(buf))
+}
+
+const pbBytes = (fieldNumber: number, payload: Uint8Array): Uint8Array =>
+  concatBytes(tag(fieldNumber, 2), varint(payload.byteLength), payload)
+
+const pbString = (fieldNumber: number, value: string): Uint8Array =>
+  pbBytes(fieldNumber, new TextEncoder().encode(value))
+
+const pbMessage = (fieldNumber: number, ...fields: Uint8Array[]): Uint8Array =>
+  pbBytes(fieldNumber, concatBytes(...fields))
+
+const pbPackedInt32 = (fieldNumber: number, values: number[]): Uint8Array =>
+  pbBytes(fieldNumber, concatBytes(...values.map((v) => varint(v))))
+
+const buildBatchedResponse = (
+  entries: Array<{
+    kind: number
+    entityUri: string
+    statusCode: number
+    etag?: string
+    ttl?: number
+    value?: Uint8Array | null
+  }>
+): Uint8Array => {
+  const byKind = new Map<number, typeof entries>()
+  for (const e of entries) {
+    const list = byKind.get(e.kind) ?? []
+    list.push(e)
+    byKind.set(e.kind, list)
+  }
+  const arrays: Uint8Array[] = []
+  for (const [kind, items] of byKind.entries()) {
+    const entityFields = items.map((item) => {
+      const header = pbMessage(
+        1,
+        pbVarint(1, item.statusCode),
+        ...(item.etag ? [pbString(2, item.etag)] : []),
+        ...(item.ttl !== undefined ? [pbVarint(4, item.ttl)] : [])
+      )
+      const parts = [header, pbString(2, item.entityUri)]
+      if (item.value !== undefined && item.value !== null) {
+        parts.push(pbMessage(3, pbString(1, 'type.googleapis.com/test'), pbBytes(2, item.value)))
+      }
+      return pbMessage(3, ...parts)
+    })
+    arrays.push(pbMessage(2, pbVarint(2, kind), ...entityFields))
+  }
+  return concatBytes(...arrays)
+}
+
+const makeBinaryResponse = (
+  bytes: Uint8Array,
+  init: { status?: number; headers?: Record<string, string> } = {}
+) => {
+  const status = init.status ?? 200
+  const headers = new Headers(init.headers)
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      if (bytes.byteLength > 0) {
+        controller.enqueue(bytes)
+      }
+      controller.close()
+    }
+  })
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers,
+    body: stream,
+    arrayBuffer: async () => bytes.slice().buffer
+  } as unknown as Response
+}
+
+describe('ProtoReader', () => {
+  it('reads varints, zigzag sint32, signed int64, float32/64 LE, packed int32, and skips groups/unknown fields', () => {
+    const payload = concatBytes(
+      pbVarint(1, 150),
+      pbSint32(2, -42),
+      pbFloat32(3, 12.5),
+      pbFloat64(4, 128.125),
+      pbPackedInt32(5, [1, 2, -3]),
+      pbString(6, 'hello'),
+      tag(7, 3), // deprecated start-group
+      pbVarint(1, 999),
+      tag(7, 4), // matching end-group
+      pbVarint(8, -1n)
+    )
+    const r = new ProtoReader(payload)
+    const vals: Record<number, unknown> = {}
+    while (r.hasMore()) {
+      const t = r.readTag()!
+      if (t.fieldNumber === 1) vals[1] = r.readUint32()
+      else if (t.fieldNumber === 2) vals[2] = r.readSint32()
+      else if (t.fieldNumber === 3) vals[3] = r.readFloat32()
+      else if (t.fieldNumber === 4) vals[4] = r.readFloat64()
+      else if (t.fieldNumber === 5) {
+        const out: number[] = []
+        r.readPackedInt32s(out)
+        vals[5] = out
+      } else if (t.fieldNumber === 6) vals[6] = r.readString()
+      else if (t.fieldNumber === 8) vals[8] = r.readInt64Number()
+      else r.skipField(t.wireType)
+    }
+    expect(vals[1]).toBe(150)
+    expect(vals[2]).toBe(-42)
+    expect(vals[3]).toBeCloseTo(12.5)
+    expect(vals[4]).toBeCloseTo(128.125)
+    expect(vals[5]).toEqual([1, 2, -3])
+    expect(vals[6]).toBe('hello')
+    expect(vals[8]).toBe(-1)
+  })
+
+  it('throws ProtoDecodeError on truncated inputs, invalid field number 0, unsupported wire types, and depth > 32', () => {
+    expect(() => new ProtoReader(new Uint8Array([0x00])).readTag()).toThrow(ProtoDecodeError)
+    // Truncated varint (continuation bit set on final byte)
+    expect(() => new ProtoReader(new Uint8Array([0x80, 0x80])).readUint32()).toThrow(
+      ProtoDecodeError
+    )
+    expect(() => new ProtoReader(new Uint8Array([0x0e])).skipField(6)).toThrow(ProtoDecodeError)
+    // Unterminated deprecated start-group (wireType 3 without matching wireType 4)
+    expect(() => new ProtoReader(concatBytes(tag(7, 3), pbVarint(1, 42))).skipField(3)).toThrow(
+      ProtoDecodeError
+    )
+    // Build 34 nested submessages to exceed MAX_PROTO_DEPTH (32)
+    let nested: Uint8Array = new Uint8Array([0x08, 0x01])
+    for (let i = 0; i < 34; i++) {
+      nested = pbBytes(1, nested)
+    }
+    expect(() => {
+      let reader = new ProtoReader(nested)
+      while (reader.hasMore()) {
+        const t = reader.readTag()
+        if (!t || t.wireType !== 2) break
+        reader = reader.readSubReader()
+      }
+    }).toThrow(ProtoDecodeError)
+  })
+})
+
+describe('Extended metadata protobuf & lyrics decoders', () => {
+  it('decodes BatchedExtensionResponse including 304 Not Modified and isolates malformed entities', () => {
+    const valid = buildBatchedResponse([
+      {
+        kind: EXT_MIX_STATE,
+        entityUri: 'spotify:playlist:abc',
+        statusCode: 200,
+        etag: 'e1',
+        ttl: 600,
+        value: pbVarint(1, 1)
+      },
+      {
+        kind: EXT_MIX_STATE,
+        entityUri: 'spotify:playlist:cached',
+        statusCode: 304,
+        etag: 'e2',
+        ttl: 300,
+        value: null
+      }
+    ])
+    const items = decodeBatchedExtensionResponse(valid)
+    expect(items).toHaveLength(2)
+    expect(items[0]).toMatchObject({
+      extensionKind: EXT_MIX_STATE,
+      entityUri: 'spotify:playlist:abc',
+      statusCode: 200,
+      etag: 'e1',
+      cacheTtlInSeconds: 600
+    })
+    expect(items[1]).toMatchObject({
+      extensionKind: EXT_MIX_STATE,
+      entityUri: 'spotify:playlist:cached',
+      statusCode: 304,
+      etag: 'e2',
+      cacheTtlInSeconds: 300,
+      value: null
+    })
+  })
+
+  it('decodes 179 VISUAL_IDENTITY_TRAIT RGBA defaults, alpha hex, 0-byte black, curated fallback, and widescreen/banner images', () => {
+    const rgba = (r: number, g: number, b: number, a?: number) =>
+      concatBytes(
+        ...(r ? [pbVarint(1, r)] : []),
+        ...(g ? [pbVarint(2, g)] : []),
+        ...(b ? [pbVarint(3, b)] : []),
+        ...(a !== undefined ? [pbVarint(4, a)] : [])
+      )
+    const contrast = pbMessage(
+      1,
+      pbBytes(1, new Uint8Array(0)), // 0-byte Rgba -> #000000
+      pbBytes(2, rgba(16, 32, 48, 128)), // alpha < 255 -> #10203080
+      pbBytes(3, rgba(255, 255, 255)) // omitted alpha -> #ffffff
+    )
+    const colorSet = pbMessage(
+      2,
+      contrast,
+      pbBytes(4, rgba(29, 185, 84)) // accent #1db954
+    )
+    const makeImgInst = (url: string, size: number) =>
+      pbMessage(1, pbMessage(1, pbString(1, url)), pbVarint(2, size))
+    const square = pbMessage(
+      1,
+      makeImgInst('https://i.scdn.co/image/sq-small', 1),
+      makeImgInst('https://i.scdn.co/image/sq-large', 3),
+      colorSet
+    )
+    const widescreen = pbMessage(2, makeImgInst('https://i.scdn.co/image/wide-16x9', 3), colorSet)
+    const decoded = decodeVisualIdentity(concatBytes(square, widescreen))
+    expect(decoded?.colors?.accent).toBe('#1db954')
+    expect(decoded?.colors?.minContrast?.background).toBe('#000000')
+    expect(decoded?.colors?.minContrast?.backgroundTinted).toBe('#10203080')
+    expect(decoded?.colors?.minContrast?.text).toBe('#ffffff')
+    expect(decoded?.square?.images.small).toBe('https://i.scdn.co/image/sq-small')
+    expect(decoded?.square?.images.large).toBe('https://i.scdn.co/image/sq-large')
+    expect(decoded?.widescreen?.images.large).toBe('https://i.scdn.co/image/wide-16x9')
+    expect(decoded?.wideBanner?.images.large).toBe('https://i.scdn.co/image/wide-16x9')
+
+    // Field 6 (wide_full_bleed) falls through to wideBanner when field 2 (sixteen_by_nine) is absent
+    const bannerOnly = decodeVisualIdentity(
+      pbMessage(6, makeImgInst('https://i.scdn.co/image/banner', 3))
+    )
+    expect(bannerOnly?.widescreen).toBeNull()
+    expect(bannerOnly?.wideBanner?.images.large).toBe('https://i.scdn.co/image/banner')
+
+    // Field 7 (curated_color) fallback when square has no extracted colors
+    const curatedOnly = decodeVisualIdentity(pbMessage(7, pbBytes(4, rgba(10, 20, 30))))
+    expect(curatedOnly?.colors?.accent).toBe('#0a141e')
+  })
+
+  it('decodes 16 CANVAS_V1 accepting video/looping/random, rejecting image/gif and non-mp4 URLs, and selecting largest poster', () => {
+    const validBytes = concatBytes(
+      pbString(2, 'https://canvaz.scdn.co/upload/artist/clip.mp4'),
+      pbVarint(4, 2), // VIDEO_LOOPING
+      pbMessage(
+        6,
+        pbString(1, 'spotify:artist:ar1'),
+        pbString(2, 'Artist One'),
+        pbString(3, 'https://i.scdn.co/image/avatar')
+      ),
+      pbString(8, 'uploader'),
+      pbMessage(
+        13,
+        pbVarint(1, 300),
+        pbVarint(2, 300),
+        pbString(3, 'https://i.scdn.co/image/small-thumb')
+      ),
+      pbMessage(
+        13,
+        pbVarint(1, 640),
+        pbVarint(2, 640),
+        pbString(3, 'https://i.scdn.co/image/large-thumb')
+      )
+    )
+    expect(decodeCanvasV1(validBytes)).toEqual({
+      url: 'https://canvaz.scdn.co/upload/artist/clip.mp4',
+      poster: 'https://i.scdn.co/image/large-thumb',
+      type: 'video_looping',
+      artist: {
+        uri: 'spotify:artist:ar1',
+        name: 'Artist One',
+        avatar: 'https://i.scdn.co/image/avatar'
+      },
+      uploadedBy: 'uploader'
+    })
+
+    // Type 0 (IMAGE) rejected
+    expect(
+      decodeCanvasV1(concatBytes(pbString(2, 'https://canvaz.scdn.co/x.mp4'), pbVarint(4, 0)))
+    ).toBeNull()
+    // Type 4 (GIF) rejected
+    expect(
+      decodeCanvasV1(concatBytes(pbString(2, 'https://canvaz.scdn.co/x.mp4'), pbVarint(4, 4)))
+    ).toBeNull()
+    // Non-mp4 URL rejected
+    expect(
+      decodeCanvasV1(concatBytes(pbString(2, 'https://canvaz.scdn.co/x.jpg'), pbVarint(4, 1)))
+    ).toBeNull()
+  })
+
+  it('decodes 222 AUDIO_ATTRIBUTES_V2, 185 ON_PLATFORM_REPUTATION_TRAIT, 6 TRACK_DESCRIPTOR', () => {
+    // 222: raw float64 BPM + Key submessage (1=pitch, 2=mode, 3=Camelot submessage)
+    const audioBytes = concatBytes(
+      pbFloat64(1, 128.0056),
+      pbMessage(
+        2,
+        pbString(1, 'A'),
+        pbVarint(2, 1), // minor -> "A Minor"
+        pbMessage(3, pbString(1, '8A'), pbString(2, '#12ab34'))
+      )
+    )
+    expect(decodeAudioAttributesV2(audioBytes)).toEqual({
+      bpm: 128.0056,
+      key: 'A',
+      mode: 'minor',
+      keyLabel: 'A Minor',
+      camelot: '8A',
+      camelotColor: '#12ab34'
+    })
+    expect(decodeAudioAttributesV2(new Uint8Array(0))).toBeNull()
+
+    // 185: unverified 200 OK -> isVerified: false; nested verification + aiPersona
+    expect(decodeReputationTrait(pbVarint(1, 1234))).toEqual({
+      followers: 1234,
+      playCount: null,
+      monthlyListeners: null,
+      isVerified: false,
+      aiPersona: null
+    })
+    expect(
+      decodeReputationTrait(
+        concatBytes(
+          pbVarint(3, 987654321), // play_count
+          pbVarint(4, 42000), // monthly_listeners
+          pbMessage(
+            9,
+            pbVarint(2, 1), // is_verified
+            pbMessage(3, pbBytes(2, new Uint8Array(0))) // likely AI persona
+          )
+        )
+      )
+    ).toEqual({
+      followers: null,
+      playCount: 987654321,
+      monthlyListeners: 42000,
+      isVerified: true,
+      aiPersona: 'likely'
+    })
+
+    // 6: genres sorted by descending weight (1=id, 2=weight, 4=uri, 5=name)
+    const genreBytes = concatBytes(
+      pbMessage(1, pbString(1, 'g2'), pbFloat32(2, 0.4), pbString(5, 'Indie')),
+      pbMessage(
+        1,
+        pbString(1, 'g1'),
+        pbFloat32(2, 0.9),
+        pbString(4, 'spotify:genre:synthpop'),
+        pbString(5, 'Synthpop')
+      )
+    )
+    expect(decodeTrackDescriptors(genreBytes)).toEqual([
+      { id: 'g1', name: 'Synthpop', weight: expect.closeTo(0.9, 4), uri: 'spotify:genre:synthpop' },
+      { id: 'g2', name: 'Indie', weight: expect.closeTo(0.4, 4), uri: null }
+    ])
+  })
+
+  it('decodes 10 TRACK_V4 (ZigZag sint32 + languages), 183 PUBLISHING_METADATA (zero-date guard), 9 ALBUM_V4, 182, 178, 205, 225', () => {
+    // 10 TRACK_V4 (field 3=album[5=label,6=date], 5=number/trackNumber, 6=discNumber, 7=durationMs, 8=popularity, 10=extId, 22=language, 36=canonicalUri)
+    const trackV4Bytes = concatBytes(
+      pbMessage(
+        3,
+        pbString(5, 'RCA Records'),
+        pbMessage(6, pbSint32(1, 1987), pbSint32(2, 11), pbSint32(3, 16))
+      ),
+      pbSint32(5, 6), // trackNumber (`number`)
+      pbSint32(6, 2), // discNumber (`disc_number`)
+      pbSint32(7, 213573), // durationMs
+      pbSint32(8, 84), // popularity
+      pbMessage(10, pbString(1, 'isrc'), pbString(2, 'GBARL9300135')),
+      pbString(22, 'en'),
+      pbString(22, 'fr'),
+      pbString(36, 'spotify:track:canonical123')
+    )
+    expect(decodeTrackV4(trackV4Bytes)).toEqual({
+      label: 'RCA Records',
+      releaseDate: { date: '1987-11-16', precision: 'day' },
+      discNumber: 2,
+      trackNumber: 6,
+      durationMs: 213573,
+      popularity: 84,
+      isrc: 'GBARL9300135',
+      languages: ['en', 'fr'],
+      canonicalUri: 'spotify:track:canonical123'
+    })
+
+    // 183 PUBLISHING_METADATA_TRAIT (field 1=releaseDate[3=day], 4=copyrights)
+    expect(
+      decodePublishingMetadata(
+        concatBytes(
+          pbMessage(1, pbMessage(3, pbVarint(1, 2024), pbVarint(2, 5), pbVarint(3, 10))),
+          pbString(4, '2024 Label')
+        )
+      )
+    ).toEqual({
+      releaseDate: { date: '2024-05-10', precision: 'day' },
+      copyrights: ['2024 Label']
+    })
+    // Zero year must NEVER emit '0000-00-00'
+    expect(
+      decodePublishingMetadata(
+        pbMessage(1, pbMessage(3, pbVarint(1, 0), pbVarint(2, 0), pbVarint(3, 0)))
+      )
+    ).toBeNull()
+
+    // 9 ALBUM_V4 (field 2=name, 5=label, 10=external_id)
+    expect(
+      decodeAlbumV4(
+        concatBytes(
+          pbString(2, 'Whenever You Need Somebody'),
+          pbString(5, 'RCA'),
+          pbMessage(10, pbString(1, 'upc'), pbString(2, '0078635682229'))
+        )
+      )
+    ).toEqual({
+      name: 'Whenever You Need Somebody',
+      label: 'RCA',
+      upc: '0078635682229'
+    })
+
+    // 182 CONSUMPTION_EXPERIENCE_TRAIT
+    expect(
+      decodeConsumptionExperience(pbMessage(1, pbVarint(1, 185), pbVarint(2, 500_000_000)))
+    ).toBe(185_500)
+
+    // 178 IDENTITY_TRAIT (1=type, 2=name, 3=description, 4=owner, 5=contributors)
+    expect(
+      decodeIdentityTrait(
+        concatBytes(
+          pbString(1, 'playlist'),
+          pbString(2, 'Mix Playlist'),
+          pbString(3, 'Desc'),
+          pbMessage(4, pbString(1, 'Owner Name'), pbString(2, 'spotify:user:owner')),
+          pbMessage(5, pbString(1, 'Contrib'), pbString(2, 'spotify:user:contrib'))
+        )
+      )
+    ).toEqual({
+      type: 'playlist',
+      name: 'Mix Playlist',
+      description: 'Desc',
+      owner: { name: 'Owner Name', uri: 'spotify:user:owner' },
+      contributors: [{ name: 'Contrib', uri: 'spotify:user:contrib' }]
+    })
+
+    // 205 LIST_METADATA_V2 (3=name, 13=trackCount, 23=format)
+    expect(
+      decodeListMetadataV2(
+        concatBytes(pbString(3, 'List Name'), pbVarint(13, 42), pbString(23, 'editorial'))
+      )
+    ).toEqual({
+      name: 'List Name',
+      trackCount: 42,
+      format: 'editorial'
+    })
+
+    // 225 MIX_STATE
+    expect(decodeMixState(new Uint8Array(0))).toBe(false)
+    expect(decodeMixState(pbVarint(1, 0))).toBe(false)
+    expect(decodeMixState(pbVarint(1, 1))).toBe(true)
+  })
+
+  it('decodes 237 THREEBAND_WAVEFORMS, 217 BEATS, 218 VOCAL_ACTIVITY, binning, and passive color-lyrics', () => {
+    // 237 packed + unpacked + clamping + binning
+    const wfBytes = concatBytes(
+      pbVarint(1, 44100),
+      pbVarint(2, 1102),
+      pbPackedInt32(3, [-5, 100, 200, 300]),
+      pbVarint(4, 10),
+      pbVarint(4, 20),
+      pbVarint(4, 30),
+      pbVarint(4, 40),
+      pbPackedInt32(5, [5, 250, 15, 25])
+    )
+    const wf = decodeThreeBandWaveforms(wfBytes)!
+    expect(wf.sampleCount).toBe(4)
+    expect([...wf.lows]).toEqual([0, 100, 200, 255])
+    expect([...wf.mids]).toEqual([10, 20, 30, 40])
+    expect([...wf.highs]).toEqual([5, 250, 15, 25])
+    expect([...wf.peaks]).toEqual([10, 250, 200, 255])
+
+    const binnedWf = binWaveformWire(wf, 2)
+    expect(binnedWf.sampleCount).toBe(2)
+    expect(binnedWf.sampleWindowSizeMs).toBeCloseTo(wf.durationMs / 2)
+    expect([...Buffer.from(binnedWf.lows, 'base64')]).toEqual([100, 255])
+    expect([...Buffer.from(binnedWf.peaks, 'base64')]).toEqual([250, 255])
+
+    // 217 BEATS with pickup beat (starts on beat 4) and downbeat bar increments
+    const beatsBytes = concatBytes(
+      pbVarint(1, 4),
+      pbMessage(2, pbFloat32(1, 0.25), pbVarint(3, 4)),
+      pbMessage(2, pbFloat32(1, 0.75), pbVarint(3, 1)),
+      pbMessage(2, pbFloat32(1, 1.25), pbVarint(3, 2)),
+      pbMessage(2, pbFloat32(1, 1.75), pbVarint(3, 1))
+    )
+    const beats = decodeBeats(beatsBytes)!
+    expect(beats.beatsPerBar).toBe(4)
+    expect([...beats.timesMs]).toEqual([250, 750, 1250, 1750])
+    expect([...beats.beatInBar]).toEqual([4, 1, 2, 1])
+    expect([...beats.barIndices]).toEqual([0, 1, 1, 2])
+    const beatsWire = encodeBeatsWire(beats)
+    expect(Buffer.from(beatsWire.barIndices, 'base64').byteLength).toBe(8)
+
+    // 217 BEATS: proto3 omits default-zero float `time = 0.0` on wire -> must NOT drop beat 0!
+    const zeroTimeBeatsBytes = concatBytes(
+      pbVarint(1, 4),
+      pbMessage(2, pbVarint(3, 1)), // time omitted (0.0s), downbeat value=1
+      pbMessage(2, pbFloat32(1, 0.5), pbVarint(3, 2))
+    )
+    const zeroBeats = decodeBeats(zeroTimeBeatsBytes)!
+    expect(zeroBeats.count).toBe(2)
+    expect([...zeroBeats.timesMs]).toEqual([0, 500])
+    expect([...zeroBeats.beatInBar]).toEqual([1, 2])
+    expect([...zeroBeats.barIndices]).toEqual([0, 0])
+
+    // 217 BEATS: mid-track non-1 meter resets increment barIdx, while 0 -> 0 and 0 -> N do NOT
+    const meterResetBeats = decodeBeats(
+      concatBytes(
+        pbVarint(1, 4),
+        pbMessage(2, pbFloat32(1, 0.5), pbVarint(3, 1)),
+        pbMessage(2, pbFloat32(1, 1.0), pbVarint(3, 2)),
+        pbMessage(2, pbFloat32(1, 1.5), pbVarint(3, 3)),
+        pbMessage(2, pbFloat32(1, 2.0), pbVarint(3, 4)),
+        pbMessage(2, pbFloat32(1, 2.5), pbVarint(3, 2)), // non-1 reset (2 <= 4) -> bar 1
+        pbMessage(2, pbFloat32(1, 3.0), pbVarint(3, 2)), // repeated non-zero (2 <= 2) -> bar 2
+        pbMessage(2, pbFloat32(1, 3.5), pbVarint(3, 3))
+      )
+    )!
+    expect([...meterResetBeats.barIndices]).toEqual([0, 0, 0, 0, 1, 2, 2])
+
+    const zeroSeqBeats = decodeBeats(
+      concatBytes(
+        pbVarint(1, 4),
+        pbMessage(2, pbFloat32(1, 0.5)), // value 0
+        pbMessage(2, pbFloat32(1, 1.0)), // value 0 (0 -> 0 must NOT increment!)
+        pbMessage(2, pbFloat32(1, 1.5), pbVarint(3, 2)), // 0 -> 2 must NOT increment!
+        pbMessage(2, pbFloat32(1, 2.0), pbVarint(3, 3)),
+        pbMessage(2, pbFloat32(1, 2.5), pbVarint(3, 2)) // 3 -> 2 increments!
+      )
+    )!
+    expect([...zeroSeqBeats.beatInBar]).toEqual([0, 0, 2, 3, 2])
+    expect([...zeroSeqBeats.barIndices]).toEqual([0, 0, 0, 0, 1])
+
+    // 218 VOCAL_ACTIVITY
+    const vocalsBytes = concatBytes(
+      pbFloat32(1, 44100),
+      pbVarint(4, 4410),
+      pbBytes(5, new Uint8Array([0, 40, 85, 130]))
+    )
+    const vocals = decodeVocalActivity(vocalsBytes)!
+    expect(vocals.sampleWindowSizeMs).toBeCloseTo(100)
+    expect(vocals.peak).toBe(100)
+    expect([...vocals.activity]).toEqual([0, 40, 85, 100])
+    const binnedVocals = binVocalsWire(vocals, 2)
+    expect(binnedVocals.sampleCount).toBe(2)
+    expect([...Buffer.from(binnedVocals.activity, 'base64')]).toEqual([40, 100])
+
+    // Passive /color-lyrics/v2 JSON
+    expect(
+      decodeColorLyrics({
+        lyrics: {
+          syncType: 'LINE_SYNCED',
+          language: 'en',
+          isRtlLanguage: false,
+          providerDisplayName: 'Musixmatch',
+          lines: [
+            { startTimeMs: '1200', words: 'Hello' },
+            { startTimeMs: '2400', words: 'World' }
+          ]
+        }
+      })
+    ).toEqual({
+      syncType: 'line',
+      language: 'en',
+      isRtl: false,
+      provider: 'Musixmatch',
+      isCapped: false,
+      lines: [
+        { startTimeMs: 1200, words: 'Hello' },
+        { startTimeMs: 2400, words: 'World' }
+      ]
+    })
+
+    // Empty string startTimeMs must map to null, NOT 0
+    expect(
+      decodeColorLyrics({
+        lyrics: {
+          syncType: 'LINE_SYNCED',
+          lines: [
+            { startTimeMs: '', words: 'No timestamp' },
+            { startTimeMs: '1500', words: 'Timed' }
+          ]
+        }
+      })?.lines
+    ).toEqual([
+      { startTimeMs: null, words: 'No timestamp' },
+      { startTimeMs: 1500, words: 'Timed' }
+    ])
+
+    // CAPPED -> isCapped: true, lines: [] (ignores previewLines)
+    expect(
+      decodeColorLyrics({
+        lyrics: {
+          syncType: 'LINE_SYNCED',
+          capStatus: 'CAPPED',
+          language: 'en',
+          lines: [{ startTimeMs: '1000', words: 'Preview' }]
+        }
+      })
+    ).toEqual({
+      syncType: 'line',
+      language: 'en',
+      isRtl: false,
+      provider: null,
+      isCapped: true,
+      lines: []
+    })
+  })
+})
+
+describe('ExtendedMetadataCache', () => {
+  it('protects pinned URIs during eviction, preserves passive entries on clearActiveEntries, and refreshes 304 without changing references', () => {
+    const cache = new ExtendedMetadataCache()
+    const uriPinned = 'spotify:track:pinned'
+    const uriOld = 'spotify:track:old'
+
+    const colorsObj = {
+      accent: '#112233',
+      minContrast: null,
+      highContrast: null,
+      higherContrast: null
+    }
+    cache.setLightKind(
+      uriPinned,
+      EXT_VISUAL_IDENTITY_TRAIT,
+      {
+        square: null,
+        widescreen: null,
+        wideBanner: null,
+        curatedColors: colorsObj,
+        colors: colorsObj,
+        images: null
+      },
+      { etag: 'e1', cacheTtlInSeconds: 600, source: 'passive' }
+    )
+    cache.setPassiveLyrics(uriPinned, {
+      syncType: 'line',
+      language: 'en',
+      isRtl: false,
+      provider: 'Musixmatch',
+      isCapped: false,
+      lines: [{ startTimeMs: 1000, words: 'Hi' }]
+    })
+    cache.setLightKind(
+      uriPinned,
+      EXT_AUDIO_ATTRIBUTES_V2,
+      { bpm: 120, key: 'C', mode: 'major', keyLabel: 'C Major', camelot: '8B', camelotColor: null },
+      { etag: 'ea', cacheTtlInSeconds: 600, source: 'active' }
+    )
+    cache.setLightKind(
+      uriOld,
+      EXT_AUDIO_ATTRIBUTES_V2,
+      { bpm: 90, key: 'D', mode: 'minor', keyLabel: 'D Minor', camelot: '7A', camelotColor: null },
+      { etag: 'eb', cacheTtlInSeconds: 600, source: 'active' }
+    )
+
+    // 304 Not Modified preserves exact object reference while updating etag
+    const audioRefBefore = cache.getTrackAudio(uriPinned)
+    expect(cache.refreshNotModified(uriPinned, EXT_AUDIO_ATTRIBUTES_V2, 'ea-new', 1200)).toBe(true)
+    expect(cache.getTrackAudio(uriPinned)).toBe(audioRefBefore)
+    expect(cache.getKindFreshness(uriPinned, EXT_AUDIO_ATTRIBUTES_V2).etag).toBe('ea-new')
+
+    // clearActiveEntries wipes active audio but keeps passive colors & passive lyrics
+    cache.clearActiveEntries()
+    expect(cache.getTrackAudio(uriPinned)).toBeUndefined()
+    expect(cache.getTrackAudio(uriOld)).toBeUndefined()
+    expect(cache.getTrackColors(uriPinned)).toBe(colorsObj)
+    expect(cache.getTrackLyrics(uriPinned)?.lines[0].words).toBe('Hi')
+
+    // Pinned URI protection during heavy byte-budget eviction
+    cache.setPinnedUris([uriPinned])
+    const makeBigWaveform = () => ({
+      sampleRate: 44100,
+      sampleWindowSizeMs: 25,
+      sampleCount: 300_000,
+      durationMs: 7_500_000,
+      peaks: new Uint8Array(300_000),
+      lows: new Uint8Array(300_000),
+      mids: new Uint8Array(300_000),
+      highs: new Uint8Array(300_000)
+    })
+    cache.setWaveform(uriPinned, makeBigWaveform(), {
+      etag: 'w-pin',
+      cacheTtlInSeconds: 600,
+      source: 'active'
+    })
+    // Add 10 unpinned heavy waveforms (> 28 MiB cap)
+    for (let i = 0; i < 10; i++) {
+      cache.setWaveform(`spotify:track:bulk${i}`, makeBigWaveform(), {
+        etag: `w-${i}`,
+        cacheTtlInSeconds: 600,
+        source: 'active'
+      })
+    }
+    // Pinned waveform must STILL be retained while early unpinned bulk waveforms were evicted
+    expect(cache.getTrackWaveformWire(uriPinned, null)).not.toBeUndefined()
+    expect(cache.getTrackWaveformWire('spotify:track:bulk0', null)).toBeUndefined()
+
+    // clearAll wipes everything including passive entries
+    cache.clearAll()
+    expect(cache.getTrackColors(uriPinned)).toBeUndefined()
+    expect(cache.getTrackLyrics(uriPinned)).toBeUndefined()
+    expect(cache.getTrackWaveformWire(uriPinned, null)).toBeUndefined()
+  })
+
+  it('refreshes passive negative canvas TTL on repeated nulls and merges split relinked catalog (10 + 183)', () => {
+    const cache = new ExtendedMetadataCache()
+    cache.setPassiveCanvas('spotify:track:nc', null, 1_000)
+    expect(cache.getKindFreshness('spotify:track:nc', 16, 1_000 + 5 * 60_000).isFresh).toBe(true)
+    cache.setPassiveCanvas('spotify:track:nc', null, 1_000 + 8 * 60_000)
+    // Refreshed TTL extends past original 10-minute mark
+    expect(cache.getKindFreshness('spotify:track:nc', 16, 1_000 + 12 * 60_000).isFresh).toBe(true)
+
+    // Split relinked catalog: 183 succeeded on exposedUri, 10 returned 404 on exposedUri & 200 on playingUri
+    cache.setLightKind(
+      'spotify:track:reqCat',
+      EXT_PUBLISHING_METADATA_TRAIT,
+      { releaseDate: { date: '2024-01-02', precision: 'day' }, copyrights: [] },
+      { source: 'active' }
+    )
+    cache.setLightKind('spotify:track:reqCat', EXT_TRACK_V4, null, { source: 'active' })
+    cache.setLightKind(
+      'spotify:track:playCat',
+      EXT_TRACK_V4,
+      {
+        label: 'Play Label',
+        releaseDate: null,
+        discNumber: 1,
+        trackNumber: 3,
+        durationMs: 200_000,
+        popularity: 77,
+        isrc: 'USPLAY123456',
+        languages: ['en'],
+        canonicalUri: 'spotify:track:playCat'
+      },
+      { source: 'active' }
+    )
+    expect(cache.isKindNull('spotify:track:reqCat', EXT_TRACK_V4)).toBe(true)
+    expect(cache.isKindNull('spotify:track:reqCat', EXT_PUBLISHING_METADATA_TRAIT)).toBe(false)
+    expect(
+      cache.getTrackCatalogWithFallback('spotify:track:reqCat', ['spotify:track:playCat'])
+    ).toMatchObject({
+      releaseDate: '2024-01-02',
+      releaseDatePrecision: 'day',
+      label: 'Play Label',
+      isrc: 'USPLAY123456',
+      popularity: 77,
+      languages: ['en']
+    })
+  })
+})
+
+describe('ExtendedMetadataFetcher', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    mockNetFetch.mockReset()
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: {
+        ...s.userSettings,
+        enableWebWidget: true,
+        allowExtraMetadata: false
+      }
+    }))
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('canonicalizes context URIs (playlists include 225, non-playlists exclude 225, synthetic skipped)', () => {
+    const userPl = canonicalizeContextUriForFetch('spotify:user:alice:playlist:abc123', 'playlist')
+    expect(userPl?.fetchUri).toBe('spotify:playlist:abc123')
+    expect(userPl?.isPlaylist).toBe(true)
+    expect(userPl?.kinds).toContain(EXT_MIX_STATE)
+
+    const album = canonicalizeContextUriForFetch('spotify:album:alb123', 'album')
+    expect(album?.fetchUri).toBe('spotify:album:alb123')
+    expect(album?.isPlaylist).toBe(false)
+    expect(album?.kinds).not.toContain(EXT_MIX_STATE)
+
+    expect(
+      canonicalizeContextUriForFetch('spotify:user:alice:collection', 'liked_songs')
+    ).toBeNull()
+    expect(canonicalizeContextUriForFetch('spotify:local-files', 'local_files')).toBeNull()
+
+    // Multi-segment spotify:station:* URIs are accepted
+    const trackStation = canonicalizeContextUriForFetch(
+      'spotify:station:track:4cOdK2wGLETKBW3PvgPWqT',
+      'station'
+    )
+    expect(trackStation).toEqual({
+      fetchUri: 'spotify:station:track:4cOdK2wGLETKBW3PvgPWqT',
+      isPlaylist: false,
+      kinds: [EXT_IDENTITY_TRAIT, EXT_VISUAL_IDENTITY_TRAIT]
+    })
+    const artistStation = canonicalizeContextUriForFetch(
+      'spotify:station:artist:43mWhBXSflupNLuNjM5vff',
+      'station'
+    )
+    expect(artistStation?.fetchUri).toBe('spotify:station:artist:43mWhBXSflupNLuNjM5vff')
+    const userPlaylistStation = canonicalizeContextUriForFetch(
+      'spotify:station:user:john.doe:playlist:abc123',
+      'station'
+    )
+    expect(userPlaylistStation?.fetchUri).toBe('spotify:station:user:john.doe:playlist:abc123')
+    expect(canonicalizeContextUriForFetch('spotify:station:', 'station')).toBeNull()
+    expect(canonicalizeContextUriForFetch('spotify:station:track:bad space', 'station')).toBeNull()
+  })
+
+  it('makes ZERO active requests when allowExtraMetadata is OFF, enableWebWidget is OFF, or logged out, while passive taps still work', async () => {
+    const cache = new ExtendedMetadataCache()
+    const fetcher = new ExtendedMetadataFetcher(cache)
+    fetcher.setUserAgent('Mozilla/5.0')
+    fetcher.setAccessToken('secret-token-1')
+
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: 'spotify:track:t1',
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio', 'colors']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: ['spotify:track:t1']
+    })
+
+    await vi.advanceTimersByTimeAsync(500)
+    expect(mockNetFetch).not.toHaveBeenCalled()
+
+    // Passive 179 + passive lyrics work while allowExtraMetadata is OFF!
+    const passiveBytes = buildBatchedResponse([
+      {
+        kind: EXT_VISUAL_IDENTITY_TRAIT,
+        entityUri: 'spotify:track:t1',
+        statusCode: 200,
+        etag: 'p1',
+        ttl: 600,
+        value: pbMessage(
+          7,
+          pbBytes(4, concatBytes(pbVarint(1, 255), pbVarint(2, 0), pbVarint(3, 0)))
+        )
+      }
+    ])
+    fetcher.handlePassiveExtendedMetadata(passiveBytes)
+    expect(cache.getTrackColors('spotify:track:t1')?.accent).toBe('#ff0000')
+
+    fetcher.handlePassiveLyricsData({
+      trackUri: 'spotify:track:t1',
+      status: 200,
+      payload: {
+        lyrics: {
+          syncType: 'LINE_SYNCED',
+          lines: [{ startTimeMs: '500', words: 'Passive' }]
+        }
+      }
+    })
+    expect(cache.getTrackLyrics('spotify:track:t1')?.lines[0].words).toBe('Passive')
+
+    // 404 lyrics records confirmed null
+    fetcher.handlePassiveLyricsData({ trackUri: 'spotify:track:t404', status: 404, payload: null })
+    expect(cache.getTrackLyrics('spotify:track:t404')).toBeNull()
+
+    // Logged out with allowExtraMetadata ON still makes zero requests
+    applicationStore.setState((s) => ({
+      isLoggedIn: false,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+    fetcher.onAllowExtraMetadataChanged(true)
+    await vi.advanceTimersByTimeAsync(500)
+    expect(mockNetFetch).not.toHaveBeenCalled()
+
+    // Logged in with enableWebWidget OFF still makes zero requests
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, enableWebWidget: false, allowExtraMetadata: true }
+    }))
+    fetcher.onAllowExtraMetadataChanged(true)
+    await vi.advanceTimersByTimeAsync(500)
+    expect(mockNetFetch).not.toHaveBeenCalled()
+  })
+
+  it('uses isolated net.fetch options, routes relinked audio on playingUri with exposedUri fallback, suppresses bogus 185 playCount=0 on 404, and handles 401/429 backoff', async () => {
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+    const cache = new ExtendedMetadataCache()
+    const fetcher = new ExtendedMetadataFetcher(cache)
+    fetcher.setUserAgent('TestAgent/1.0')
+    fetcher.setAccessToken('token-A')
+
+    // 1. First request returns 401 -> enters backoff; new distinct token clears backoff immediately
+    mockNetFetch.mockResolvedValueOnce(makeBinaryResponse(new Uint8Array(0), { status: 401 }))
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: 'spotify:track:req1',
+          playingUri: 'spotify:track:play1',
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio', 'stats', 'colors']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: ['spotify:track:req1', 'spotify:track:play1']
+    })
+
+    await vi.advanceTimersByTimeAsync(30)
+    expect(mockNetFetch).toHaveBeenCalledTimes(1)
+    const [url, init] = mockNetFetch.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(EXTENDED_METADATA_ENDPOINT)
+    expect(init.credentials).toBe('omit')
+    expect(init.redirect).toBe('manual')
+
+    // Still backed off with same token
+    await vi.advanceTimersByTimeAsync(500)
+    expect(mockNetFetch).toHaveBeenCalledTimes(1)
+
+    // 2. Fresh token clears 401 backoff immediately -> returns:
+    //    - play1 audio (222) = 404 (so fetcher falls back to req1 for 222)
+    //    - req1 colors (179) = 404 + req1 stats (185) = 200 with bogus playCount=0 (must be suppressed to null!)
+    mockNetFetch
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            { kind: EXT_AUDIO_ATTRIBUTES_V2, entityUri: 'spotify:track:play1', statusCode: 404 },
+            { kind: EXT_VISUAL_IDENTITY_TRAIT, entityUri: 'spotify:track:req1', statusCode: 404 },
+            {
+              kind: EXT_ON_PLATFORM_REPUTATION_TRAIT,
+              entityUri: 'spotify:track:req1',
+              statusCode: 200,
+              value: pbVarint(3, 0) // bogus playCount=0 alongside 179 404
+            }
+          ])
+        )
+      )
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_AUDIO_ATTRIBUTES_V2,
+              entityUri: 'spotify:track:req1',
+              statusCode: 200,
+              value: pbFloat64(1, 124.5)
+            }
+          ])
+        )
+      )
+
+    fetcher.setAccessToken('token-B')
+    await vi.advanceTimersByTimeAsync(100)
+    expect(mockNetFetch).toHaveBeenCalledTimes(3)
+    // Relinked fallback succeeded on req1!
+    expect(cache.getTrackAudio('spotify:track:req1')?.bpm).toBeCloseTo(124.5)
+    // Bogus playCount=0 suppressed to null because 179 returned 404 in the same response!
+    expect(cache.getTrackStats('spotify:track:req1')).toBeNull()
+
+    // 3. 3xx redirect is rejected cleanly without following and enters error backoff
+    mockNetFetch.mockResolvedValueOnce(makeBinaryResponse(new Uint8Array(0), { status: 302 }))
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: 'spotify:track:t2',
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: ['spotify:track:t2']
+    })
+    await vi.advanceTimersByTimeAsync(30)
+    expect(cache.getTrackAudio('spotify:track:t2')).toBeUndefined()
+    // Advance past 2s error backoff so step 4 runs cleanly
+    mockNetFetch.mockResolvedValueOnce(
+      makeBinaryResponse(new Uint8Array(0), { status: 429, headers: { 'retry-after': '5' } })
+    )
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: 'spotify:track:t429',
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: ['spotify:track:t429']
+    })
+    // Wait for step 3's 2s backoff timer to fire the 429 request
+    await vi.advanceTimersByTimeAsync(2_050)
+    const after429Calls = mockNetFetch.mock.calls.length
+    // Within the 5s Retry-After window, NO additional requests are sent
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(mockNetFetch.mock.calls.length).toBe(after429Calls)
+
+    // 5. Local tracks are never fetched; episodes only query 179 (never 222/237/16/10)
+    mockNetFetch.mockResolvedValueOnce(
+      makeBinaryResponse(
+        buildBatchedResponse([
+          {
+            kind: EXT_VISUAL_IDENTITY_TRAIT,
+            entityUri: 'spotify:episode:ep1',
+            statusCode: 200,
+            value: pbMessage(
+              7,
+              pbBytes(4, concatBytes(pbVarint(1, 0), pbVarint(2, 128), pbVarint(3, 255)))
+            )
+          }
+        ])
+      )
+    )
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: 'spotify:local:A:B:C:120',
+          itemType: 'track',
+          isLocal: true,
+          fields: new Set(['colors', 'audio', 'waveform']),
+          priority: 'high'
+        },
+        {
+          exposedUri: 'spotify:episode:ep1',
+          itemType: 'episode',
+          isLocal: false,
+          fields: new Set(['colors', 'audio', 'waveform']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: ['spotify:episode:ep1']
+    })
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(cache.getTrackColors('spotify:episode:ep1')?.accent).toBe('#0080ff')
+    expect(cache.getTrackAudio('spotify:episode:ep1')).toBeUndefined()
+
+    // 6. resetSession({ wipeToken: true }) clears cache and prevents further fetches
+    fetcher.resetSession({ wipeToken: true })
+    expect(cache.getTrackAudio('spotify:track:req1')).toBeUndefined()
+    expect(fetcher.hasAccessToken()).toBe(false)
+    const callsBefore = mockNetFetch.mock.calls.length
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(mockNetFetch.mock.calls.length).toBe(callsBefore)
+  })
+
+  it('handles relinked split catalog (10=404 + 183=200), cross-batch 185 suppression, multi-batch splitting, 304 ETag round-trip, mid-flight abort, >8MB streamed cap, and boot onAuthReady', async () => {
+    // 1. Boot auth race: token + demand arrive while isLoggedIn === null, then isLoggedIn flips true + onAuthReady()
+    applicationStore.setState((s) => ({
+      isLoggedIn: null,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+    const cache = new ExtendedMetadataCache()
+    const fetcher = new ExtendedMetadataFetcher(cache)
+    fetcher.setAccessToken('boot-token')
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: 'spotify:track:reqSplit',
+          playingUri: 'spotify:track:playSplit',
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['catalog']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: ['spotify:track:reqSplit', 'spotify:track:playSplit']
+    })
+    await vi.advanceTimersByTimeAsync(50)
+    expect(mockNetFetch).not.toHaveBeenCalled()
+
+    // Now login completes -> onAuthReady() wakes lane!
+    // Batch 1 returns 10=404 + 183=200 on reqSplit; Batch 2 falls back to fetch 10 on playSplit!
+    mockNetFetch
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            { kind: EXT_TRACK_V4, entityUri: 'spotify:track:reqSplit', statusCode: 404 },
+            {
+              kind: EXT_PUBLISHING_METADATA_TRAIT,
+              entityUri: 'spotify:track:reqSplit',
+              statusCode: 200,
+              etag: 'pub-e1',
+              ttl: 60,
+              value: pbMessage(1, pbMessage(1, pbVarint(1, 2022)))
+            }
+          ])
+        )
+      )
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_TRACK_V4,
+              entityUri: 'spotify:track:playSplit',
+              statusCode: 200,
+              etag: 't4-e1',
+              ttl: 60,
+              value: concatBytes(
+                pbMessage(10, pbString(1, 'isrc'), pbString(2, 'GBSPLIT00001')),
+                pbSint32(8, 65)
+              )
+            }
+          ])
+        )
+      )
+
+    applicationStore.setState({ isLoggedIn: true })
+    fetcher.onAuthReady()
+    await vi.advanceTimersByTimeAsync(100)
+    expect(mockNetFetch).toHaveBeenCalledTimes(2)
+    expect(
+      cache.getTrackCatalogWithFallback('spotify:track:reqSplit', ['spotify:track:playSplit'])
+    ).toMatchObject({
+      releaseDate: '2022',
+      isrc: 'GBSPLIT00001',
+      popularity: 65
+    })
+
+    // 2. Cross-batch 185 bogus playCount=0 suppression (reqSplit already has 10=404 in cache from earlier batch!)
+    mockNetFetch.mockResolvedValueOnce(
+      makeBinaryResponse(
+        buildBatchedResponse([
+          {
+            kind: EXT_ON_PLATFORM_REPUTATION_TRAIT,
+            entityUri: 'spotify:track:reqSplit',
+            statusCode: 200,
+            value: pbVarint(3, 0)
+          }
+        ])
+      )
+    )
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: 'spotify:track:reqSplit',
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['stats']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: ['spotify:track:reqSplit']
+    })
+    await vi.advanceTimersByTimeAsync(50)
+    expect(cache.getTrackStats('spotify:track:reqSplit')).toBeNull()
+
+    // 3. ETag 304 Not Modified round-trip after 60s TTL expires (preserves exact cached value)
+    const before304 = cache.getTrackCatalogWithFallback('spotify:track:reqSplit', [
+      'spotify:track:playSplit'
+    ])
+    mockNetFetch.mockResolvedValueOnce(
+      makeBinaryResponse(
+        buildBatchedResponse([
+          {
+            kind: EXT_TRACK_V4,
+            entityUri: 'spotify:track:playSplit',
+            statusCode: 304,
+            etag: 't4-e2',
+            ttl: 600,
+            value: null
+          }
+        ])
+      )
+    )
+    await vi.advanceTimersByTimeAsync(61_000)
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: 'spotify:track:playSplit',
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['catalog']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: ['spotify:track:playSplit']
+    })
+    await vi.advanceTimersByTimeAsync(50)
+    const sentBody = JSON.parse(String((mockNetFetch.mock.calls.at(-1)?.[1] as RequestInit).body))
+    const t4Query = sentBody.entityRequest[0].query.find(
+      (q: { extensionKind: number }) => q.extensionKind === EXT_TRACK_V4
+    )
+    expect(t4Query.etag).toBe('t4-e1')
+    expect(cache.getKindFreshness('spotify:track:playSplit', EXT_TRACK_V4).etag).toBe('t4-e2')
+    expect(cache.getTrackCatalog('spotify:track:playSplit')?.isrc).toBe(before304?.isrc)
+
+    // 4. Multi-batch splitting: 25 low-priority light + heavy entities -> 2 light batches (20+5) + 5 heavy batches (5x5) = 7 POSTs
+    mockNetFetch.mockClear()
+    mockNetFetch.mockImplementation(async () => makeBinaryResponse(new Uint8Array(0)))
+    fetcher.setDemand({
+      tracks: Array.from({ length: 25 }, (_, i) => ({
+        exposedUri: `spotify:track:batch${i}`,
+        itemType: 'track' as const,
+        isLocal: false,
+        fields: new Set(['audio', 'waveform'] as const),
+        priority: 'low' as const
+      })),
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: []
+    })
+    await vi.advanceTimersByTimeAsync(200)
+    expect(mockNetFetch).toHaveBeenCalledTimes(7)
+    const batchSizes = mockNetFetch.mock.calls.map((c) => {
+      const b = JSON.parse(String((c[1] as RequestInit).body))
+      const hasHeavy = b.entityRequest.some((e: { query: Array<{ extensionKind: number }> }) =>
+        e.query.some((q) => q.extensionKind === EXT_THREEBAND_WAVEFORMS)
+      )
+      return { count: b.entityRequest.length, hasHeavy }
+    })
+    expect(batchSizes.filter((b) => !b.hasHeavy).map((b) => b.count)).toEqual([20, 5])
+    expect(batchSizes.filter((b) => b.hasHeavy).map((b) => b.count)).toEqual([5, 5, 5, 5, 5])
+
+    // 5. Streamed > 8 MB response without content-length cancels reader cleanly without storing
+    mockNetFetch.mockClear()
+    let streamCancelled = false
+    mockNetFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      body: new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(new Uint8Array(2 * 1024 * 1024)) // 2 MiB chunks -> exceeds 8 MiB on 5th chunk
+        },
+        cancel() {
+          streamCancelled = true
+        }
+      })
+    } as unknown as Response)
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: 'spotify:track:hugeStream',
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: ['spotify:track:hugeStream']
+    })
+    await vi.advanceTimersByTimeAsync(50)
+    expect(streamCancelled).toBe(true)
+    expect(cache.getTrackAudio('spotify:track:hugeStream')).toBeUndefined()
+
+    // 6. Mid-flight AbortController abort on allowExtraMetadata -> false
+    mockNetFetch.mockClear()
+    await vi.advanceTimersByTimeAsync(3_000) // clear transient backoff from #5
+    let capturedSignal: AbortSignal | undefined
+    mockNetFetch.mockImplementationOnce(
+      (_url: string, init?: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          capturedSignal = init?.signal ?? undefined
+          capturedSignal?.addEventListener('abort', () => {
+            reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+          })
+        })
+    )
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: 'spotify:track:inFlightAbort',
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: []
+    })
+    await vi.advanceTimersByTimeAsync(30)
+    expect(capturedSignal?.aborted).toBe(false)
+    fetcher.onAllowExtraMetadataChanged(false)
+    expect(capturedSignal?.aborted).toBe(true)
+  })
+
+  it('releases inFlightKeys before scheduleLanes on hadRelinkFallbackNeeded and supports one-shot priority fetch without permanent demand', async () => {
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+    const cache = new ExtendedMetadataCache()
+    const fetcher = new ExtendedMetadataFetcher(cache)
+    fetcher.setAccessToken('token-oneshot')
+
+    // 1. Verify keys are deleted from inFlightKeys BEFORE scheduleLanes() runs when hadRelinkFallbackNeeded is true
+    const observedInFlightAtSchedule: boolean[] = []
+    const internalFetcher = fetcher as unknown as {
+      inFlightKeys: Set<string>
+      scheduleLanes: () => void
+    }
+    const origSchedule = internalFetcher.scheduleLanes.bind(fetcher)
+    vi.spyOn(internalFetcher, 'scheduleLanes').mockImplementation(() => {
+      observedInFlightAtSchedule.push(
+        internalFetcher.inFlightKeys.has(`spotify:track:evicted304|${EXT_AUDIO_ATTRIBUTES_V2}`)
+      )
+      origSchedule()
+    })
+
+    // Return 304 for a key not in cache -> refreshNotModified returns false -> hadRelinkFallbackNeeded = true
+    mockNetFetch
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_AUDIO_ATTRIBUTES_V2,
+              entityUri: 'spotify:track:evicted304',
+              statusCode: 304,
+              etag: 'stale',
+              ttl: 600,
+              value: null
+            }
+          ])
+        )
+      )
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_AUDIO_ATTRIBUTES_V2,
+              entityUri: 'spotify:track:evicted304',
+              statusCode: 200,
+              etag: 'fresh',
+              ttl: 600,
+              value: pbFloat64(1, 126)
+            }
+          ])
+        )
+      )
+
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: 'spotify:track:evicted304',
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: []
+    })
+
+    await vi.advanceTimersByTimeAsync(100)
+    // When scheduleLanes was called from executeBatch (after the 304), the key was ALREADY removed from inFlightKeys!
+    expect(observedInFlightAtSchedule.every((v) => v === false)).toBe(true)
+    expect(cache.getTrackAudio('spotify:track:evicted304')?.bpm).toBeCloseTo(126)
+
+    // 2. One-shot demand fetch (with empty permanent demand) deduplicates concurrent callers,
+    //    handles relink fallback (playingUri 404 -> exposedUri 200), and leaves NO permanent demand behind.
+    fetcher.setDemand({ tracks: [], albums: [], artists: [], context: null, pinnedUris: [] })
+    mockNetFetch.mockClear()
+
+    let resolveRound1!: (res: Response) => void
+    mockNetFetch
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveRound1 = resolve
+          })
+      )
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_AUDIO_ATTRIBUTES_V2,
+              entityUri: 'spotify:track:reqOneShot',
+              statusCode: 200,
+              etag: 'os-2',
+              ttl: 600,
+              value: pbFloat64(1, 132)
+            }
+          ])
+        )
+      )
+
+    const oneShotDemand = {
+      tracks: [
+        {
+          exposedUri: 'spotify:track:reqOneShot',
+          playingUri: 'spotify:track:playOneShot',
+          itemType: 'track' as const,
+          isLocal: false,
+          fields: new Set(['audio'] as const),
+          priority: 'high' as const
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: []
+    }
+
+    expect(fetcher.hasUnsatisfiedDemand(oneShotDemand)).toBe(true)
+    const p1 = fetcher.fetchOneShotDemand(oneShotDemand)
+    const p2 = fetcher.fetchOneShotDemand(oneShotDemand)
+    // Concurrent one-shot calls deduplicate on in-flight key: only 1 POST sent for round 1
+    expect(mockNetFetch).toHaveBeenCalledTimes(1)
+
+    resolveRound1(
+      makeBinaryResponse(
+        buildBatchedResponse([
+          {
+            kind: EXT_AUDIO_ATTRIBUTES_V2,
+            entityUri: 'spotify:track:playOneShot',
+            statusCode: 404
+          }
+        ])
+      )
+    )
+    await Promise.all([p1, p2])
+    expect(mockNetFetch).toHaveBeenCalledTimes(2)
+    expect(cache.getTrackAudio('spotify:track:reqOneShot')?.bpm).toBeCloseTo(132)
+    expect(fetcher.hasUnsatisfiedDemand(oneShotDemand)).toBe(false)
+
+    // Clearing cache and advancing timers triggers ZERO fetches because no permanent demand was left behind!
+    cache.clearAll()
+    mockNetFetch.mockClear()
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(mockNetFetch).not.toHaveBeenCalled()
+
+    // 3. Stale-generation aborted batch finally must NOT delete a newer generation's inFlightKeys entry
+    mockNetFetch.mockClear()
+    let rejectGen1!: (err: Error) => void
+    let resolveGen2!: (res: Response) => void
+    mockNetFetch
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((_resolve, reject) => {
+            rejectGen1 = reject
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveGen2 = resolve
+          })
+      )
+
+    const genDemand = {
+      tracks: [
+        {
+          exposedUri: 'spotify:track:genRace',
+          itemType: 'track' as const,
+          isLocal: false,
+          fields: new Set(['audio'] as const),
+          priority: 'high' as const
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: []
+    }
+
+    const gen1Promise = fetcher.fetchOneShotDemand(genDemand)
+    expect(mockNetFetch).toHaveBeenCalledTimes(1)
+
+    // Toggle OFF -> ON increments sessionGeneration and clears gen1's inFlightKeys
+    fetcher.onAllowExtraMetadataChanged(false)
+    fetcher.onAllowExtraMetadataChanged(true)
+
+    // Start gen2 for the exact same key before gen1's promise settles
+    const gen2Promise = fetcher.fetchOneShotDemand(genDemand)
+    expect(mockNetFetch).toHaveBeenCalledTimes(2)
+
+    // Now settle gen1 (stale AbortError) -> must NOT clear gen2's inFlightKeys entry!
+    rejectGen1(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+    await gen1Promise
+
+    // Concurrent caller during gen2 must still deduplicate on gen2 (NO 3rd POST!)
+    const gen2Dup = fetcher.fetchOneShotDemand(genDemand)
+    expect(mockNetFetch).toHaveBeenCalledTimes(2)
+
+    resolveGen2(
+      makeBinaryResponse(
+        buildBatchedResponse([
+          {
+            kind: EXT_AUDIO_ATTRIBUTES_V2,
+            entityUri: 'spotify:track:genRace',
+            statusCode: 200,
+            etag: 'g2',
+            ttl: 600,
+            value: pbFloat64(1, 140)
+          }
+        ])
+      )
+    )
+    await Promise.all([gen2Promise, gen2Dup])
+    expect(cache.getTrackAudio('spotify:track:genRace')?.bpm).toBeCloseTo(140)
+  })
+})

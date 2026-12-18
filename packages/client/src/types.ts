@@ -1,4 +1,4 @@
-export const SPOTILOCAL_SCHEMA_VERSION = 2 as const
+export const SPOTILOCAL_SCHEMA_VERSION = 3 as const
 export const SPOTILOCAL_DEFAULT_PORT = 24872
 
 export type SpotilocalImageSize = 'small' | 'medium' | 'large'
@@ -10,6 +10,11 @@ export type SpotilocalImages = {
 }
 
 export type SpotilocalArtist = {
+  uri: string | null
+  name: string
+}
+
+export type SpotilocalAuthor = {
   uri: string | null
   name: string
 }
@@ -30,27 +35,30 @@ export type SpotilocalShow = {
 export type SpotilocalAudiobook = {
   uri: string | null
   name: string
-  authors: string[]
+  authors: SpotilocalAuthor[]
   images: SpotilocalImages | null
 }
+
+export type SpotilocalShuffleMode = 'off' | 'on' | 'smart'
+export type SpotilocalRepeatMode = 'off' | 'track' | 'context'
+export type SpotilocalPlaybackSource = 'context' | 'queue' | 'autoplay' | 'unknown'
 
 export type SpotilocalTrack = {
   type: 'track'
   uri: string
   name: string
+  durationMs: number | null
   isLocal: boolean
   isExplicit: boolean | null
   /**
-   * Looping Canvas video URL (`.mp4`), or `null` if unavailable.
-   *
-   * @remarks Best-effort: derived from Spotify Web Player internals and may
-   * return `null` if Spotify changes or restricts this data.
+   * Passive session Canvas `.mp4` URL, or `null`.
+   * For opt-in Canvas + poster metadata, use `?meta=canvas` (`getCanvasUrl(state, item)`).
    */
   canvas: string | null
   /**
    * Track-specific artwork only (null if Spotify did not supply track-level art).
-   * Does not auto-fallback to `album.images`; use `getArtworkUrl(current, size)`
-   * or `current.images ?? current.album.images` for display fallback.
+   * Does not auto-fallback to `album.images`; use `getArtworkUrl(item, size)`
+   * or `item.images ?? item.album.images` for display fallback.
    */
   images: SpotilocalImages | null
   album: SpotilocalAlbum
@@ -61,6 +69,7 @@ export type SpotilocalEpisode = {
   type: 'episode'
   uri: string
   name: string
+  durationMs: number | null
   isExplicit: boolean | null
   images: SpotilocalImages | null
   show: SpotilocalShow
@@ -70,16 +79,10 @@ export type SpotilocalChapter = {
   type: 'chapter'
   uri: string
   name: string
+  durationMs: number | null
   isExplicit: boolean | null
   images: SpotilocalImages | null
   audiobook: SpotilocalAudiobook
-}
-
-export type SpotilocalAd = {
-  type: 'ad'
-  uri: string
-  name: string | null
-  images: SpotilocalImages | null
 }
 
 export type SpotilocalUnknownItem = {
@@ -87,19 +90,27 @@ export type SpotilocalUnknownItem = {
   uri: string
   name: string | null
   subtitle: string | null
+  durationMs: number | null
   images: SpotilocalImages | null
 }
 
-export type SpotilocalCurrent =
-  SpotilocalTrack | SpotilocalEpisode | SpotilocalChapter | SpotilocalAd | SpotilocalUnknownItem
+export type SpotilocalPlayableItem =
+  SpotilocalTrack | SpotilocalEpisode | SpotilocalChapter | SpotilocalUnknownItem
 
-export type SpotilocalQueueItemType = 'track' | 'episode' | 'chapter' | 'unknown'
+export type SpotilocalQueueItemType = SpotilocalPlayableItem['type']
+
+export type SpotilocalQueuedItem = SpotilocalPlayableItem & {
+  /** Unique queue instance identifier bridging `queue` -> `current` -> `transition` -> `previous`. */
+  uid: string | null
+  /** Playback origin (`'queue'`, `'context'`, `'autoplay'`, or `'unknown'`). */
+  source: SpotilocalPlaybackSource
+}
 
 export type SpotilocalQueueTransition = {
   kind: SpotilocalTransitionKind
   /**
    * Position in the preceding track (ms) where the transition starts, or `null`
-   * when the preceding track's duration is not yet known (e.g. inferred crossfade further down the queue).
+   * when the preceding track's duration is not yet known.
    */
   startsAtMs: number | null
   /** Total wall-clock overlap duration in ms (e.g. 15000 for Mix, 5000 for Crossfade). */
@@ -108,28 +119,7 @@ export type SpotilocalQueueTransition = {
   handoffMs: number
 }
 
-export type SpotilocalHistoryItem = {
-  type: SpotilocalQueueItemType
-  uri: string
-  name: string | null
-  isLocal: boolean
-  isExplicit: boolean | null
-  /**
-   * Looping Canvas video URL (`.mp4`) if already captured this session, or `null`.
-   *
-   * @remarks Best-effort: populated passively from session data and may be `null`.
-   */
-  canvas: string | null
-  /**
-   * Item-specific artwork only (null if artwork lives on `album.images`).
-   * Use `getArtworkUrl(item, size)` for automatic item -> album fallback.
-   */
-  images: SpotilocalImages | null
-  album: SpotilocalAlbum | null
-  artists: SpotilocalArtist[]
-}
-
-export type SpotilocalQueueItem = SpotilocalHistoryItem & {
+export type SpotilocalQueueItem = SpotilocalQueuedItem & {
   /**
    * Transition from the immediately preceding item (`current` for `queue[0]`,
    * `queue[i - 1]` for `queue[i]`) into this queued item, or `null` if none.
@@ -138,6 +128,27 @@ export type SpotilocalQueueItem = SpotilocalHistoryItem & {
    * if Spotify changes or omits transition metadata.
    */
   transitionIn: SpotilocalQueueTransition | null
+}
+
+export type SpotilocalCurrentPlayable = SpotilocalQueuedItem & {
+  /** Unique identifier for this distinct play event (constant across pause/seek; changes on replay). */
+  playbackId: string | null
+}
+
+export type SpotilocalAd = {
+  type: 'ad'
+  uri: string
+  name: string | null
+  images: SpotilocalImages | null
+  playbackId: string | null
+  uid: string | null
+}
+
+export type SpotilocalCurrent = SpotilocalCurrentPlayable | SpotilocalAd
+
+export type SpotilocalHistoryItem = SpotilocalCurrentPlayable & {
+  /** Epoch timestamp (ms) when this play started. */
+  playedAt: number
 }
 
 export type SpotilocalCurvePoint = {
@@ -216,10 +227,16 @@ export type SpotilocalUpcomingTransition = {
   durationMs: number
   /** Elapsed ms into the overlap at which musical dominance hands off from `from` to `to`. */
   handoffMs: number
+  /** Fade-out audio span on `from` in ms, or `null` if unavailable. */
+  fromFadeDurationMs?: number | null
+  /** Entry cue position in `to` (ms) where `to` starts playing, or `null` if unavailable. */
+  toStartMs?: number | null
+  /** Fade-in audio span on `to` in ms, or `null` if unavailable. */
+  toFadeDurationMs?: number | null
   /** Current item that will fade out (Track A). */
-  from: SpotilocalCurrent
+  from: SpotilocalCurrentPlayable
   /** Upcoming item that will fade in (Track B, from `queue[0]`). */
-  to: SpotilocalHistoryItem
+  to: SpotilocalQueuedItem
   /**
    * Flattened normalized `[0..1]` Mix curves grouped by channel (`volume`, `eqLow`, `eqMid`,
    * `eqHigh`, `filter`, `filterResonance`, `noise`), or `null` when unavailable or when the
@@ -249,9 +266,9 @@ export type SpotilocalActiveTransition = {
   /** Elapsed ms at which musical dominance hands off from `from` to `to`. */
   handoffMs: number
   /** Outgoing item (Track A) — stays constant for the entire overlap. */
-  from: SpotilocalCurrent
+  from: SpotilocalCurrentPlayable
   /** Incoming item (Track B) — stays constant and receives `canvas` live when ready. */
-  to: SpotilocalCurrent
+  to: SpotilocalCurrentPlayable
   /** Live playback timing anchor for `from` (Track A), anchored to `state.lastUpdatedAt`. */
   fromTiming: SpotilocalDeckTiming
   /** Live playback timing anchor for `to` (Track B), anchored to `state.lastUpdatedAt`. */
@@ -277,11 +294,29 @@ export type SpotilocalActiveTransition = {
 
 export type SpotilocalTransition = SpotilocalUpcomingTransition | SpotilocalActiveTransition
 
-export type SpotilocalRepeatMode = 'off' | 'track' | 'context'
+export type SpotilocalContextType =
+  | 'playlist'
+  | 'album'
+  | 'artist'
+  | 'show'
+  | 'audiobook'
+  | 'liked_songs'
+  | 'your_episodes'
+  | 'local_files'
+  | 'dj'
+  | 'station'
+  | 'search'
+  | 'genre'
+  | 'collection'
+  | 'track'
+  | 'episode'
+  | 'unknown'
 
 export type SpotilocalContext = {
+  type: SpotilocalContextType
   uri: string
   name: string | null
+  isAutoplay: boolean
 }
 
 export type SpotilocalDevice = {
@@ -294,13 +329,228 @@ export type SpotilocalDevice = {
   supportsVolume: boolean
 }
 
+// --- Extended metadata (`state.meta`) ---
+
+export type SpotilocalMetaField =
+  | 'colors'
+  | 'widescreen'
+  | 'canvas'
+  | 'audio'
+  | 'stats'
+  | 'genres'
+  | 'catalog'
+  | 'waveform'
+  | 'beats'
+  | 'vocals'
+  | 'lyrics'
+  | 'album'
+  | 'artist'
+  | 'context'
+
+export type SpotilocalMetaScope = 'current' | 'next' | 'queue' | 'all'
+
+export type SpotilocalMetaFieldSpec =
+  SpotilocalMetaField | `${SpotilocalMetaField}:${SpotilocalMetaScope}`
+
+export type SpotilocalContrastSet = {
+  background: string
+  backgroundTinted: string
+  text: string
+  textSubdued: string
+  textAccent: string
+}
+
+export type SpotilocalColorSet = {
+  /** Base accent text color (`#rrggbb` or `#rrggbbaa`), or `null`. */
+  accent: string | null
+  minContrast: SpotilocalContrastSet | null
+  highContrast: SpotilocalContrastSet | null
+  higherContrast: SpotilocalContrastSet | null
+}
+
+export type SpotilocalVisualAsset = {
+  images: SpotilocalImages
+  colors: SpotilocalColorSet | null
+}
+
+export type SpotilocalCanvasType = 'video' | 'video_looping' | 'video_looping_random'
+
+export type SpotilocalCanvasArtist = {
+  uri: string | null
+  name: string | null
+  avatar: string | null
+}
+
+export type SpotilocalCanvasMeta = {
+  url: string
+  poster: string | null
+  type: SpotilocalCanvasType
+  artist: SpotilocalCanvasArtist | null
+  uploadedBy: string | null
+}
+
+export type SpotilocalTrackAudioMeta = {
+  /** Raw floating-point BPM, or `null` if unavailable. */
+  bpm: number | null
+  key: string | null
+  mode: 'major' | 'minor' | null
+  keyLabel: string | null
+  camelot: string | null
+  camelotColor: string | null
+}
+
+export type SpotilocalTrackStatsMeta = {
+  playCount: number | null
+}
+
+export type SpotilocalTrackGenre = {
+  id: string
+  name: string
+  weight: number
+  uri: string | null
+}
+
+export type SpotilocalReleaseDatePrecision = 'year' | 'month' | 'day'
+
+export type SpotilocalTrackCatalogMeta = {
+  isrc: string | null
+  label: string | null
+  releaseDate: string | null
+  releaseDatePrecision: SpotilocalReleaseDatePrecision | null
+  popularity: number | null
+  discNumber: number | null
+  trackNumber: number | null
+  durationMs: number | null
+  languages: string[]
+  canonicalUri: string | null
+}
+
+export type SpotilocalWaveform = {
+  sampleRate: number
+  sampleWindowSizeMs: number
+  sampleCount: number
+  durationMs: number
+  peaks: Uint8Array
+  lows: Uint8Array
+  mids: Uint8Array
+  highs: Uint8Array
+}
+
+export type SpotilocalBeats = {
+  beatsPerBar: number
+  count: number
+  timesMs: Float32Array
+  beatInBar: Uint8Array
+  barIndices: Uint16Array
+}
+
+export type SpotilocalVocals = {
+  sampleRate: number
+  sampleWindowSizeMs: number
+  sampleCount: number
+  durationMs: number
+  /** Maximum raw activity value in `activity` (`0..100`). */
+  peak: number
+  /** Raw vocal activity samples (`0..100`). Use `sampleVocalsAt(vocals, ms)` for normalized `0..1`. */
+  activity: Uint8Array
+}
+
+export type SpotilocalLyricLine = {
+  startTimeMs: number | null
+  words: string
+}
+
+export type SpotilocalLyrics = {
+  syncType: 'line' | 'unsynced'
+  language: string | null
+  isRtl: boolean
+  provider: string | null
+  isCapped: boolean
+  lines: SpotilocalLyricLine[]
+}
+
+export interface SpotilocalTrackMeta {
+  colors?: SpotilocalColorSet | null
+  widescreen?: SpotilocalVisualAsset | null
+  canvas?: SpotilocalCanvasMeta | null
+  audio?: SpotilocalTrackAudioMeta | null
+  stats?: SpotilocalTrackStatsMeta | null
+  genres?: SpotilocalTrackGenre[] | null
+  catalog?: SpotilocalTrackCatalogMeta | null
+  waveform?: SpotilocalWaveform | null
+  beats?: SpotilocalBeats | null
+  vocals?: SpotilocalVocals | null
+  lyrics?: SpotilocalLyrics | null
+}
+
+export interface SpotilocalAlbumMeta {
+  releaseType: string | null
+  releaseDate: string | null
+  releaseDatePrecision: SpotilocalReleaseDatePrecision | null
+  label: string | null
+  upc: string | null
+  copyrights: string[]
+  trackCount: number | null
+  totalDurationMs: number | null
+}
+
+export interface SpotilocalArtistMeta {
+  name: string | null
+  description: string | null
+  images: SpotilocalImages | null
+  banner: SpotilocalVisualAsset | null
+  colors: SpotilocalColorSet | null
+  followers: number | null
+  monthlyListeners: number | null
+  isVerified: boolean
+  aiPersona: 'confirmed' | 'likely' | null
+}
+
+export interface SpotilocalContextMeta {
+  type: string | null
+  name: string | null
+  description: string | null
+  owner: { name: string; uri: string | null } | null
+  contributors: Array<{ name: string; uri: string | null }>
+  images: SpotilocalImages | null
+  banner: SpotilocalVisualAsset | null
+  colors: SpotilocalColorSet | null
+  followers: number | null
+  trackCount: number | null
+  format: string | null
+  isMixed: boolean | null
+}
+
+export interface SpotilocalMeta {
+  tracks: Record<string, SpotilocalTrackMeta>
+  albums: Record<string, SpotilocalAlbumMeta | null>
+  artists: Record<string, SpotilocalArtistMeta | null>
+  contexts: Record<string, SpotilocalContextMeta | null>
+}
+
+export type SpotilocalMetaPatch = {
+  tracks?: Record<string, Partial<SpotilocalTrackMeta>>
+  albums?: Record<string, SpotilocalAlbumMeta | null>
+  artists?: Record<string, SpotilocalArtistMeta | null>
+  contexts?: Record<string, SpotilocalContextMeta | null>
+  remove?: {
+    tracks?: Record<string, true | ReadonlyArray<keyof SpotilocalTrackMeta>>
+    albums?: string[]
+    artists?: string[]
+    contexts?: string[]
+  }
+}
+
 export interface SpotilocalState {
   schemaVersion: typeof SPOTILOCAL_SCHEMA_VERSION
   isPlaying: boolean
-  isShuffling: boolean
+  /** True while Spotify is auditioning a Mix Editor transition preview. */
+  isTransitionPreview: boolean
+  shuffleMode: SpotilocalShuffleMode
   repeatMode: SpotilocalRepeatMode
   positionMs: number
   durationMs: number
+  /** Playback rate (guaranteed `0` whenever `isPlaying === false`). */
   playbackSpeed: number
   lastUpdatedAt: number | null
   /**
@@ -327,6 +577,13 @@ export interface SpotilocalState {
   queue: SpotilocalQueueItem[]
   /** Recently played items recorded by Spotilocal, most-recent-first (`previous[0]` = last item). */
   previous: SpotilocalHistoryItem[]
+  /** Omitted when client does not opt into `?meta=`; always `{ tracks, albums, artists, contexts }` when opted in. */
+  meta?: SpotilocalMeta
+}
+
+export type SpotilocalStatePatch = Partial<Omit<SpotilocalState, 'meta'>> & {
+  meta?: SpotilocalMeta
+  metaPatch?: SpotilocalMetaPatch
 }
 
 export type SpotilocalStateMessage = {
@@ -336,10 +593,15 @@ export type SpotilocalStateMessage = {
 
 export type SpotilocalPatchMessage = {
   command: 'patch'
-  value: Partial<SpotilocalState>
+  value: SpotilocalStatePatch
 }
 
 export type SpotilocalServerMessage = SpotilocalStateMessage | SpotilocalPatchMessage
+
+export type SpotilocalHealthCapabilities = {
+  extraMetadata: boolean
+  passiveLyrics: boolean
+}
 
 export type SpotilocalHealthResponse = {
   ok: true
@@ -347,4 +609,5 @@ export type SpotilocalHealthResponse = {
   schemaVersion: typeof SPOTILOCAL_SCHEMA_VERSION
   isLoggedIn: boolean | null
   isPlaying: boolean
+  capabilities: SpotilocalHealthCapabilities
 }

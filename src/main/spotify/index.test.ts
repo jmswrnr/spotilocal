@@ -11,12 +11,33 @@ beforeEach(() => {
 })
 
 describe('Initializes files', () => {
-  spotiTest('Writes blank data on load', async ({ expectBlankTextFilesWrites }) => {
+  spotiTest('Writes no files on load under default off settings', async () => {
     const initFiles = await import('./index').then((module) => module.initFiles)
     initFiles()
-    await vi.waitFor(expectBlankTextFilesWrites)
-    expect(fs.writeFile).toBeCalledTimes(5)
+    await vi.waitFor(() => {
+      expect(fs.unlink).toBeCalledWith(path.join('/mocked-output/dir/Output/', 'Spotilocal.txt'))
+    })
+    expect(fs.writeFile).not.toBeCalled()
   })
+
+  spotiTest(
+    'Writes blank data on load when text and medium image are enabled',
+    async ({ expectBlankTextFilesWrites }) => {
+      const initFiles = await import('./index').then((module) => module.initFiles)
+      const { applicationStore } = await import('../state')
+      applicationStore.setState({
+        userSettings: {
+          ...DEFAULT_USER_SETTINGS,
+          saveTextFiles: true,
+          saveMediumImage: true
+        }
+      })
+      vi.clearAllMocks()
+      initFiles()
+      await vi.waitFor(expectBlankTextFilesWrites)
+      expect(fs.writeFile).toBeCalledTimes(5)
+    }
+  )
 
   spotiTest('Deletes legacy image', async () => {
     const initFiles = await import('./index').then((module) => module.initFiles)

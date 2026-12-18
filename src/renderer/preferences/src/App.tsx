@@ -9,6 +9,7 @@ const SAMPLE_PREVIEW_TRACK: SpotilocalCurrent = {
   type: 'track',
   uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT',
   name: 'Never Gonna Give You Up',
+  durationMs: 213_000,
   isLocal: false,
   isExplicit: false,
   canvas: null,
@@ -18,7 +19,10 @@ const SAMPLE_PREVIEW_TRACK: SpotilocalCurrent = {
     name: 'Whenever You Need Somebody',
     images: null
   },
-  artists: [{ uri: 'spotify:artist:0gxyHStUsqpMadRV0Di1Qt', name: 'Rick Astley' }]
+  artists: [{ uri: 'spotify:artist:0gxyHStUsqpMadRV0Di1Qt', name: 'Rick Astley' }],
+  uid: null,
+  source: 'context',
+  playbackId: null
 }
 
 const Icon = ({ children }: { children: ReactNode }) => (
@@ -449,6 +453,7 @@ export const App = () => {
     enableWebWidget,
     webWidgetPort,
     webWidgetPortError,
+    allowExtraMetadata,
     enableHistory,
     runOnStartup,
     receiveBetaUpdates,
@@ -474,6 +479,7 @@ export const App = () => {
       enableWebWidget: state?.userSettings.enableWebWidget,
       webWidgetPort: state?.userSettings.webWidgetPort,
       webWidgetPortError: state?.webWidgetPortError,
+      allowExtraMetadata: state?.userSettings.allowExtraMetadata,
       enableHistory: state?.userSettings.enableHistory,
       runOnStartup: state?.userSettings.runOnStartup,
       receiveBetaUpdates: state?.userSettings.receiveBetaUpdates,
@@ -1023,6 +1029,16 @@ export const App = () => {
                   >
                     Copy widget URL
                   </CopyButton>
+                  <ToggleRow
+                    label="Allow fetching extra metadata"
+                    title="Sends additional on-demand metadata requests using your Spotify session for connected local apps (use at your own risk)"
+                    checked={allowExtraMetadata}
+                    onToggle={() =>
+                      window.electron.ipcRenderer.send('set-user-settings', {
+                        allowExtraMetadata: !allowExtraMetadata
+                      })
+                    }
+                  />
                 </>
               ) : null}
             </section>

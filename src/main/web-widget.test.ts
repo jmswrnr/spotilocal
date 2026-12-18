@@ -2,12 +2,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { EventEmitter } from 'node:events'
 import http from 'node:http'
 import { AddressInfo } from 'node:net'
+import { Duplex } from 'node:stream'
 import { WebSocket } from 'ws'
+
+const mockNetFetch = vi.fn()
 
 vi.mock('electron', () => ({
   app: {
     isPackaged: false,
     getPath: vi.fn().mockReturnValue('/mocked-output/dir/')
+  },
+  net: {
+    fetch: (...args: unknown[]) => mockNetFetch(...args)
   }
 }))
 
@@ -157,13 +163,17 @@ describe('web-widget HTTP & WebSocket server', () => {
     const app = getWebWidgetApp()
     const wss = getWebWidgetWss()
 
-    // /health returns schemaVersion 2 and security headers (no X-Powered-By)
+    // /health returns schemaVersion 3, capabilities, and security headers (no X-Powered-By)
     const health = await invokeExpress(app, '/health')
     expect(health.status).toBe(200)
     expect(health.headers['x-powered-by']).toBeUndefined()
     expect(health.headers['x-content-type-options']).toBe('nosniff')
     expect(health.headers['cache-control']).toBe('no-store')
-    expect(JSON.parse(health.body)).toMatchObject({ ok: true, schemaVersion: 2 })
+    expect(JSON.parse(health.body)).toMatchObject({
+      ok: true,
+      schemaVersion: 3,
+      capabilities: { extraMetadata: false, passiveLyrics: true }
+    })
 
     // DNS rebinding Host header is rejected with 403
     const rebind = await invokeExpress(app, '/api/state', { host: 'attacker.example:24872' })
@@ -316,12 +326,17 @@ describe('web-widget HTTP & WebSocket server', () => {
           type: 'track',
           uri: 'spotify:track:old',
           name: 'Old Track',
+          durationMs: 180_000,
           isLocal: false,
           isExplicit: null,
           canvas: null,
           images: null,
-          album: null,
-          artists: []
+          album: { uri: null, name: '', images: null },
+          artists: [],
+          uid: null,
+          source: 'context',
+          playbackId: 'pb-old',
+          playedAt: 1000
         }
       ]
     })
@@ -346,12 +361,15 @@ describe('web-widget HTTP & WebSocket server', () => {
       type: 'track' as const,
       uri: `spotify:track:q${i}`,
       name: `Queue ${i}`,
+      durationMs: 180_000,
       isLocal: false,
       isExplicit: null,
       canvas: null,
       images: null,
-      album: null,
+      album: { uri: null, name: '', images: null },
       artists: [],
+      uid: `u-q${i}`,
+      source: 'context' as const,
       transitionIn: {
         kind: 'mix' as const,
         startsAtMs: 180_000,
@@ -363,25 +381,40 @@ describe('web-widget HTTP & WebSocket server', () => {
       type: 'track' as const,
       uri: `spotify:track:p${i}`,
       name: `Prev ${i}`,
+      durationMs: 180_000,
       isLocal: false,
       isExplicit: null,
       canvas: null,
       images: null,
-      album: null,
-      artists: []
+      album: { uri: null, name: '', images: null },
+      artists: [],
+      uid: `u-p${i}`,
+      source: 'context' as const,
+      playbackId: `pb-p${i}`,
+      playedAt: 1000 + i
     })
     const trackA = {
       type: 'track' as const,
       uri: 'spotify:track:a',
       name: 'Track A',
+      durationMs: 195_000,
       isLocal: false,
       isExplicit: null,
       canvas: null,
       images: null,
       album: { uri: null, name: 'Album A', images: null },
-      artists: []
+      artists: [],
+      uid: 'u-a',
+      source: 'context' as const,
+      playbackId: 'pb-a'
     }
-    const trackB = { ...trackA, uri: 'spotify:track:b', name: 'Track B' }
+    const trackB = {
+      ...trackA,
+      uri: 'spotify:track:b',
+      name: 'Track B',
+      uid: 'u-b',
+      playbackId: 'pb-b'
+    }
     const transitionWithCurves = {
       status: 'active' as const,
       kind: 'mix' as const,
@@ -767,5 +800,841 @@ describe('web-widget HTTP & WebSocket server', () => {
       isExplicit: true,
       album: { uri: 'spotify:album:ws-a2' }
     })
+  })
+
+  it('projects ?meta= & ?waveformBins=, emits lossless metaPatch with remove on live allowExtraMetadata OFF, caps ?patches=false timelines and unbinned tracks, and applies 4 MiB slow-consumer cap for timeline sockets', async () => {
+    const { applicationStore } = await import('./state')
+    const { getWebWidgetApp, getWebWidgetWss } = await import('./web-widget')
+    const { extendedMetadataCache, EXT_AUDIO_ATTRIBUTES_V2, EXT_VISUAL_IDENTITY_TRAIT } =
+      await import('./spotify/extended-metadata')
+
+    const app = getWebWidgetApp()
+    const wss = getWebWidgetWss()
+
+    const makeTrack = (i: number) => ({
+      type: 'track' as const,
+      uri: `spotify:track:m${i}`,
+      name: `Track ${i}`,
+      durationMs: 180_000,
+      uid: `uid-${i}`,
+      source: 'context' as const,
+      playbackId: `pb-${i}`,
+      isLocal: false,
+      isExplicit: false,
+      canvas: null,
+      images: null,
+      album: { uri: `spotify:album:a${i}`, name: `Album ${i}`, images: null },
+      artists: [{ uri: `spotify:artist:ar${i}`, name: `Artist ${i}` }]
+    })
+
+    const makeWaveform = (val: number) => ({
+      sampleRate: 44100,
+      sampleWindowSizeMs: 20,
+      sampleCount: 100,
+      durationMs: 2000,
+      peaks: new Uint8Array(100).fill(val),
+      lows: new Uint8Array(100).fill(val),
+      mids: new Uint8Array(100).fill(val),
+      highs: new Uint8Array(100).fill(val)
+    })
+
+    // Seed passive colors + passive lyrics on m0 (must work even with allowExtraMetadata OFF!)
+    // Seed active audio + active waveform on m0..m6 (7 tracks total to test <=5 unbinned cap!)
+    const passiveColors = {
+      accent: '#1db954',
+      minContrast: null,
+      highContrast: null,
+      higherContrast: null
+    }
+    extendedMetadataCache.setLightKind(
+      'spotify:track:m0',
+      EXT_VISUAL_IDENTITY_TRAIT,
+      {
+        square: null,
+        widescreen: null,
+        wideBanner: null,
+        curatedColors: passiveColors,
+        colors: passiveColors,
+        images: null
+      },
+      { etag: 'p', cacheTtlInSeconds: 600, source: 'passive' }
+    )
+    extendedMetadataCache.setPassiveLyrics('spotify:track:m0', {
+      syncType: 'line',
+      language: 'en',
+      isRtl: false,
+      provider: 'Musixmatch',
+      isCapped: false,
+      lines: [{ startTimeMs: 1000, words: 'Line 1' }]
+    })
+    for (let i = 0; i <= 6; i++) {
+      extendedMetadataCache.setLightKind(
+        `spotify:track:m${i}`,
+        EXT_AUDIO_ATTRIBUTES_V2,
+        {
+          bpm: 120 + i,
+          key: 'C',
+          mode: 'major',
+          keyLabel: 'C Major',
+          camelot: '8B',
+          camelotColor: null
+        },
+        { etag: `a${i}`, cacheTtlInSeconds: 600, source: 'active' }
+      )
+      extendedMetadataCache.setWaveform(`spotify:track:m${i}`, makeWaveform(100 + i), {
+        etag: `w${i}`,
+        cacheTtlInSeconds: 600,
+        source: 'active'
+      })
+    }
+
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      isStateHealthy: true,
+      isPlaying: true,
+      current: makeTrack(0),
+      queue: [1, 2, 3, 4, 5, 6].map((i) => ({ ...makeTrack(i), transitionIn: null })),
+      userSettings: { ...s.userSettings, allowExtraMetadata: true }
+    }))
+
+    // /health reflects capabilities.extraMetadata dynamically
+    expect(JSON.parse((await invokeExpress(app, '/health')).body).capabilities).toEqual({
+      extraMetadata: true,
+      passiveLyrics: true
+    })
+
+    // 1. Default HTTP /api/state omits `meta` completely
+    const plainHttp = JSON.parse((await invokeExpress(app, '/api/state')).body)
+    expect('meta' in plainHttp).toBe(false)
+
+    // 2. HTTP /api/state with ?meta=colors,audio,waveform,lyrics&waveformBins=10 bins waveform to 10 bins
+    const binnedHttp = JSON.parse(
+      (await invokeExpress(app, '/api/state?meta=colors,audio,waveform,lyrics&waveformBins=10'))
+        .body
+    )
+    expect(binnedHttp.meta.tracks['spotify:track:m0'].colors.accent).toBe('#1db954')
+    expect(binnedHttp.meta.tracks['spotify:track:m0'].audio.bpm).toBe(120)
+    expect(binnedHttp.meta.tracks['spotify:track:m0'].lyrics.lines[0].words).toBe('Line 1')
+    expect(binnedHttp.meta.tracks['spotify:track:m0'].waveform.sampleCount).toBe(10)
+
+    // 3. WS clients:
+    //    - wsMeta: ?meta=colors,audio,waveform:queue,lyrics&queue=6 (unbinned full-res waveform capped to <=5 tracks!)
+    //    - wsFullPatchesFalse: ?patches=false&meta=waveform:queue&queue=6 (capped to 'next' -> only m0 & m1!)
+    //    - wsTimelineSlow: bufferedAmount=2_000_000 (allowed because timeline cap is 4 MiB!)
+    //    - wsDefaultSlow: bufferedAmount=2_000_000 (terminated because default cap is 1 MiB!)
+    const wsMeta = new FakeClientSocket()
+    const wsFullPatchesFalse = new FakeClientSocket()
+    const wsTimelineSlow = new FakeClientSocket()
+    const wsDefaultSlow = new FakeClientSocket()
+    wsTimelineSlow.bufferedAmount = 2_000_000
+    wsDefaultSlow.bufferedAmount = 2_000_000
+
+    wss.clients.add(wsMeta as unknown as WebSocket)
+    wss.clients.add(wsFullPatchesFalse as unknown as WebSocket)
+    wss.clients.add(wsTimelineSlow as unknown as WebSocket)
+    wss.clients.add(wsDefaultSlow as unknown as WebSocket)
+
+    wss.emit(
+      'connection',
+      wsMeta as unknown as WebSocket,
+      {
+        url: '/?meta=colors,audio,waveform:queue,lyrics&queue=6'
+      } as http.IncomingMessage
+    )
+    wss.emit(
+      'connection',
+      wsFullPatchesFalse as unknown as WebSocket,
+      {
+        url: '/?patches=false&meta=waveform:queue&queue=6'
+      } as http.IncomingMessage
+    )
+    wss.emit(
+      'connection',
+      wsTimelineSlow as unknown as WebSocket,
+      {
+        url: '/?meta=waveform'
+      } as http.IncomingMessage
+    )
+    wss.emit(
+      'connection',
+      wsDefaultSlow as unknown as WebSocket,
+      {
+        url: '/'
+      } as http.IncomingMessage
+    )
+
+    // Unbinned full-res waveform capped to <= 5 tracks (m0, m1, m2, m3, m4; m5 & m6 excluded!)
+    const initialMeta = JSON.parse(wsMeta.sent[0]).value.meta
+    const waveformUris = Object.keys(initialMeta.tracks).filter(
+      (u) => initialMeta.tracks[u].waveform !== undefined
+    )
+    expect(waveformUris).toEqual([
+      'spotify:track:m0',
+      'spotify:track:m1',
+      'spotify:track:m2',
+      'spotify:track:m3',
+      'spotify:track:m4'
+    ])
+
+    // ?patches=false caps waveform:queue -> waveform:next (only current m0 + next m1)
+    const patchesFalseMeta = JSON.parse(wsFullPatchesFalse.sent[0]).value.meta
+    expect(Object.keys(patchesFalseMeta.tracks).sort()).toEqual([
+      'spotify:track:m0',
+      'spotify:track:m1'
+    ])
+
+    // State update tests slow-consumer backpressure caps (4 MiB timeline vs 1 MiB default)
+    applicationStore.setState({ positionMs: 5_000 })
+    expect(wsTimelineSlow.terminated).toBe(false)
+    expect(wsDefaultSlow.terminated).toBe(true)
+
+    // 4. Toggling allowExtraMetadata OFF live removes active fields via lossless metaPatch.remove,
+    //    while KEEPING passive colors & passive lyrics intact!
+    wsMeta.sent.length = 0
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, allowExtraMetadata: false }
+    }))
+    // Allow microtask-coalesced meta broadcast to flush
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(wsMeta.sent).toHaveLength(1)
+    const removalMsg = JSON.parse(wsMeta.sent[0])
+    expect(removalMsg.command).toBe('patch')
+    expect(removalMsg.value.metaPatch.remove.tracks['spotify:track:m0']).toEqual(
+      expect.arrayContaining(['audio', 'waveform'])
+    )
+    expect(removalMsg.value.metaPatch.remove.tracks['spotify:track:m0']).not.toContain('colors')
+    expect(removalMsg.value.metaPatch.remove.tracks['spotify:track:m0']).not.toContain('lyrics')
+    expect(removalMsg.value.metaPatch.remove.tracks['spotify:track:m1']).toBe(true)
+
+    // /health immediately reports extraMetadata: false while passiveLyrics remains true
+    expect(JSON.parse((await invokeExpress(app, '/health')).body).capabilities).toEqual({
+      extraMetadata: false,
+      passiveLyrics: true
+    })
+
+    // Closing sockets emits close cleanly without throwing
+    wsMeta.emit('close')
+    wss.clients.clear()
+  })
+
+  it('caps unbinned waveform/vocals demand in recomputeMetaDemand and wakes fetcher when isLoggedIn flips null -> true', async () => {
+    const { applicationStore } = await import('./state')
+    const { getWebWidgetWss } = await import('./web-widget')
+    const { extendedMetadataFetcher } = await import('./spotify/extended-metadata')
+
+    const setDemandSpy = vi.spyOn(extendedMetadataFetcher, 'setDemand')
+    const onAuthReadySpy = vi.spyOn(extendedMetadataFetcher, 'onAuthReady')
+    const wss = getWebWidgetWss()
+
+    const makeTrack = (i: number) => ({
+      type: 'track' as const,
+      uri: `spotify:track:d${i}`,
+      name: `Track ${i}`,
+      durationMs: 180_000,
+      uid: `uid-${i}`,
+      source: 'context' as const,
+      playbackId: `pb-${i}`,
+      isLocal: false,
+      isExplicit: false,
+      canvas: null,
+      images: null,
+      album: { uri: `spotify:album:da${i}`, name: `Album ${i}`, images: null },
+      artists: [{ uri: `spotify:artist:dar${i}`, name: `Artist ${i}` }]
+    })
+
+    applicationStore.setState((s) => ({
+      isLoggedIn: null,
+      isStateHealthy: true,
+      isPlaying: true,
+      current: makeTrack(0),
+      queue: Array.from({ length: 10 }, (_, idx) => ({
+        ...makeTrack(idx + 1),
+        transitionIn: null
+      })),
+      userSettings: { ...s.userSettings, allowExtraMetadata: true }
+    }))
+
+    // Connect an unbinned client asking for waveform:queue + colors:queue across 10 queued tracks.
+    // Colors may demand 10+buffer tracks, while unbinned waveform MUST be capped to <= 5 tracks!
+    const wsUnbinned = new FakeClientSocket()
+    wss.clients.add(wsUnbinned as unknown as WebSocket)
+    setDemandSpy.mockClear()
+    wss.emit(
+      'connection',
+      wsUnbinned as unknown as WebSocket,
+      { url: '/?queue=10&meta=colors:queue,waveform:queue' } as http.IncomingMessage
+    )
+
+    const unbinnedDemand = setDemandSpy.mock.calls.at(-1)?.[0]
+    expect(unbinnedDemand).toBeDefined()
+    const waveformDemandUris = unbinnedDemand!.tracks
+      .filter((t) => t.fields.has('waveform'))
+      .map((t) => t.exposedUri)
+    expect(waveformDemandUris).toEqual([
+      'spotify:track:d0',
+      'spotify:track:d1',
+      'spotify:track:d2',
+      'spotify:track:d3',
+      'spotify:track:d4'
+    ])
+    const colorDemandCount = unbinnedDemand!.tracks.filter((t) => t.fields.has('colors')).length
+    expect(colorDemandCount).toBeGreaterThan(5)
+
+    // Boot auth transition: isLoggedIn null -> true wakes fetcher immediately!
+    onAuthReadySpy.mockClear()
+    applicationStore.setState({ isLoggedIn: true })
+    expect(onAuthReadySpy).toHaveBeenCalledTimes(1)
+
+    wsUnbinned.emit('close')
+    wss.clients.clear()
+  })
+
+  it('completes an end-to-end HTTP + WebSocket wire round-trip between web-widget and @spotilocal/client including TypedArray auto-decoding and live metaPatch updates/removals', async () => {
+    const { applicationStore } = await import('./state')
+    const { getWebWidgetApp, getWebWidgetWss } = await import('./web-widget')
+    const { extendedMetadataCache, EXT_AUDIO_ATTRIBUTES_V2, EXT_VISUAL_IDENTITY_TRAIT } =
+      await import('./spotify/extended-metadata')
+    const {
+      createSpotilocalClient,
+      fetchSpotilocalHealth,
+      fetchSpotilocalState,
+      getBeatStateAt,
+      sampleVocalsAt,
+      sampleWaveformAt
+    } = await import('@spotilocal/client')
+
+    const app = getWebWidgetApp()
+    const wss = getWebWidgetWss()
+
+    const track = {
+      type: 'track' as const,
+      uri: 'spotify:track:loop1',
+      name: 'Loopback Song',
+      durationMs: 200_000,
+      uid: 'uid-loop-1',
+      source: 'context' as const,
+      playbackId: 'pb-loop-1',
+      isLocal: false,
+      isExplicit: false,
+      canvas: null,
+      images: null,
+      album: { uri: 'spotify:album:loopAlb', name: 'Loop Album', images: null },
+      artists: [{ uri: 'spotify:artist:loopArt', name: 'Loop Artist' }]
+    }
+
+    const passiveColors = {
+      accent: '#1db954',
+      minContrast: null,
+      highContrast: null,
+      higherContrast: null
+    }
+    extendedMetadataCache.setLightKind(
+      track.uri,
+      EXT_VISUAL_IDENTITY_TRAIT,
+      {
+        square: null,
+        widescreen: null,
+        wideBanner: null,
+        curatedColors: passiveColors,
+        colors: passiveColors,
+        images: null
+      },
+      { etag: 'p-loop', cacheTtlInSeconds: 600, source: 'passive' }
+    )
+    extendedMetadataCache.setWaveform(
+      track.uri,
+      {
+        sampleRate: 44100,
+        sampleWindowSizeMs: 20,
+        sampleCount: 16,
+        durationMs: 320,
+        peaks: new Uint8Array(16).fill(255),
+        lows: new Uint8Array(16).fill(255),
+        mids: new Uint8Array(16).fill(128),
+        highs: new Uint8Array(16).fill(64)
+      },
+      { etag: 'w-loop', cacheTtlInSeconds: 600, source: 'active' }
+    )
+    extendedMetadataCache.setBeats(
+      track.uri,
+      {
+        beatsPerBar: 4,
+        count: 2,
+        timesMs: new Float32Array([0, 500]),
+        beatInBar: new Uint8Array([1, 2]),
+        barIndices: new Uint16Array([0, 0])
+      },
+      { etag: 'b-loop', cacheTtlInSeconds: 600, source: 'active' }
+    )
+    extendedMetadataCache.setVocals(
+      track.uri,
+      {
+        sampleRate: 22050,
+        sampleWindowSizeMs: 20,
+        sampleCount: 16,
+        durationMs: 320,
+        peak: 80,
+        activity: new Uint8Array(16).fill(80)
+      },
+      { etag: 'v-loop', cacheTtlInSeconds: 600, source: 'active' }
+    )
+
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      isStateHealthy: true,
+      isPlaying: true,
+      positionMs: 100,
+      durationMs: 200_000,
+      playbackSpeed: 1,
+      lastUpdatedAt: Date.now(),
+      current: track,
+      queue: [],
+      previous: [],
+      userSettings: {
+        ...s.userSettings,
+        enableWebWidget: true,
+        allowExtraMetadata: true
+      }
+    }))
+
+    // Bridge @spotilocal/client HTTP fetch directly to the real Express app.
+    const bridgeFetch = (async (input: string | URL | Request) => {
+      const parsed = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      )
+      const res = await invokeExpress(app, `${parsed.pathname}${parsed.search}`, {
+        host: parsed.host
+      })
+      return new Response(res.body, {
+        status: res.status,
+        headers: { 'content-type': 'application/json' }
+      })
+    }) as typeof globalThis.fetch
+
+    // Bridge @spotilocal/client WebSocket directly to the real WebSocketServer connection handler.
+    const serverSockets: FakeClientSocket[] = []
+    class BridgeWebSocket {
+      readyState: number = WebSocket.OPEN
+      private readonly listeners = new Map<string, Set<(event?: unknown) => void>>()
+      private readonly serverSide = new FakeClientSocket()
+
+      constructor(url: string) {
+        serverSockets.push(this.serverSide)
+        const parsed = new URL(url)
+        this.serverSide.send.mockImplementation((data: string) => {
+          this.serverSide.sent.push(data)
+          queueMicrotask(() => {
+            if (this.readyState === WebSocket.OPEN) {
+              this.dispatch('message', { data })
+            }
+          })
+        })
+        queueMicrotask(() => {
+          if (this.readyState !== WebSocket.OPEN) return
+          this.dispatch('open')
+          wss.clients.add(this.serverSide as unknown as WebSocket)
+          wss.emit(
+            'connection',
+            this.serverSide as unknown as WebSocket,
+            { url: `${parsed.pathname}${parsed.search}` } as http.IncomingMessage
+          )
+        })
+      }
+
+      addEventListener(type: string, listener: (event?: unknown) => void) {
+        let set = this.listeners.get(type)
+        if (!set) {
+          set = new Set()
+          this.listeners.set(type, set)
+        }
+        set.add(listener)
+      }
+
+      private dispatch(type: string, event?: unknown) {
+        for (const fn of this.listeners.get(type) ?? []) {
+          fn(event)
+        }
+      }
+
+      close() {
+        this.readyState = WebSocket.CLOSED
+        this.serverSide.readyState = WebSocket.CLOSED
+        wss.clients.delete(this.serverSide as unknown as WebSocket)
+        this.serverSide.emit('close')
+        this.dispatch('close')
+      }
+    }
+
+    const client = createSpotilocalClient({
+      WebSocket: BridgeWebSocket as unknown as typeof globalThis.WebSocket,
+      reconnect: false,
+      meta: ['colors', 'audio', 'waveform', 'beats', 'vocals'],
+      waveformBins: 8
+    })
+
+    try {
+      // 1. Real Express /health + /api/state through @spotilocal/client
+      const health = await fetchSpotilocalHealth({ fetch: bridgeFetch })
+      expect(health.schemaVersion).toBe(3)
+      expect(health.capabilities).toEqual({ extraMetadata: true, passiveLyrics: true })
+
+      const httpState = await fetchSpotilocalState({
+        fetch: bridgeFetch,
+        meta: ['colors', 'waveform', 'beats', 'vocals'],
+        waveformBins: 8
+      })
+      const httpTrackMeta = httpState.meta?.tracks[track.uri]
+      expect(httpTrackMeta?.waveform?.peaks).toBeInstanceOf(Uint8Array)
+      expect(httpTrackMeta?.waveform?.sampleCount).toBe(8)
+      expect(httpTrackMeta?.beats?.timesMs).toBeInstanceOf(Float32Array)
+      expect(httpTrackMeta?.beats?.barIndices).toBeInstanceOf(Uint16Array)
+      expect(httpTrackMeta?.vocals?.activity).toBeInstanceOf(Uint8Array)
+      expect(httpTrackMeta?.vocals?.sampleCount).toBe(8)
+
+      // 2. Real WS connect -> initial `state` with decoded TypedArrays
+      client.connect()
+      await vi.waitFor(() => {
+        expect(client.getState()?.current?.uri).toBe(track.uri)
+      })
+      const initialMeta = client.getState()!.meta!.tracks[track.uri]
+      expect(initialMeta.colors?.accent).toBe('#1db954')
+      expect(sampleWaveformAt(initialMeta.waveform, 100)?.peak).toBeCloseTo(1)
+      expect(getBeatStateAt(initialMeta.beats, 100)?.isDownbeat).toBe(true)
+      expect(sampleVocalsAt(initialMeta.vocals, 100)).toBeCloseTo(0.8)
+
+      // 3. Live cache arrival -> lossless `metaPatch` adds `audio` over WS
+      extendedMetadataCache.setLightKind(
+        track.uri,
+        EXT_AUDIO_ATTRIBUTES_V2,
+        {
+          bpm: 128.5,
+          key: 'F#',
+          mode: 'minor',
+          keyLabel: 'F# Minor',
+          camelot: '11A',
+          camelotColor: '#abcdef'
+        },
+        { etag: 'a-loop', cacheTtlInSeconds: 600, source: 'active' }
+      )
+      await vi.waitFor(() => {
+        expect(client.getState()?.meta?.tracks[track.uri]?.audio?.bpm).toBe(128.5)
+      })
+
+      // 4. Live allowExtraMetadata -> false sends lossless `metaPatch.remove`, keeping passive `colors`!
+      applicationStore.setState((s) => ({
+        userSettings: { ...s.userSettings, allowExtraMetadata: false }
+      }))
+      await vi.waitFor(() => {
+        const tm = client.getState()?.meta?.tracks[track.uri]
+        expect(tm?.audio).toBeUndefined()
+        expect(tm?.waveform).toBeUndefined()
+        expect(tm?.beats).toBeUndefined()
+        expect(tm?.vocals).toBeUndefined()
+        expect(tm?.colors?.accent).toBe('#1db954')
+      })
+    } finally {
+      client.disconnect()
+      for (const s of serverSockets) {
+        wss.clients.delete(s as unknown as WebSocket)
+      }
+    }
+  })
+
+  it('supports cold GET /api/state?meta=... one-shot fetch, sync fast paths, bounded <=1500ms wait, req close cleanup, and null -> false token wipe', async () => {
+    const { applicationStore } = await import('./state')
+    const { getWebWidgetApp } = await import('./web-widget')
+    const { extendedMetadataCache, extendedMetadataFetcher, EXT_AUDIO_ATTRIBUTES_V2 } =
+      await import('./spotify/extended-metadata')
+
+    const app = getWebWidgetApp()
+
+    const encodeVarint = (v: number): number[] => {
+      const out: number[] = []
+      let n = v >>> 0
+      while (n >= 0x80) {
+        out.push((n & 0x7f) | 0x80)
+        n >>>= 7
+      }
+      out.push(n)
+      return out
+    }
+    const concat = (...arrs: Uint8Array[]): Uint8Array => {
+      const total = arrs.reduce((sum, a) => sum + a.byteLength, 0)
+      const out = new Uint8Array(total)
+      let off = 0
+      for (const a of arrs) {
+        out.set(a, off)
+        off += a.byteLength
+      }
+      return out
+    }
+    const pbBytesField = (field: number, data: Uint8Array): Uint8Array =>
+      concat(
+        new Uint8Array([...encodeVarint((field << 3) | 2), ...encodeVarint(data.length)]),
+        data
+      )
+    const pbVarintField = (field: number, value: number): Uint8Array =>
+      new Uint8Array([...encodeVarint(field << 3), ...encodeVarint(value)])
+    const pbFloat64Field = (field: number, value: number): Uint8Array => {
+      const buf = new ArrayBuffer(8)
+      new DataView(buf).setFloat64(0, value, true)
+      return concat(new Uint8Array(encodeVarint((field << 3) | 1)), new Uint8Array(buf))
+    }
+    const makeAudioProtoResponse = (entityUri: string, bpm: number): Response => {
+      const audioPayload = pbFloat64Field(1, bpm)
+      const header = concat(pbVarintField(1, 200), pbVarintField(4, 600))
+      const anyMsg = pbBytesField(2, audioPayload)
+      const entityData = concat(
+        pbBytesField(1, header),
+        pbBytesField(2, new TextEncoder().encode(entityUri)),
+        pbBytesField(3, anyMsg)
+      )
+      const arrayMsg = concat(
+        pbVarintField(2, EXT_AUDIO_ATTRIBUTES_V2),
+        pbBytesField(3, entityData)
+      )
+      const root = pbBytesField(2, arrayMsg)
+      return new Response(Buffer.from(root), { status: 200 })
+    }
+
+    const track = {
+      type: 'track' as const,
+      uri: 'spotify:track:coldHttp1',
+      name: 'Cold Track',
+      durationMs: 180_000,
+      uid: 'uid-cold-1',
+      source: 'context' as const,
+      playbackId: 'pb-cold-1',
+      isLocal: false,
+      isExplicit: false,
+      canvas: null,
+      images: null,
+      album: { uri: 'spotify:album:coldAlb1', name: 'Cold Album', images: null },
+      artists: [{ uri: 'spotify:artist:coldArt1', name: 'Cold Artist' }]
+    }
+
+    // 1. Boot null -> false login transition wipes any token captured during boot (isLoggedIn === null)
+    applicationStore.setState((s) => ({
+      isLoggedIn: null,
+      isStateHealthy: true,
+      isPlaying: true,
+      current: track,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+    extendedMetadataFetcher.setAccessToken('boot-token-to-wipe')
+    expect(extendedMetadataFetcher.hasAccessToken()).toBe(true)
+
+    applicationStore.setState({ isLoggedIn: false })
+    expect(extendedMetadataFetcher.hasAccessToken()).toBe(false)
+
+    // 2. Sync fast paths (0 network calls): logged out / allowExtraMetadata false / no token / passive-only lyrics
+    mockNetFetch.mockReset()
+    const loggedOutRes = JSON.parse((await invokeExpress(app, '/api/state?meta=audio')).body)
+    expect(loggedOutRes.meta.tracks).toEqual({})
+    expect(mockNetFetch).not.toHaveBeenCalled()
+
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, allowExtraMetadata: false }
+    }))
+    extendedMetadataFetcher.setAccessToken('live-http-token')
+    const disabledRes = JSON.parse((await invokeExpress(app, '/api/state?meta=audio')).body)
+    expect(disabledRes.meta.tracks).toEqual({})
+    expect(mockNetFetch).not.toHaveBeenCalled()
+
+    // Re-enable allowExtraMetadata; passive-only `?meta=lyrics` must NOT trigger active fetch
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, allowExtraMetadata: true }
+    }))
+    const lyricsOnlyRes = JSON.parse((await invokeExpress(app, '/api/state?meta=lyrics')).body)
+    expect(lyricsOnlyRes.meta.tracks).toEqual({})
+    expect(mockNetFetch).not.toHaveBeenCalled()
+
+    // 3. Cold GET /api/state?meta=audio with NO active WS triggers immediate one-shot fetch and resolves early with data!
+    mockNetFetch.mockResolvedValueOnce(makeAudioProtoResponse(track.uri, 128))
+    const coldRes = JSON.parse((await invokeExpress(app, '/api/state?meta=audio')).body)
+    expect(mockNetFetch).toHaveBeenCalledTimes(1)
+    expect(coldRes.meta.tracks[track.uri].audio.bpm).toBeCloseTo(128)
+
+    // 4. Warm second call hits sync fast path (0 additional network calls)
+    const warmRes = JSON.parse((await invokeExpress(app, '/api/state?meta=audio')).body)
+    expect(mockNetFetch).toHaveBeenCalledTimes(1)
+    expect(warmRes.meta.tracks[track.uri].audio.bpm).toBeCloseTo(128)
+
+    // 5. Concurrent cold GET /api/state?meta=audio calls deduplicate into ONE Spotify POST and both resolve early
+    extendedMetadataCache.clearAll()
+    mockNetFetch.mockReset()
+    let resolveConcurrent!: (res: Response) => void
+    mockNetFetch.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveConcurrent = resolve
+        })
+    )
+    const concA = invokeExpress(app, '/api/state?meta=audio')
+    const concB = invokeExpress(app, '/api/state?meta=audio')
+    expect(mockNetFetch).toHaveBeenCalledTimes(1)
+    resolveConcurrent(makeAudioProtoResponse(track.uri, 135))
+    const [resA, resB] = await Promise.all([concA, concB])
+    expect(JSON.parse(resA.body).meta.tracks[track.uri].audio.bpm).toBeCloseTo(135)
+    expect(JSON.parse(resB.body).meta.tracks[track.uri].audio.bpm).toBeCloseTo(135)
+
+    // 6. Cold wait is bounded <= 1500 ms when Spotify is slow, and leaves no permanent demand behind
+    extendedMetadataCache.clearAll()
+    mockNetFetch.mockReset()
+    vi.useFakeTimers()
+    try {
+      let resolveSlowFetch!: (res: Response) => void
+      mockNetFetch.mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveSlowFetch = resolve
+          })
+      )
+
+      const slowPromise = invokeExpress(app, '/api/state?meta=audio')
+      expect(mockNetFetch).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1_500)
+      const timedOutRes = JSON.parse((await slowPromise).body)
+      expect(timedOutRes.meta.tracks).toEqual({})
+
+      // Resolve slow fetch in background and drain until cached, then clear cache & advance timers:
+      // ZERO additional fetches may occur (no permanent demand left behind!)
+      resolveSlowFetch(makeAudioProtoResponse(track.uri, 122))
+      await vi.waitFor(() => {
+        expect(extendedMetadataCache.getTrackAudio(track.uri)?.bpm).toBeCloseTo(122)
+      })
+      extendedMetadataCache.clearAll()
+      mockNetFetch.mockReset()
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(mockNetFetch).not.toHaveBeenCalled()
+
+      // 7. Client disconnect (`req.emit('close')`) cancels cold wait cleanly without writing to `res`
+      mockNetFetch.mockImplementationOnce(() => new Promise<Response>(() => {}))
+
+      const req = Object.assign(new EventEmitter(), {
+        method: 'GET',
+        url: '/api/state?meta=audio',
+        headers: { host: '127.0.0.1:24872' },
+        connection: {},
+        socket: { remoteAddress: '127.0.0.1' }
+      }) as unknown as http.IncomingMessage
+      let resEnded = false
+      const res = Object.assign(new EventEmitter(), {
+        statusCode: 200,
+        headersSent: false,
+        setHeader: vi.fn(),
+        getHeader: vi.fn(),
+        removeHeader: vi.fn(),
+        writeHead: vi.fn(),
+        end: vi.fn(() => {
+          resEnded = true
+        })
+      }) as unknown as http.ServerResponse
+
+      ;(app as unknown as (r: http.IncomingMessage, s: http.ServerResponse) => void)(req, res)
+      expect(mockNetFetch).toHaveBeenCalledTimes(1)
+      req.emit('close')
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(resEnded).toBe(false)
+
+      // Clean up pending controller from hanging fetch
+      extendedMetadataFetcher.resetSession({ wipeToken: true })
+
+      // 8. Mid-wait allowExtraMetadata -> false settles immediately even if slow fetch does not reject on abort
+      applicationStore.setState((s) => ({
+        isLoggedIn: true,
+        userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+      }))
+      extendedMetadataFetcher.setAccessToken('live-http-token-2')
+      extendedMetadataCache.clearAll()
+      mockNetFetch.mockReset()
+      mockNetFetch.mockImplementationOnce(() => new Promise<Response>(() => {}))
+
+      const toggleOffPromise = invokeExpress(app, '/api/state?meta=audio')
+      expect(mockNetFetch).toHaveBeenCalledTimes(1)
+      applicationStore.setState((s) => ({
+        userSettings: { ...s.userSettings, allowExtraMetadata: false }
+      }))
+      // Resolves immediately WITHOUT advancing the 1500ms timeout timer!
+      const afterToggleOff = JSON.parse((await toggleOffPromise).body)
+      expect(afterToggleOff.meta.tracks).toEqual({})
+
+      // Clean up pending session before real http.Server Duplex test
+      extendedMetadataFetcher.resetSession({ wipeToken: true })
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // 9. Real Node.js http.Server + Express over an in-memory Duplex socket:
+    //    verifies real IncomingMessage/ServerResponse for cold wait AND mid-wait client socket abort.
+    const { getWebWidgetServer } = await import('./web-widget')
+    const httpServer = getWebWidgetServer()
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+    extendedMetadataFetcher.setAccessToken('duplex-token')
+    extendedMetadataCache.clearAll()
+    mockNetFetch.mockReset()
+
+    let resolveDuplexFetch!: (res: Response) => void
+    mockNetFetch.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveDuplexFetch = resolve
+        })
+    )
+
+    const outChunks: string[] = []
+    const sock1 = new Duplex({
+      read() {
+        // Driven explicitly via sock1.push().
+      },
+      write(chunk, _enc, cb) {
+        outChunks.push(chunk.toString('utf8'))
+        cb()
+      }
+    })
+    ;(sock1 as unknown as { remoteAddress: string }).remoteAddress = '127.0.0.1'
+    httpServer.emit('connection', sock1)
+    sock1.push('GET /api/state?meta=audio HTTP/1.1\r\nHost: 127.0.0.1:24872\r\n\r\n')
+
+    await vi.waitFor(() => {
+      expect(mockNetFetch).toHaveBeenCalledTimes(1)
+    })
+    resolveDuplexFetch(makeAudioProtoResponse(track.uri, 118))
+    await vi.waitFor(() => {
+      expect(outChunks.join('')).toContain('HTTP/1.1 200 OK')
+      expect(outChunks.join('')).toContain('"bpm":118')
+    })
+    sock1.destroy()
+
+    // Mid-wait client socket abort over real http.Server writes 0 bytes and cleans up cleanly
+    extendedMetadataCache.clearAll()
+    mockNetFetch.mockReset()
+    mockNetFetch.mockImplementationOnce(() => new Promise<Response>(() => {}))
+    const abortOut: string[] = []
+    const sock2 = new Duplex({
+      read() {
+        // Driven explicitly via sock2.push().
+      },
+      write(chunk, _enc, cb) {
+        abortOut.push(chunk.toString('utf8'))
+        cb()
+      }
+    })
+    ;(sock2 as unknown as { remoteAddress: string }).remoteAddress = '127.0.0.1'
+    httpServer.emit('connection', sock2)
+    sock2.push('GET /api/state?meta=audio HTTP/1.1\r\nHost: 127.0.0.1:24872\r\n\r\n')
+    await vi.waitFor(() => {
+      expect(mockNetFetch).toHaveBeenCalledTimes(1)
+    })
+    sock2.destroy()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(abortOut).toEqual([])
+    extendedMetadataFetcher.resetSession({ wipeToken: true })
   })
 })

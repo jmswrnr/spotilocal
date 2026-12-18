@@ -40,6 +40,7 @@ const makeSettingsState = (
     enableHistory: false,
     enableWebWidget: true,
     webWidgetPort: 24872,
+    allowExtraMetadata: false,
     runOnStartup: false,
     receiveBetaUpdates: null
   },
@@ -134,5 +135,21 @@ describe('Preferences App', () => {
     expect(customHtml).toContain('Delete all history')
     expect(customHtml).toContain('>Reset<')
     expect(customHtml).toContain('Login')
+  })
+
+  it('renders the Allow fetching extra metadata toggle inside Local Server (OFF by default)', () => {
+    const offHtml = renderToStaticMarkup(<App />)
+    expect(offHtml).toContain('Allow fetching extra metadata')
+    expect(offHtml).toMatch(
+      /role="switch"[^>]*aria-checked="false"[^>]*>.*Allow fetching extra metadata/
+    )
+
+    storeState.current = makeSettingsState({
+      userSettings: { ...makeSettingsState().userSettings!, allowExtraMetadata: true }
+    })
+    const onHtml = renderToStaticMarkup(<App />)
+    expect(onHtml).toMatch(
+      /role="switch"[^>]*aria-checked="true"[^>]*>.*Allow fetching extra metadata/
+    )
   })
 })

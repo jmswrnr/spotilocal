@@ -1,0 +1,1152 @@
+import { net } from 'electron'
+import { SpotilocalContextType, SpotilocalMetaField } from '@shared/types/state'
+import { logger } from '../../logger'
+import { applicationStore } from '../../state'
+import { isSafeSpotifyKey } from '../image-url'
+import { ExtendedMetadataCache, extendedMetadataCache } from './cache'
+import {
+  decodeAlbumV4,
+  decodeAudioAttributesV2,
+  decodeBatchedExtensionResponse,
+  decodeBeats,
+  decodeCanvasV1,
+  decodeColorLyrics,
+  decodeConsumptionExperience,
+  decodeIdentityTrait,
+  decodeListMetadataV2,
+  decodeMixState,
+  decodePublishingMetadata,
+  decodeReputationTrait,
+  decodeThreeBandWaveforms,
+  decodeTrackDescriptors,
+  decodeTrackV4,
+  decodeVisualIdentity,
+  decodeVocalActivity,
+  EXT_ALBUM_V4,
+  EXT_AUDIO_ATTRIBUTES_V2,
+  EXT_BEATS,
+  EXT_CANVAS_V1,
+  EXT_CONSUMPTION_EXPERIENCE_TRAIT,
+  EXT_IDENTITY_TRAIT,
+  EXT_LIST_METADATA_V2,
+  EXT_MIX_STATE,
+  EXT_ON_PLATFORM_REPUTATION_TRAIT,
+  EXT_PUBLISHING_METADATA_TRAIT,
+  EXT_THREEBAND_WAVEFORMS,
+  EXT_TRACK_DESCRIPTOR,
+  EXT_TRACK_V4,
+  EXT_VISUAL_IDENTITY_TRAIT,
+  EXT_VOCAL_ACTIVITY,
+  RawExtensionItem
+} from './decoders'
+
+export const EXTENDED_METADATA_ENDPOINT =
+  'https://spclient.wg.spotify.com/extended-metadata/v0/extended-metadata'
+
+const FETCH_TIMEOUT_MS = 15_000
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024 // 8 MB
+const PRIORITY_COALESCE_MS = 15
+const BACKGROUND_DEBOUNCE_MS = 150
+const MAX_LIGHT_ENTITIES_PER_BATCH = 20
+const MAX_HEAVY_ENTITIES_PER_BATCH = 5
+const AUTH_BACKOFF_MS = 30_000
+const DEFAULT_RATE_LIMIT_MS = 10_000
+const MIN_RATE_LIMIT_MS = 2_000
+const MAX_RATE_LIMIT_MS = 120_000
+const BASE_ERROR_BACKOFF_MS = 2_000
+const MAX_ERROR_BACKOFF_MS = 60_000
+
+const STANDARD_TRACK_URI_RE = /^spotify:track:[A-Za-z0-9]+$/
+const STANDARD_EPISODE_OR_CHAPTER_URI_RE = /^spotify:(?:episode|chapter):[A-Za-z0-9]+$/
+const STANDARD_ALBUM_URI_RE = /^spotify:album:[A-Za-z0-9]+$/
+const STANDARD_ARTIST_URI_RE = /^spotify:artist:[A-Za-z0-9]+$/
+const STANDARD_PLAYLIST_URI_RE = /^spotify:playlist:[A-Za-z0-9]+$/
+const USER_PLAYLIST_URI_RE = /^spotify:user:[^:\s]+:playlist:([A-Za-z0-9]+)$/
+const STANDARD_SHOW_OR_BOOK_URI_RE = /^spotify:(?:show|audiobook):[A-Za-z0-9]+$/
+const STANDARD_GENRE_URI_RE = /^spotify:genre:[A-Za-z0-9_-]+$/
+const STANDARD_STATION_URI_RE = /^spotify:station:[A-Za-z0-9_-]+(?::[A-Za-z0-9_.+~%-]+)*$/
+
+const ALBUM_EXTENSION_KINDS = [
+  EXT_ALBUM_V4,
+  EXT_IDENTITY_TRAIT,
+  EXT_CONSUMPTION_EXPERIENCE_TRAIT,
+  EXT_PUBLISHING_METADATA_TRAIT,
+  EXT_LIST_METADATA_V2
+] as const
+
+const ARTIST_EXTENSION_KINDS = [
+  EXT_IDENTITY_TRAIT,
+  EXT_VISUAL_IDENTITY_TRAIT,
+  EXT_ON_PLATFORM_REPUTATION_TRAIT
+] as const
+
+const AUDIO_ROUTED_KINDS = new Set<number>([
+  EXT_THREEBAND_WAVEFORMS,
+  EXT_BEATS,
+  EXT_VOCAL_ACTIVITY,
+  EXT_AUDIO_ATTRIBUTES_V2
+])
+
+const HEAVY_KINDS = new Set<number>([EXT_THREEBAND_WAVEFORMS, EXT_BEATS, EXT_VOCAL_ACTIVITY])
+
+export type TrackDemandTarget = {
+  exposedUri: string
+  playingUri?: string
+  itemType: 'track' | 'episode' | 'chapter' | 'unknown'
+  isLocal: boolean
+  fields: ReadonlySet<SpotilocalMetaField>
+  priority: 'high' | 'low'
+}
+
+export type MetadataDemand = {
+  tracks: TrackDemandTarget[]
+  albums: Array<{ uri: string; priority: 'high' | 'low' }>
+  artists: Array<{ uri: string; priority: 'high' | 'low' }>
+  context: { uri: string; type: SpotilocalContextType } | null
+  pinnedUris: string[]
+}
+
+export type CanonicalContextFetchSpec = {
+  fetchUri: string
+  isPlaylist: boolean
+  kinds: readonly number[]
+}
+
+export const canonicalizeContextUriForFetch = (
+  uri: string,
+  type: SpotilocalContextType
+): CanonicalContextFetchSpec | null => {
+  if (!isSafeSpotifyKey(uri)) {
+    return null
+  }
+  const userPlaylistMatch = USER_PLAYLIST_URI_RE.exec(uri)
+  if (userPlaylistMatch) {
+    return {
+      fetchUri: `spotify:playlist:${userPlaylistMatch[1]}`,
+      isPlaylist: true,
+      kinds: [
+        EXT_IDENTITY_TRAIT,
+        EXT_VISUAL_IDENTITY_TRAIT,
+        EXT_ON_PLATFORM_REPUTATION_TRAIT,
+        EXT_LIST_METADATA_V2,
+        EXT_MIX_STATE
+      ]
+    }
+  }
+  if (type === 'playlist' && STANDARD_PLAYLIST_URI_RE.test(uri)) {
+    return {
+      fetchUri: uri,
+      isPlaylist: true,
+      kinds: [
+        EXT_IDENTITY_TRAIT,
+        EXT_VISUAL_IDENTITY_TRAIT,
+        EXT_ON_PLATFORM_REPUTATION_TRAIT,
+        EXT_LIST_METADATA_V2,
+        EXT_MIX_STATE
+      ]
+    }
+  }
+  if (type === 'dj' && STANDARD_PLAYLIST_URI_RE.test(uri)) {
+    return {
+      fetchUri: uri,
+      isPlaylist: false,
+      kinds: [
+        EXT_IDENTITY_TRAIT,
+        EXT_VISUAL_IDENTITY_TRAIT,
+        EXT_ON_PLATFORM_REPUTATION_TRAIT,
+        EXT_LIST_METADATA_V2
+      ]
+    }
+  }
+  if (type === 'album' && STANDARD_ALBUM_URI_RE.test(uri)) {
+    return {
+      fetchUri: uri,
+      isPlaylist: false,
+      kinds: [EXT_IDENTITY_TRAIT, EXT_VISUAL_IDENTITY_TRAIT, EXT_LIST_METADATA_V2]
+    }
+  }
+  if (type === 'artist' && STANDARD_ARTIST_URI_RE.test(uri)) {
+    return {
+      fetchUri: uri,
+      isPlaylist: false,
+      kinds: [EXT_IDENTITY_TRAIT, EXT_VISUAL_IDENTITY_TRAIT, EXT_ON_PLATFORM_REPUTATION_TRAIT]
+    }
+  }
+  if ((type === 'show' || type === 'audiobook') && STANDARD_SHOW_OR_BOOK_URI_RE.test(uri)) {
+    return {
+      fetchUri: uri,
+      isPlaylist: false,
+      kinds: [EXT_IDENTITY_TRAIT, EXT_VISUAL_IDENTITY_TRAIT, EXT_LIST_METADATA_V2]
+    }
+  }
+  if (
+    type === 'station' &&
+    (STANDARD_STATION_URI_RE.test(uri) || STANDARD_PLAYLIST_URI_RE.test(uri))
+  ) {
+    return {
+      fetchUri: uri,
+      isPlaylist: false,
+      kinds: [EXT_IDENTITY_TRAIT, EXT_VISUAL_IDENTITY_TRAIT]
+    }
+  }
+  if (type === 'genre' && STANDARD_GENRE_URI_RE.test(uri)) {
+    return {
+      fetchUri: uri,
+      isPlaylist: false,
+      kinds: [EXT_IDENTITY_TRAIT, EXT_VISUAL_IDENTITY_TRAIT]
+    }
+  }
+  return null
+}
+
+const trackFieldsToKinds = (
+  fields: ReadonlySet<SpotilocalMetaField>,
+  itemType: TrackDemandTarget['itemType']
+): number[] => {
+  const kinds = new Set<number>()
+  if (fields.has('colors') || fields.has('widescreen')) {
+    kinds.add(EXT_VISUAL_IDENTITY_TRAIT)
+  }
+  if (itemType !== 'track') {
+    return Array.from(kinds)
+  }
+  if (fields.has('canvas')) kinds.add(EXT_CANVAS_V1)
+  if (fields.has('audio')) kinds.add(EXT_AUDIO_ATTRIBUTES_V2)
+  if (fields.has('stats')) kinds.add(EXT_ON_PLATFORM_REPUTATION_TRAIT)
+  if (fields.has('genres')) kinds.add(EXT_TRACK_DESCRIPTOR)
+  if (fields.has('catalog')) {
+    kinds.add(EXT_TRACK_V4)
+    kinds.add(EXT_PUBLISHING_METADATA_TRAIT)
+  }
+  if (fields.has('waveform')) kinds.add(EXT_THREEBAND_WAVEFORMS)
+  if (fields.has('beats')) kinds.add(EXT_BEATS)
+  if (fields.has('vocals')) kinds.add(EXT_VOCAL_ACTIVITY)
+  // `lyrics` is intentionally passive-only and never added to active queries.
+  return Array.from(kinds)
+}
+
+const readBoundedBody = async (response: Response, maxBytes: number): Promise<Uint8Array> => {
+  const contentLength = Number(response.headers.get('content-length'))
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    const body = response.body as { cancel?: () => Promise<unknown> } | null | undefined
+    await body?.cancel?.().catch(() => {})
+    throw new Error(`Extended metadata response exceeds ${maxBytes} byte limit (${contentLength})`)
+  }
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    if (bytes.byteLength > maxBytes) {
+      throw new Error(
+        `Extended metadata response exceeds ${maxBytes} byte limit (${bytes.byteLength})`
+      )
+    }
+    return bytes
+  }
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let totalBytes = 0
+  try {
+    for (let result = await reader.read(); !result.done; result = await reader.read()) {
+      const value = result.value
+      if (!value || value.byteLength === 0) continue
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new Error(`Extended metadata response exceeds ${maxBytes} byte limit (${totalBytes})`)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const combined = new Uint8Array(totalBytes)
+  let offset = 0
+  for (const chunk of chunks) {
+    combined.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return combined
+}
+
+const cancelBody = async (response: Response | undefined): Promise<void> => {
+  const body = response?.body as { cancel?: () => Promise<unknown> } | null | undefined
+  if (body && typeof body.cancel === 'function') {
+    await body.cancel().catch(() => {})
+  }
+}
+
+const parseRetryAfterMs = (headerValue: string | null): number => {
+  if (!headerValue) return DEFAULT_RATE_LIMIT_MS
+  const secs = Number(headerValue.trim())
+  if (Number.isFinite(secs) && secs > 0) {
+    return Math.min(MAX_RATE_LIMIT_MS, Math.max(MIN_RATE_LIMIT_MS, Math.round(secs * 1000)))
+  }
+  return DEFAULT_RATE_LIMIT_MS
+}
+
+type FetchImpl = (input: string, init?: RequestInit) => Promise<Response>
+
+type PendingQueryMap = Map<string, Map<number, string>> // entityUri -> Map<kind, etag>
+
+export class ExtendedMetadataFetcher {
+  private accessToken: string | null = null
+  private userAgent: string | null = null
+  private demand: MetadataDemand = {
+    tracks: [],
+    albums: [],
+    artists: [],
+    context: null,
+    pinnedUris: []
+  }
+  private readonly inFlightKeys = new Set<string>()
+  private readonly inFlightPromises = new Map<string, Promise<void>>()
+  private readonly activeControllers = new Set<AbortController>()
+  private priorityTimer: ReturnType<typeof setTimeout> | null = null
+  private backgroundTimer: ReturnType<typeof setTimeout> | null = null
+  private backoffTimer: ReturnType<typeof setTimeout> | null = null
+  private authBackoffUntil = 0
+  private errorBackoffUntil = 0
+  private consecutiveErrors = 0
+  private sessionGeneration = 0
+
+  constructor(
+    private readonly cache: ExtendedMetadataCache = extendedMetadataCache,
+    private readonly fetchImpl?: FetchImpl,
+    private readonly getRuntimeState: () => {
+      isLoggedIn: boolean | null
+      enableWebWidget: boolean
+      allowExtraMetadata: boolean
+    } = () => {
+      const s = applicationStore.getState()
+      return {
+        isLoggedIn: s.isLoggedIn,
+        enableWebWidget: s.userSettings.enableWebWidget,
+        allowExtraMetadata: s.userSettings.allowExtraMetadata
+      }
+    }
+  ) {}
+
+  setUserAgent(ua: string | null): void {
+    this.userAgent = ua
+  }
+
+  setAccessToken(token: string | null): void {
+    const normalized = typeof token === 'string' && token.length > 0 ? token : null
+    if (normalized === this.accessToken) {
+      return
+    }
+    this.accessToken = normalized
+    if (normalized) {
+      // Clear 401/403 auth backoff immediately when a new distinct token is observed.
+      this.authBackoffUntil = 0
+      if (this.backoffTimer !== null && this.errorBackoffUntil <= Date.now()) {
+        clearTimeout(this.backoffTimer)
+        this.backoffTimer = null
+      }
+      this.scheduleLanes()
+    }
+  }
+
+  onAuthReady(): void {
+    this.scheduleLanes()
+  }
+
+  hasAccessToken(): boolean {
+    return this.accessToken !== null
+  }
+
+  setDemand(nextDemand: MetadataDemand): void {
+    this.demand = nextDemand
+    this.cache.setPinnedUris(nextDemand.pinnedUris)
+    this.scheduleLanes()
+  }
+
+  onAllowExtraMetadataChanged(enabled: boolean): void {
+    if (!enabled) {
+      this.sessionGeneration += 1
+      this.abortAllActiveFetches()
+      this.clearTimers()
+      this.inFlightKeys.clear()
+      this.inFlightPromises.clear()
+      this.cache.clearActiveEntries()
+      return
+    }
+    this.scheduleLanes()
+  }
+
+  resetSession(options?: { wipeToken?: boolean }): void {
+    this.sessionGeneration += 1
+    this.abortAllActiveFetches()
+    this.clearTimers()
+    this.inFlightKeys.clear()
+    this.inFlightPromises.clear()
+    this.authBackoffUntil = 0
+    this.errorBackoffUntil = 0
+    this.consecutiveErrors = 0
+    if (options?.wipeToken !== false) {
+      this.accessToken = null
+    }
+    this.demand = {
+      tracks: [],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: []
+    }
+    this.cache.clearAll()
+  }
+
+  handlePassiveExtendedMetadata(bytes: Uint8Array): void {
+    if (!bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_RESPONSE_BYTES) {
+      return
+    }
+    let items: RawExtensionItem[]
+    try {
+      items = decodeBatchedExtensionResponse(bytes)
+    } catch {
+      return
+    }
+    const visualItems = items.filter((item) => item.extensionKind === EXT_VISUAL_IDENTITY_TRAIT)
+    if (visualItems.length === 0) {
+      return
+    }
+    const now = Date.now()
+    this.cache.runBatch(() => {
+      for (const item of visualItems) {
+        if (!isSafeSpotifyKey(item.entityUri)) continue
+        if (item.statusCode === 304) {
+          this.cache.refreshNotModified(
+            item.entityUri,
+            EXT_VISUAL_IDENTITY_TRAIT,
+            item.etag,
+            item.cacheTtlInSeconds,
+            now
+          )
+        } else if (item.statusCode === 200 && item.value) {
+          try {
+            const decoded = decodeVisualIdentity(item.value)
+            this.cache.setLightKind(item.entityUri, EXT_VISUAL_IDENTITY_TRAIT, decoded, {
+              etag: item.etag,
+              cacheTtlInSeconds: item.cacheTtlInSeconds,
+              source: 'passive',
+              now
+            })
+          } catch {
+            // Ignore malformed passive item.
+          }
+        } else if (item.statusCode === 404) {
+          this.cache.setLightKind(item.entityUri, EXT_VISUAL_IDENTITY_TRAIT, null, {
+            etag: item.etag,
+            cacheTtlInSeconds: item.cacheTtlInSeconds,
+            source: 'passive',
+            now
+          })
+        }
+      }
+    })
+  }
+
+  handlePassiveLyricsData(data: { trackUri?: unknown; status?: unknown; payload?: unknown }): void {
+    if (!data || !isSafeSpotifyKey(data.trackUri) || !data.trackUri.startsWith('spotify:track:')) {
+      return
+    }
+    if (data.status === 404) {
+      this.cache.setPassiveLyrics(data.trackUri, null)
+      return
+    }
+    if (data.status === 200) {
+      const parsed = decodeColorLyrics(data.payload)
+      this.cache.setPassiveLyrics(data.trackUri, parsed)
+    }
+  }
+
+  private canActivelyFetch(): boolean {
+    if (!this.accessToken) return false
+    const runtime = this.getRuntimeState()
+    return runtime.isLoggedIn === true && runtime.enableWebWidget && runtime.allowExtraMetadata
+  }
+
+  canActivelyFetchNow(now = Date.now()): boolean {
+    return this.canActivelyFetch() && Math.max(this.authBackoffUntil, this.errorBackoffUntil) <= now
+  }
+
+  private hasPermanentDemand(): boolean {
+    return (
+      this.demand.tracks.length > 0 ||
+      this.demand.albums.length > 0 ||
+      this.demand.artists.length > 0 ||
+      this.demand.context !== null
+    )
+  }
+
+  hasUnsatisfiedDemand(demand: MetadataDemand, now = Date.now()): boolean {
+    return this.collectQueriesFromDemand(demand, 'all', now, { includeInFlight: true }).size > 0
+  }
+
+  async fetchOneShotDemand(demand: MetadataDemand): Promise<void> {
+    if (!this.canActivelyFetchNow()) {
+      return
+    }
+    const generation = this.sessionGeneration
+    const attemptedKeys = new Set<string>()
+
+    // Up to 2 rounds: initial fetch + at most 1 relink fallback round (e.g. playingUri 404 -> exposedUri).
+    for (let round = 0; round < 2; round++) {
+      if (generation !== this.sessionGeneration || !this.canActivelyFetchNow()) {
+        return
+      }
+      const now = Date.now()
+      const allMissing = this.collectQueriesFromDemand(demand, 'all', now, {
+        includeInFlight: true
+      })
+      if (allMissing.size === 0) {
+        return
+      }
+
+      const toFetch: PendingQueryMap = new Map()
+      const existingPromises = new Set<Promise<void>>()
+
+      for (const [entityUri, kindMap] of allMissing) {
+        for (const [kind, etag] of kindMap) {
+          const flightKey = `${entityUri}|${kind}`
+          if (attemptedKeys.has(flightKey)) {
+            continue
+          }
+          if (this.inFlightKeys.has(flightKey)) {
+            attemptedKeys.add(flightKey)
+            const existing = this.inFlightPromises.get(flightKey)
+            if (existing) {
+              existingPromises.add(existing)
+            }
+          } else {
+            attemptedKeys.add(flightKey)
+            let targetKinds = toFetch.get(entityUri)
+            if (!targetKinds) {
+              targetKinds = new Map()
+              toFetch.set(entityUri, targetKinds)
+            }
+            targetKinds.set(kind, etag)
+          }
+        }
+      }
+
+      const waitList: Array<Promise<void>> = [...existingPromises]
+      if (toFetch.size > 0) {
+        const batches = this.partitionIntoBatches(toFetch, 'high')
+        for (const batch of batches) {
+          waitList.push(this.executeBatch(batch))
+        }
+      }
+
+      if (waitList.length === 0) {
+        return
+      }
+
+      await Promise.allSettled(waitList)
+    }
+  }
+
+  private clearTimers(): void {
+    if (this.priorityTimer !== null) {
+      clearTimeout(this.priorityTimer)
+      this.priorityTimer = null
+    }
+    if (this.backgroundTimer !== null) {
+      clearTimeout(this.backgroundTimer)
+      this.backgroundTimer = null
+    }
+    if (this.backoffTimer !== null) {
+      clearTimeout(this.backoffTimer)
+      this.backoffTimer = null
+    }
+  }
+
+  private abortAllActiveFetches(): void {
+    for (const controller of [...this.activeControllers]) {
+      try {
+        controller.abort()
+      } catch {
+        // Ignore already-aborted controllers.
+      }
+    }
+    this.activeControllers.clear()
+  }
+
+  private scheduleLanes(): void {
+    if (!this.canActivelyFetch() || !this.hasPermanentDemand()) {
+      return
+    }
+    const now = Date.now()
+    const blockedUntil = Math.max(this.authBackoffUntil, this.errorBackoffUntil)
+    if (blockedUntil > now) {
+      if (this.backoffTimer === null) {
+        const delay = Math.max(50, blockedUntil - now)
+        this.backoffTimer = setTimeout(() => {
+          this.backoffTimer = null
+          this.scheduleLanes()
+        }, delay)
+        this.backoffTimer.unref?.()
+      }
+      return
+    }
+
+    if (this.priorityTimer === null) {
+      this.priorityTimer = setTimeout(() => {
+        this.priorityTimer = null
+        this.flushLane('high')
+      }, PRIORITY_COALESCE_MS)
+      this.priorityTimer.unref?.()
+    }
+    if (this.backgroundTimer === null) {
+      this.backgroundTimer = setTimeout(() => {
+        this.backgroundTimer = null
+        this.flushLane('low')
+      }, BACKGROUND_DEBOUNCE_MS)
+      this.backgroundTimer.unref?.()
+    }
+  }
+
+  private collectQueriesFromDemand(
+    demand: MetadataDemand,
+    priority: 'high' | 'low' | 'all',
+    now: number,
+    options?: { includeInFlight?: boolean }
+  ): PendingQueryMap {
+    const includeInFlight = Boolean(options?.includeInFlight)
+    const queries: PendingQueryMap = new Map()
+
+    const enqueue = (entityUri: string, kind: number) => {
+      const flightKey = `${entityUri}|${kind}`
+      if (!includeInFlight && this.inFlightKeys.has(flightKey)) {
+        return
+      }
+      const freshness = this.cache.getKindFreshness(entityUri, kind, now)
+      if (freshness.isFresh) {
+        return
+      }
+      let kindMap = queries.get(entityUri)
+      if (!kindMap) {
+        kindMap = new Map()
+        queries.set(entityUri, kindMap)
+      }
+      if (!kindMap.has(kind)) {
+        kindMap.set(kind, freshness.etag)
+      }
+    }
+
+    for (const track of demand.tracks) {
+      if ((priority !== 'all' && track.priority !== priority) || track.isLocal) {
+        continue
+      }
+      const isStandardTrack =
+        track.itemType === 'track' && STANDARD_TRACK_URI_RE.test(track.exposedUri)
+      const isStandardEpisodeOrChapter =
+        (track.itemType === 'episode' || track.itemType === 'chapter') &&
+        STANDARD_EPISODE_OR_CHAPTER_URI_RE.test(track.exposedUri)
+      if (!isStandardTrack && !isStandardEpisodeOrChapter) {
+        continue
+      }
+
+      const validPlayingUri =
+        track.playingUri &&
+        track.playingUri !== track.exposedUri &&
+        STANDARD_TRACK_URI_RE.test(track.playingUri)
+          ? track.playingUri
+          : undefined
+
+      const kinds = trackFieldsToKinds(track.fields, track.itemType)
+      for (const kind of kinds) {
+        if (validPlayingUri && AUDIO_ROUTED_KINDS.has(kind)) {
+          // Route audio/timeline kinds on playingUri first; fall back to exposedUri if playingUri returned null/404.
+          if (this.cache.isKindNull(validPlayingUri, kind)) {
+            enqueue(track.exposedUri, kind)
+          } else {
+            enqueue(validPlayingUri, kind)
+          }
+        } else {
+          // Route descriptive/catalog kinds on exposedUri first; fall back to playingUri if exposedUri returned null/404.
+          if (validPlayingUri && this.cache.isKindNull(track.exposedUri, kind)) {
+            enqueue(validPlayingUri, kind)
+          } else {
+            enqueue(track.exposedUri, kind)
+          }
+        }
+      }
+    }
+
+    for (const album of demand.albums) {
+      if (
+        (priority !== 'all' && album.priority !== priority) ||
+        !STANDARD_ALBUM_URI_RE.test(album.uri)
+      ) {
+        continue
+      }
+      for (const kind of ALBUM_EXTENSION_KINDS) {
+        enqueue(album.uri, kind)
+      }
+    }
+
+    for (const artist of demand.artists) {
+      if (
+        (priority !== 'all' && artist.priority !== priority) ||
+        !STANDARD_ARTIST_URI_RE.test(artist.uri)
+      ) {
+        continue
+      }
+      for (const kind of ARTIST_EXTENSION_KINDS) {
+        enqueue(artist.uri, kind)
+      }
+    }
+
+    if ((priority === 'high' || priority === 'all') && demand.context) {
+      const spec = canonicalizeContextUriForFetch(demand.context.uri, demand.context.type)
+      if (spec) {
+        for (const kind of spec.kinds) {
+          enqueue(spec.fetchUri, kind)
+        }
+      }
+    }
+
+    return queries
+  }
+
+  private collectQueriesForLane(priority: 'high' | 'low', now: number): PendingQueryMap {
+    return this.collectQueriesFromDemand(this.demand, priority, now)
+  }
+
+  private flushLane(priority: 'high' | 'low'): void {
+    if (!this.canActivelyFetch()) {
+      return
+    }
+    const now = Date.now()
+    if (Math.max(this.authBackoffUntil, this.errorBackoffUntil) > now) {
+      return
+    }
+    const queries = this.collectQueriesForLane(priority, now)
+    if (queries.size === 0) {
+      return
+    }
+
+    const batches = this.partitionIntoBatches(queries, priority)
+    for (const batch of batches) {
+      void this.executeBatch(batch)
+    }
+  }
+
+  private partitionIntoBatches(
+    queries: PendingQueryMap,
+    priority: 'high' | 'low'
+  ): Array<Array<{ entityUri: string; query: Array<{ extensionKind: number; etag: string }> }>> {
+    const entries = Array.from(queries.entries()).map(([entityUri, kindMap]) => ({
+      entityUri,
+      query: Array.from(kindMap.entries()).map(([extensionKind, etag]) => ({
+        extensionKind,
+        etag
+      }))
+    }))
+
+    // For priority lane with a small number of entities (e.g. current + next + album + artist + context),
+    // keep heterogeneous requests in ONE single HTTP POST.
+    const heavyCount = entries.filter((e) =>
+      e.query.some((q) => HEAVY_KINDS.has(q.extensionKind))
+    ).length
+    if (
+      priority === 'high' &&
+      entries.length <= MAX_LIGHT_ENTITIES_PER_BATCH &&
+      heavyCount <= MAX_HEAVY_ENTITIES_PER_BATCH
+    ) {
+      return [entries]
+    }
+
+    // Separate heavy timeline queries into small chunks (<= 5 entities) and light queries into <= 20 entities.
+    const lightEntries: typeof entries = []
+    const heavyEntries: typeof entries = []
+    for (const entry of entries) {
+      const heavyQ = entry.query.filter((q) => HEAVY_KINDS.has(q.extensionKind))
+      const lightQ = entry.query.filter((q) => !HEAVY_KINDS.has(q.extensionKind))
+      if (lightQ.length > 0) {
+        lightEntries.push({ entityUri: entry.entityUri, query: lightQ })
+      }
+      if (heavyQ.length > 0) {
+        heavyEntries.push({ entityUri: entry.entityUri, query: heavyQ })
+      }
+    }
+
+    const batches: Array<typeof entries> = []
+    for (let i = 0; i < lightEntries.length; i += MAX_LIGHT_ENTITIES_PER_BATCH) {
+      batches.push(lightEntries.slice(i, i + MAX_LIGHT_ENTITIES_PER_BATCH))
+    }
+    for (let i = 0; i < heavyEntries.length; i += MAX_HEAVY_ENTITIES_PER_BATCH) {
+      batches.push(heavyEntries.slice(i, i + MAX_HEAVY_ENTITIES_PER_BATCH))
+    }
+    return batches
+  }
+
+  private executeBatch(
+    entityRequest: Array<{
+      entityUri: string
+      query: Array<{ extensionKind: number; etag: string }>
+    }>
+  ): Promise<void> {
+    const token = this.accessToken
+    if (!token || !this.canActivelyFetch()) {
+      return Promise.resolve()
+    }
+    const generation = this.sessionGeneration
+    const keys: string[] = []
+    for (const req of entityRequest) {
+      for (const q of req.query) {
+        const key = `${req.entityUri}|${q.extensionKind}`
+        keys.push(key)
+        this.inFlightKeys.add(key)
+      }
+    }
+
+    let keysReleased = false
+    const promiseRef: { current?: Promise<void> } = {}
+    const releaseInFlightKeys = () => {
+      if (keysReleased) {
+        return
+      }
+      keysReleased = true
+      if (generation !== this.sessionGeneration) {
+        return
+      }
+      for (const key of keys) {
+        if (
+          promiseRef.current === undefined ||
+          this.inFlightPromises.get(key) === promiseRef.current
+        ) {
+          this.inFlightKeys.delete(key)
+          this.inFlightPromises.delete(key)
+        }
+      }
+    }
+
+    const run = async (): Promise<void> => {
+      const controller = new AbortController()
+      this.activeControllers.add(controller)
+      const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
+      timeout.unref?.()
+
+      try {
+        const doFetch: FetchImpl = this.fetchImpl ?? ((url, init) => net.fetch(url, init))
+        const headers: Record<string, string> = {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/protobuf'
+        }
+        if (this.userAgent) {
+          headers['User-Agent'] = this.userAgent
+        }
+
+        const response = await doFetch(EXTENDED_METADATA_ENDPOINT, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ entityRequest }),
+          credentials: 'omit',
+          redirect: 'manual',
+          signal: controller.signal
+        })
+
+        if (generation !== this.sessionGeneration) {
+          await cancelBody(response)
+          return
+        }
+
+        if (response.status >= 300 && response.status < 400) {
+          await cancelBody(response)
+          this.recordTransientError()
+          logger.warn('extended-metadata', `Rejected unexpected redirect HTTP ${response.status}`)
+          return
+        }
+
+        if (response.status === 401 || response.status === 403) {
+          await cancelBody(response)
+          this.authBackoffUntil = Date.now() + AUTH_BACKOFF_MS
+          logger.warn(
+            'extended-metadata',
+            `Auth rejected with HTTP ${response.status}; backing off`
+          )
+          return
+        }
+
+        if (response.status === 429) {
+          const retryMs = parseRetryAfterMs(response.headers.get('retry-after'))
+          await cancelBody(response)
+          this.errorBackoffUntil = Date.now() + retryMs
+          logger.warn('extended-metadata', `Rate limited (HTTP 429); backing off ${retryMs}ms`)
+          this.scheduleLanes()
+          return
+        }
+
+        if (!response.ok) {
+          await cancelBody(response)
+          this.recordTransientError()
+          logger.warn('extended-metadata', `Request failed with HTTP ${response.status}`)
+          return
+        }
+
+        const bytes = await readBoundedBody(response, MAX_RESPONSE_BYTES)
+        if (generation !== this.sessionGeneration || !this.canActivelyFetch()) {
+          return
+        }
+
+        this.consecutiveErrors = 0
+        this.errorBackoffUntil = 0
+
+        const decodedItems = decodeBatchedExtensionResponse(bytes)
+        const hadRelinkFallbackNeeded = this.applyResponseItems(decodedItems, entityRequest)
+        if (hadRelinkFallbackNeeded) {
+          releaseInFlightKeys()
+          this.scheduleLanes()
+        }
+      } catch (error) {
+        if (generation !== this.sessionGeneration) {
+          return
+        }
+        const isAbort =
+          error instanceof Error &&
+          (error.name === 'AbortError' || error.message.toLowerCase().includes('abort'))
+        this.recordTransientError()
+        if (!isAbort) {
+          logger.warn('extended-metadata', 'Extended metadata request failed', error)
+        }
+      } finally {
+        clearTimeout(timeout)
+        this.activeControllers.delete(controller)
+        releaseInFlightKeys()
+      }
+    }
+
+    const batchPromise = run()
+    promiseRef.current = batchPromise
+    if (!keysReleased) {
+      for (const key of keys) {
+        this.inFlightPromises.set(key, batchPromise)
+      }
+    }
+    return batchPromise
+  }
+
+  private recordTransientError(): void {
+    this.consecutiveErrors = Math.min(6, this.consecutiveErrors + 1)
+    const delay = Math.min(
+      MAX_ERROR_BACKOFF_MS,
+      BASE_ERROR_BACKOFF_MS * Math.pow(2, this.consecutiveErrors - 1)
+    )
+    this.errorBackoffUntil = Date.now() + delay
+    this.scheduleLanes()
+  }
+
+  private applyResponseItems(
+    items: RawExtensionItem[],
+    requested: Array<{
+      entityUri: string
+      query: Array<{ extensionKind: number; etag: string }>
+    }>
+  ): boolean {
+    const now = Date.now()
+    // Identify invalid tracks where 179 or 10 returned 404 so bogus 185 total_plays=0 is suppressed.
+    const invalidTrackUris = new Set<string>()
+    for (const item of items) {
+      if (
+        (item.extensionKind === EXT_VISUAL_IDENTITY_TRAIT || item.extensionKind === EXT_TRACK_V4) &&
+        (item.statusCode === 404 || item.statusCode === 400)
+      ) {
+        invalidTrackUris.add(item.entityUri)
+      }
+    }
+
+    const receivedPairs = new Set<string>()
+    let needsReschedule = false
+
+    this.cache.runBatch(() => {
+      for (const item of items) {
+        if (!isSafeSpotifyKey(item.entityUri)) continue
+        receivedPairs.add(`${item.entityUri}|${item.extensionKind}`)
+
+        if (item.statusCode === 304) {
+          const refreshed = this.cache.refreshNotModified(
+            item.entityUri,
+            item.extensionKind,
+            item.etag,
+            item.cacheTtlInSeconds,
+            now
+          )
+          if (!refreshed) {
+            needsReschedule = true
+          }
+          continue
+        }
+
+        const isErrorStatus = item.statusCode !== 200
+        if (isErrorStatus) {
+          if (item.statusCode === 404 || item.statusCode === 400) {
+            this.storeNegative(
+              item.entityUri,
+              item.extensionKind,
+              item.etag,
+              item.cacheTtlInSeconds,
+              now
+            )
+            needsReschedule = true
+          }
+          continue
+        }
+
+        const payload = item.value ?? new Uint8Array(0)
+        try {
+          this.decodeAndStoreItem(item, payload, invalidTrackUris, now)
+          if (this.cache.isKindNull(item.entityUri, item.extensionKind)) {
+            needsReschedule = true
+          }
+        } catch {
+          // Isolate malformed individual payload; do not fail batch.
+        }
+      }
+
+      // If Spotify omitted a requested (entityUri, kind) from a 200 response completely, negative-cache it
+      // briefly so we don't spin in an infinite retry loop.
+      for (const req of requested) {
+        for (const q of req.query) {
+          const pair = `${req.entityUri}|${q.extensionKind}`
+          if (!receivedPairs.has(pair)) {
+            this.storeNegative(req.entityUri, q.extensionKind, '', 300, now)
+            needsReschedule = true
+          }
+        }
+      }
+    })
+
+    return needsReschedule
+  }
+
+  private storeNegative(
+    entityUri: string,
+    kind: number,
+    etag: string,
+    cacheTtlInSeconds: number,
+    now: number
+  ): void {
+    const opts = { etag, cacheTtlInSeconds, source: 'active' as const, now }
+    if (kind === EXT_THREEBAND_WAVEFORMS) {
+      this.cache.setWaveform(entityUri, null, opts)
+    } else if (kind === EXT_BEATS) {
+      this.cache.setBeats(entityUri, null, opts)
+    } else if (kind === EXT_VOCAL_ACTIVITY) {
+      this.cache.setVocals(entityUri, null, opts)
+    } else {
+      this.cache.setLightKind(entityUri, kind, null, opts)
+    }
+  }
+
+  private decodeAndStoreItem(
+    item: RawExtensionItem,
+    payload: Uint8Array,
+    invalidTrackUris: Set<string>,
+    now: number
+  ): void {
+    const opts = {
+      etag: item.etag,
+      cacheTtlInSeconds: item.cacheTtlInSeconds,
+      source: 'active' as const,
+      now
+    }
+
+    switch (item.extensionKind) {
+      case EXT_VISUAL_IDENTITY_TRAIT:
+        this.cache.setLightKind(
+          item.entityUri,
+          EXT_VISUAL_IDENTITY_TRAIT,
+          decodeVisualIdentity(payload),
+          opts
+        )
+        return
+      case EXT_CANVAS_V1:
+        this.cache.setLightKind(item.entityUri, EXT_CANVAS_V1, decodeCanvasV1(payload), opts)
+        return
+      case EXT_AUDIO_ATTRIBUTES_V2:
+        this.cache.setLightKind(
+          item.entityUri,
+          EXT_AUDIO_ATTRIBUTES_V2,
+          decodeAudioAttributesV2(payload),
+          opts
+        )
+        return
+      case EXT_ON_PLATFORM_REPUTATION_TRAIT: {
+        const rep = decodeReputationTrait(payload)
+        const isInvalidTrack =
+          item.entityUri.startsWith('spotify:track:') &&
+          (invalidTrackUris.has(item.entityUri) ||
+            this.cache.isKindNull(item.entityUri, EXT_VISUAL_IDENTITY_TRAIT) ||
+            this.cache.isKindNull(item.entityUri, EXT_TRACK_V4))
+        if (isInvalidTrack && (rep.playCount === null || rep.playCount === 0)) {
+          this.cache.setLightKind(item.entityUri, EXT_ON_PLATFORM_REPUTATION_TRAIT, null, opts)
+        } else {
+          this.cache.setLightKind(item.entityUri, EXT_ON_PLATFORM_REPUTATION_TRAIT, rep, opts)
+        }
+        return
+      }
+      case EXT_TRACK_DESCRIPTOR:
+        this.cache.setLightKind(
+          item.entityUri,
+          EXT_TRACK_DESCRIPTOR,
+          decodeTrackDescriptors(payload),
+          opts
+        )
+        return
+      case EXT_TRACK_V4:
+        this.cache.setLightKind(item.entityUri, EXT_TRACK_V4, decodeTrackV4(payload), opts)
+        return
+      case EXT_ALBUM_V4:
+        this.cache.setLightKind(item.entityUri, EXT_ALBUM_V4, decodeAlbumV4(payload), opts)
+        return
+      case EXT_PUBLISHING_METADATA_TRAIT:
+        this.cache.setLightKind(
+          item.entityUri,
+          EXT_PUBLISHING_METADATA_TRAIT,
+          decodePublishingMetadata(payload),
+          opts
+        )
+        return
+      case EXT_CONSUMPTION_EXPERIENCE_TRAIT:
+        this.cache.setLightKind(
+          item.entityUri,
+          EXT_CONSUMPTION_EXPERIENCE_TRAIT,
+          decodeConsumptionExperience(payload),
+          opts
+        )
+        return
+      case EXT_IDENTITY_TRAIT:
+        this.cache.setLightKind(
+          item.entityUri,
+          EXT_IDENTITY_TRAIT,
+          decodeIdentityTrait(payload),
+          opts
+        )
+        return
+      case EXT_LIST_METADATA_V2:
+        this.cache.setLightKind(
+          item.entityUri,
+          EXT_LIST_METADATA_V2,
+          decodeListMetadataV2(payload),
+          opts
+        )
+        return
+      case EXT_MIX_STATE:
+        this.cache.setLightKind(item.entityUri, EXT_MIX_STATE, decodeMixState(payload), opts)
+        return
+      case EXT_THREEBAND_WAVEFORMS:
+        this.cache.setWaveform(item.entityUri, decodeThreeBandWaveforms(payload), opts)
+        return
+      case EXT_BEATS:
+        this.cache.setBeats(item.entityUri, decodeBeats(payload), opts)
+        return
+      case EXT_VOCAL_ACTIVITY:
+        this.cache.setVocals(item.entityUri, decodeVocalActivity(payload), opts)
+        return
+    }
+  }
+}
+
+export const extendedMetadataFetcher = new ExtendedMetadataFetcher(extendedMetadataCache)

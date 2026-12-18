@@ -2,6 +2,139 @@ export const MAX_TIME_SYNC_RTT_MS = 5_000
 export const MAX_WALL_CLOCK_JUMP_MS = 100
 export const MIN_VALID_SERVER_TIMESTAMP_MS = 1_577_836_800_000 // 2020-01-01T00:00:00Z
 export const DEALER_ACTIVITY_THROTTLE_MS = 10_000
+export const MAX_PASSIVE_EXTENDED_METADATA_BYTES = 8 * 1024 * 1024
+export const MAX_PASSIVE_LYRICS_BYTES = 512 * 1024
+
+const getUtf8ByteLength = (text: string): number => {
+  if (typeof TextEncoder === 'function') {
+    return new TextEncoder().encode(text).byteLength
+  }
+  return text.length
+}
+
+const readBoundedStreamBytes = async (
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number
+): Promise<Uint8Array | null> => {
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let totalBytes = 0
+  try {
+    for (let result = await reader.read(); !result.done; result = await reader.read()) {
+      const value = result.value
+      if (!value || value.byteLength === 0) continue
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {})
+        return null
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  if (totalBytes === 0) {
+    return null
+  }
+  const combined = new Uint8Array(totalBytes)
+  let offset = 0
+  for (const chunk of chunks) {
+    combined.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return combined
+}
+
+export const tapBoundedResponseJson = (
+  response: Response,
+  maxBytes: number,
+  onJson: (json: unknown) => void
+): void => {
+  if (!response.ok) {
+    return
+  }
+  const rawContentLength = response.headers?.get?.('content-length')
+  if (rawContentLength !== null && rawContentLength !== undefined) {
+    const contentLength = Number(rawContentLength)
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      return
+    }
+  }
+  let cloned: Response
+  try {
+    cloned = response.clone()
+  } catch {
+    // Ignore non-cloneable responses.
+    return
+  }
+  void (async () => {
+    try {
+      if (cloned.body && typeof cloned.body.getReader === 'function') {
+        const bytes = await readBoundedStreamBytes(cloned.body, maxBytes)
+        if (!bytes) return
+        const text = new TextDecoder().decode(bytes)
+        onJson(JSON.parse(text))
+        return
+      }
+      if (typeof cloned.arrayBuffer === 'function') {
+        const buffer = await cloned.arrayBuffer()
+        if (buffer.byteLength === 0 || buffer.byteLength > maxBytes) {
+          return
+        }
+        const text = new TextDecoder().decode(buffer)
+        onJson(JSON.parse(text))
+        return
+      }
+      if (typeof cloned.text === 'function') {
+        const text = await cloned.text()
+        if (!text || text.length > maxBytes || getUtf8ByteLength(text) > maxBytes) {
+          return
+        }
+        onJson(JSON.parse(text))
+        return
+      }
+      if (typeof cloned.json === 'function') {
+        const json = await cloned.json()
+        const serialized = JSON.stringify(json)
+        if (
+          !serialized ||
+          serialized.length > maxBytes ||
+          getUtf8ByteLength(serialized) > maxBytes
+        ) {
+          return
+        }
+        onJson(json)
+      }
+    } catch {
+      // Ignore unreadable or non-JSON responses.
+    }
+  })()
+}
+
+const COLOR_LYRICS_TRACK_RE = /\/color-lyrics\/v2\/track\/([A-Za-z0-9]+)(?:\/|$)/
+
+export const extractLyricsTrackUri = (pathname: string): string | null => {
+  const match = COLOR_LYRICS_TRACK_RE.exec(pathname)
+  return match ? `spotify:track:${match[1]}` : null
+}
+
+export const ensureRightSidebarNowPlayingView = (
+  storage: Pick<Storage, 'length' | 'key' | 'setItem'> | undefined
+): void => {
+  if (!storage) {
+    return
+  }
+  try {
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i)
+      if (key && key.endsWith(':ui.right_sidebar_content')) {
+        storage.setItem(key, '"now_playing_view"')
+      }
+    }
+  } catch {
+    // Best-effort sidebar state guard.
+  }
+}
 
 export type DealerStatusEvent = 'open' | 'activity' | 'close'
 
@@ -102,9 +235,16 @@ export const handleSpotifyJsonByPath = (
       if ('tracks' in data && Array.isArray(data.tracks)) {
         ipc.send('spotify-track-data-v2', data.tracks)
       }
+      if ('episodes' in data && Array.isArray(data.episodes)) {
+        ipc.send('spotify-episode-data-v2', data.episodes)
+      }
       const trackUnion = data.trackUnion
-      if (isRecord(trackUnion) && trackUnion.canvas && trackUnion.uri) {
-        ipc.send('spotify-canvas-data', trackUnion)
+      if (isRecord(trackUnion) && typeof trackUnion.uri === 'string' && 'canvas' in trackUnion) {
+        if (isRecord(trackUnion.canvas)) {
+          ipc.send('spotify-canvas-data', trackUnion)
+        } else if (trackUnion.canvas === null) {
+          ipc.send('spotify-canvas-data', { uri: trackUnion.uri, canvas: null })
+        }
       }
     }
     return

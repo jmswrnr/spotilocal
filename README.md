@@ -50,17 +50,17 @@ Click **Open output folder** in Preferences to jump straight to where files are 
 
 | File                                      | Default | Contents                                                                                                                       |
 | ----------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `Spotilocal.txt`                          | On      | Formatted using your template (default `{track} - {artist}`). Supports `{track}`, `{artist}`, `{album}`, and `\n` line breaks. |
-| `Spotilocal_Track.txt`                    | On      | Current track, episode, or chapter title.                                                                                      |
-| `Spotilocal_Artist.txt`                   | On      | Artist names for tracks, show name for podcasts, or audiobook title/authors for chapters.                                      |
-| `Spotilocal_Album.txt`                    | On      | Album, show, or audiobook name.                                                                                                |
+| `Spotilocal.txt`                          | Off     | Formatted using your template (default `{track} - {artist}`). Supports `{track}`, `{artist}`, `{album}`, and `\n` line breaks. |
+| `Spotilocal_Track.txt`                    | Off     | Current track, episode, or chapter title.                                                                                      |
+| `Spotilocal_Artist.txt`                   | Off     | Artist names for tracks, show name for podcasts, or audiobook title/authors for chapters.                                      |
+| `Spotilocal_Album.txt`                    | Off     | Album, show, or audiobook name.                                                                                                |
 | `Spotilocal_Small.png`                    | Off     | 64px cover art.                                                                                                                |
-| `Spotilocal_Medium.png`                   | On      | 300px cover art.                                                                                                               |
+| `Spotilocal_Medium.png`                   | Off     | 300px cover art.                                                                                                               |
 | `Spotilocal_Large.png`                    | Off     | 640px cover art.                                                                                                               |
 | `Spotilocal_History.json`, `.csv`, `.txt` | Off     | Listening history for played tracks (up to 50,000 entries). CSV columns: `Track`, `Artists`, `Album`, `Time`.                  |
 
 > [!NOTE]
-> Ads always clear the text files and swap cover art to a 1px transparent PNG. When **Empty files when paused** is enabled (default), Spotilocal does the same while playback is paused. Track history files are never emptied on pause or ads.
+> Ads always clear the text files and swap cover art to a 1px transparent PNG. When **Empty files when paused** is enabled (default), Spotilocal does the same while playback is paused. Built-in file exports (`Spotilocal*.txt`, `Spotilocal_*.png`, and history files) also freeze while previewing a transition in Spotify's Mix Editor (`isTransitionPreview: true`). Track history files are never emptied on pause or ads.
 
 > [!IMPORTANT]
 > `Spotilocal_History.json` is the source file for track history. Deleting it while history is enabled will reset the `.csv` and `.txt` files on the next write. If `Spotilocal_History.json` is ever corrupted on disk, Spotilocal backs it up to a `.corrupt.<timestamp>.bak` file instead of overwriting intact `.csv` and `.txt` exports.
@@ -71,22 +71,23 @@ Open Preferences from the system tray (or menu bar on macOS). On Linux, Preferen
 
 ### File output
 
-| Setting                 | Default     | Behavior                                                                                                                                                                                                                |
-| ----------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Cover art               | On (Medium) | Master toggle plus independent size chips for Small (64px), Medium (300px), and Large (640px).                                                                                                                          |
-| Text files              | On          | Writes `Spotilocal.txt`, `Spotilocal_Track.txt`, `Spotilocal_Artist.txt`, and `Spotilocal_Album.txt`. Includes a template editor with token buttons (`+Track`, `+Artist`, `+Album`, and line break) and a live preview. |
-| Empty files when paused | On          | Blanks text files and swaps cover art to a transparent pixel when paused.                                                                                                                                               |
-| Track history           | Off         | Records played tracks to `Spotilocal_History.{json,csv,txt}`.                                                                                                                                                           |
-| Delete all history      | -           | Shown whenever history is enabled or history files exist on disk. Prompts for confirmation, then resets history files in place (or removes them if Track history is disabled) and clears session recent tracks.         |
-| Open output folder      | -           | Opens the output directory in your file manager.                                                                                                                                                                        |
+| Setting                 | Default | Behavior                                                                                                                                                                                                                |
+| ----------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Cover art               | Off     | Master toggle (enables Medium 300px when first turned on) plus independent size chips for Small (64px), Medium (300px), and Large (640px).                                                                              |
+| Text files              | Off     | Writes `Spotilocal.txt`, `Spotilocal_Track.txt`, `Spotilocal_Artist.txt`, and `Spotilocal_Album.txt`. Includes a template editor with token buttons (`+Track`, `+Artist`, `+Album`, and line break) and a live preview. |
+| Empty files when paused | On      | Blanks text files and swaps cover art to a transparent pixel when paused.                                                                                                                                               |
+| Track history           | Off     | Records played tracks to `Spotilocal_History.{json,csv,txt}`.                                                                                                                                                           |
+| Delete all history      | -       | Shown whenever history is enabled or history files exist on disk. Prompts for confirmation, then resets history files in place (or removes them if Track history is disabled) and clears session recent tracks.         |
+| Open output folder      | -       | Opens the output directory in your file manager.                                                                                                                                                                        |
 
 ### Local server and widget
 
-| Setting         | Default | Behavior                                                          |
-| --------------- | ------- | ----------------------------------------------------------------- |
-| Enabled         | On      | Starts the loopback-only HTTP and WebSocket server (`127.0.0.1`). |
-| Port            | `24872` | Port for the Web Widget, HTTP endpoints, and WebSocket server.    |
-| Copy widget URL | -       | Copies `http://127.0.0.1:<port>/web-widget/` to your clipboard.   |
+| Setting                       | Default | Behavior                                                                                                                                                                                                                                                                                                                                                                                        |
+| ----------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Enabled                       | Off     | Starts the loopback-only HTTP and WebSocket server (`127.0.0.1`).                                                                                                                                                                                                                                                                                                                               |
+| Port                          | `24872` | Port for the Web Widget, HTTP endpoints, and WebSocket server.                                                                                                                                                                                                                                                                                                                                  |
+| Copy widget URL               | -       | Copies `http://127.0.0.1:<port>/web-widget/` to your clipboard.                                                                                                                                                                                                                                                                                                                                 |
+| Allow fetching extra metadata | Off     | When enabled, allows Spotilocal to fetch opt-in extended metadata (BPM/key, 3-band waveforms, beat grids, vocals, Canvas, genres, catalog info, album/artist/context details) for local clients using `?meta=`. When off, Spotilocal makes zero extra Spotify requests while still passively capturing colors, widescreen art, basic Canvas, and synced lyrics observed during normal playback. |
 
 ### Updates and app controls
 
@@ -105,22 +106,23 @@ With **Local Server & Widget** enabled, click **Copy widget URL** in Preferences
 
 When enabled, the local server binds to `127.0.0.1` on the configured port (default `24872`), rejects non-loopback `Host` headers and non-local browser WebSocket origins, and restricts `/api/state` and `/health` CORS headers to local and `file://` origins.
 
-| Endpoint       | Protocol  | Description                                                                                                                                                                                                                         |
-| -------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/web-widget/` | HTTP GET  | Built-in OBS browser source widget.                                                                                                                                                                                                 |
-| `/api/state`   | HTTP GET  | Current `SpotilocalState` JSON snapshot (`schemaVersion: 2`). Supports opt-in query params: `?queue=5` (`true` → `5`, `0..20`, default `0`), `?previous=5` (alias `?history=5`, default `0`), `?curves=true` (Mix curves & effects, default `false`), `?transitions=false` (default `true`). |
-| `/health`      | HTTP GET  | JSON status: `{ ok, version, schemaVersion, isLoggedIn, isPlaying }`.                                                                                                                                                               |
-| `/`            | WebSocket | Live state stream. Sends an initial `{ "command": "state", "value": ... }` message, then shallow top-level `{ "command": "patch", "value": ... }` diffs. Accepts the same opt-in query params as `/api/state` plus `?patches=false` for full snapshots. |
+| Endpoint       | Protocol  | Description                                                                                                                                                                                                                                                                                                                                                                                  |
+| -------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/web-widget/` | HTTP GET  | Built-in OBS browser source widget.                                                                                                                                                                                                                                                                                                                                                          |
+| `/api/state`   | HTTP GET  | Current `SpotilocalState` JSON snapshot (`schemaVersion: 3`). Supports opt-in query params: `?queue=5` (`true` → `5`, `0..20`, default `0`), `?previous=5` (alias `?history=5`, default `0`), `?curves=true` (Mix curves & effects, default `false`), `?transitions=false` (default `true`), `?meta=...` (extended metadata fields/scopes, omitted by default), and `?waveformBins=1..4096`. |
+| `/health`      | HTTP GET  | JSON status: `{ ok, version, schemaVersion, isLoggedIn, isPlaying, capabilities: { extraMetadata, passiveLyrics } }`.                                                                                                                                                                                                                                                                        |
+| `/`            | WebSocket | Live state stream. Sends an initial `{ "command": "state", "value": ... }` message, then shallow top-level `{ "command": "patch", "value": ... }` diffs (including lossless `metaPatch` with `remove` when `?meta=` is enabled). Accepts the same opt-in query params as `/api/state` plus `?patches=false` for full snapshots.                                                              |
 
 ### State overview
 
-`/api/state` and the WebSocket stream publish the same `SpotilocalState` schema (`schemaVersion: 2`):
+`/api/state` and the WebSocket stream publish the same `SpotilocalState` schema (`schemaVersion: 3`):
 
-- Playback state: `isPlaying`, `isShuffling`, `repeatMode` (`"off"`, `"track"`, `"context"`), `positionMs`, `durationMs`, `playbackSpeed`, and clock-drift-adjusted `lastUpdatedAt`.
-- Current item (`current`): discriminated union on `type` (`"track"`, `"episode"`, `"chapter"`, `"ad"`, or `"unknown"`), including `isLocal` (decoded from `spotify:local:` URIs), `isExplicit`, multi-size `images`, and best-effort looping `canvas` video URLs (`.mp4`).
-- Context and device: active `context` (`{ uri, name }`) and best-effort Spotify Connect `device` (`name`, `type`, normalized `volume` in `0..1`, `supportsVolume`).
-- Queue and session recents: `queue` (up to 20 upcoming items, each with optional `transitionIn`) and `previous` (up to 20 recently played items from the current session, most-recent-first, kept in memory only). Opt-in on HTTP/WebSocket via `?queue=N` and `?previous=N`.
-- Transitions (`transition`): upcoming or active Spotify Mix (including Mix Editor previews) and Crossfade transitions, with per-deck timing anchors (`fromTiming`, `toTiming`), handoff timestamps, and opt-in (`?curves=true`) Mix `curves` (`volume`, `eqLow`, `eqMid`, `eqHigh`, `filter`, `filterResonance`, `noise`) and `effects` (`echo`, `delay`, `reverb`, `roll`).
+- Playback state: `isPlaying`, `isTransitionPreview`, `shuffleMode` (`"off"`, `"on"`, `"smart"`), `repeatMode` (`"off"`, `"track"`, `"context"`), `positionMs`, `durationMs`, `playbackSpeed` (`0` when paused), and clock-drift-adjusted `lastUpdatedAt`.
+- Current item (`current`): discriminated union on `type` (`"track"`, `"episode"`, `"chapter"`, `"ad"`, or `"unknown"`), including `durationMs`, `uid`, `source` (`"context"`, `"queue"`, `"autoplay"`, `"unknown"`), `playbackId`, `isLocal` (decoded from `spotify:local:` URIs), `isExplicit`, multi-size `images`, and passive looping `canvas` video URLs (`.mp4`).
+- Context and device: active `context` (`{ type, uri, name, isAutoplay }`) and best-effort Spotify Connect `device` (`name`, `type`, normalized `volume` in `0..1`, `supportsVolume`).
+- Queue and session recents: `queue` (up to 20 upcoming items, each with `uid`, `source`, `durationMs`, and optional `transitionIn`) and `previous` (up to 20 recently played items from the current session with `playbackId` and `playedAt`, most-recent-first, kept in memory only). Opt-in on HTTP/WebSocket via `?queue=N` and `?previous=N`.
+- Transitions (`transition`): upcoming or active Spotify Mix (including Mix Editor previews) and Crossfade transitions, with per-deck timing anchors (`fromTiming`, `toTiming`), Mix cue alignment fields (`fromFadeDurationMs`, `toStartMs`, `toFadeDurationMs`), handoff timestamps, and opt-in (`?curves=true`) Mix `curves` (`volume`, `eqLow`, `eqMid`, `eqHigh`, `filter`, `filterResonance`, `noise`) and `effects` (`echo`, `delay`, `reverb`, `roll`).
+- Extended metadata (`meta`, opt-in via `?meta=`): normalized buckets (`tracks`, `albums`, `artists`, `contexts`) delivering colors, widescreen art, Canvas metadata, BPM/key/Camelot audio attributes, play counts, genres, catalog info (ISRC, label, release date, popularity, languages), album details (release type, UPC, copyrights, track count), artist profiles (followers, monthly listeners, banners), context metadata (playlist owner, followers, mix state), 3-band waveforms, beat grids, vocal activity, and passive synced lyrics. Active fetching requires enabling **Allow fetching extra metadata** in Preferences. See the [extended metadata field reference](packages/client/README.md#metadata-fields) for every field, scope, and helper.
 
 ## TypeScript client
 
@@ -158,13 +160,13 @@ client.onFrame((frame) => {
 client.connect()
 ```
 
-See [packages/client/README.md](packages/client/README.md) for the full client API, subpath exports, and helper reference, browse runnable recipes in [examples/](examples/README.md), or inspect [src/renderer/web-widget/src/useReadApplicationState.tsx](src/renderer/web-widget/src/useReadApplicationState.tsx) for how the built-in Web Widget connects.
+See [packages/client/README.md](packages/client/README.md) for the full client API, [extended metadata field reference](packages/client/README.md#metadata-fields), subpath exports, and helper reference, browse runnable recipes in [examples/](examples/README.md), or inspect [src/renderer/web-widget/src/useReadApplicationState.tsx](src/renderer/web-widget/src/useReadApplicationState.tsx) for how the built-in Web Widget connects.
 
 ## Development
 
 ### How it works
 
-Spotilocal loads `open.spotify.com` in a hidden Electron window (using CastLabs Electron for Widevine CDM support) and observes the Spotify Web Player's Dealer WebSocket messages and fetch responses through a preload script. It does not make extra Spotify API requests on top of the default player. A connection watchdog monitors the session and recovers after system sleep, screen lock, or network drops.
+Spotilocal loads `open.spotify.com` in a hidden Electron window (using CastLabs Electron for Widevine CDM support) and observes the Spotify Web Player's Dealer WebSocket messages and fetch responses through a preload script. By default, it makes zero extra Spotify API requests on top of the player (only passively observing playback state, colors, widescreen art, Canvas, and lyrics). If you opt in to **Allow fetching extra metadata** in Preferences, Spotilocal additionally fetches requested extended metadata on demand in memory for connected local clients. A connection watchdog monitors the session and recovers after system sleep, screen lock, or network drops.
 
 ### Recommended IDE setup
 
@@ -217,3 +219,7 @@ Build only the `@spotilocal/client` npm package:
 ```bash
 pnpm run build:client
 ```
+
+## Disclaimer
+
+Spotilocal is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Spotify. It relies on Spotify Web Player internals that may change at any time, and is provided as-is under the [MIT License](LICENSE). By default, Spotilocal only observes the web player passively without making extra requests; enabling **Allow fetching extra metadata** sends additional on-demand metadata requests using your Spotify session, so use that option at your own risk.

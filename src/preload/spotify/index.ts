@@ -2,13 +2,18 @@ import { ipcRenderer } from 'electron'
 import {
   createDealerWsHostMatcher,
   DEALER_ACTIVITY_THROTTLE_MS,
+  ensureRightSidebarNowPlayingView,
+  extractLyricsTrackUri,
   extractRequestUrl,
   handleDealerMessageData,
   handleSpotifyJsonByPath,
   isSpotifyPlayerLocation,
+  MAX_PASSIVE_EXTENDED_METADATA_BYTES,
+  MAX_PASSIVE_LYRICS_BYTES,
   MAX_TIME_SYNC_RTT_MS,
   MAX_WALL_CLOCK_JUMP_MS,
-  parseSpotifyHttpsUrl
+  parseSpotifyHttpsUrl,
+  tapBoundedResponseJson
 } from './helpers'
 
 const tapResponseJson = (response: Response, onJson: (json: unknown) => void) => {
@@ -23,6 +28,33 @@ const tapResponseJson = (response: Response, onJson: (json: unknown) => void) =>
       .catch(() => {})
   } catch {
     // Ignore non-cloneable or non-JSON responses.
+  }
+}
+
+const tapResponseBytes = (
+  response: Response,
+  maxBytes: number,
+  onBytes: (bytes: Uint8Array) => void
+) => {
+  if (!response.ok) {
+    return
+  }
+  const contentLength = Number(response.headers?.get?.('content-length'))
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    return
+  }
+  try {
+    const cloned = response.clone()
+    void cloned
+      .arrayBuffer()
+      .then((buffer) => {
+        if (buffer.byteLength > 0 && buffer.byteLength <= maxBytes) {
+          onBytes(new Uint8Array(buffer))
+        }
+      })
+      .catch(() => {})
+  } catch {
+    // Ignore non-cloneable or unreadable binary responses.
   }
 }
 
@@ -44,6 +76,8 @@ if (isSpotifyPlayerLocation(window.location?.href)) {
     // IndexedDB cleanup is best-effort.
   }
 
+  ensureRightSidebarNowPlayingView(typeof localStorage !== 'undefined' ? localStorage : undefined)
+
   let latestTimeSyncSeq = 0
 
   if (window.fetch.toString().includes('native')) {
@@ -62,6 +96,35 @@ if (isSpotifyPlayerLocation(window.location?.href)) {
           tapResponseJson(response, (json) => {
             handleSpotifyJsonByPath(pathname, json, ipcRenderer)
           })
+          return response
+        }
+
+        if (pathname.includes('/extended-metadata/v0/extended-metadata')) {
+          const response = await superFetch(...args)
+          tapResponseBytes(response, MAX_PASSIVE_EXTENDED_METADATA_BYTES, (bytes) => {
+            ipcRenderer.send('spotify-extended-metadata', bytes)
+          })
+          return response
+        }
+
+        const lyricsTrackUri = extractLyricsTrackUri(pathname)
+        if (lyricsTrackUri) {
+          const response = await superFetch(...args)
+          if (response.ok) {
+            tapBoundedResponseJson(response, MAX_PASSIVE_LYRICS_BYTES, (json) => {
+              ipcRenderer.send('spotify-lyrics-data', {
+                trackUri: lyricsTrackUri,
+                status: response.status,
+                payload: json
+              })
+            })
+          } else if (response.status === 404) {
+            ipcRenderer.send('spotify-lyrics-data', {
+              trackUri: lyricsTrackUri,
+              status: 404,
+              payload: null
+            })
+          }
           return response
         }
 

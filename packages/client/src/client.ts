@@ -1,5 +1,6 @@
 import {
-  applySpotilocalPatch,
+  applySpotilocalMessage,
+  decodeSpotilocalMeta,
   getPlaybackFrame,
   parseSpotilocalMessage,
   type SpotilocalPlaybackFrame,
@@ -9,6 +10,9 @@ import {
   SPOTILOCAL_DEFAULT_PORT,
   SPOTILOCAL_SCHEMA_VERSION,
   type SpotilocalHealthResponse,
+  type SpotilocalMetaField,
+  type SpotilocalMetaFieldSpec,
+  type SpotilocalMetaScope,
   type SpotilocalState
 } from './types.js'
 
@@ -54,6 +58,16 @@ export interface SpotilocalStateQueryOptions {
   queue?: boolean | number
   /** Opt in to recently played `previous` items: `false`/`0` (default), `true` (`5` items), or `1..20`. */
   previous?: boolean | number
+  /**
+   * Opt in to extended metadata (`state.meta`): `true` (all fields), array of field specs
+   * (e.g. `['colors', 'audio', 'waveform:next', 'artist']`), or field-to-scope map.
+   */
+  meta?:
+    | boolean
+    | readonly SpotilocalMetaFieldSpec[]
+    | Partial<Record<SpotilocalMetaField, boolean | SpotilocalMetaScope>>
+  /** Downsample `waveform` and `vocals` to `1..4096` max-pooled bins on the server. */
+  waveformBins?: number
 }
 
 export interface SpotilocalClientOptions extends SpotilocalStateQueryOptions {
@@ -242,21 +256,51 @@ const createInternalFrameLoop = (
   }
 }
 
+let cachedTextDecoder: TextDecoder | null = null
+const getTextDecoder = (): TextDecoder => (cachedTextDecoder ??= new TextDecoder())
+
 const decodeMessageData = (data: unknown): string | unknown => {
   if (typeof data === 'string') {
     return data
   }
   if (data instanceof ArrayBuffer) {
-    return new TextDecoder().decode(data)
+    return getTextDecoder().decode(data)
   }
   if (ArrayBuffer.isView(data)) {
-    return new TextDecoder().decode(data)
+    return getTextDecoder().decode(data)
   }
   return String(data)
 }
 
 const formatUrlHost = (host: string): string =>
   host.includes(':') && !host.startsWith('[') && !host.endsWith(']') ? `[${host}]` : host
+
+const serializeMetaOption = (meta: SpotilocalStateQueryOptions['meta']): string | null => {
+  if (!meta) {
+    return null
+  }
+  if (meta === true) {
+    return 'all'
+  }
+  if (Array.isArray(meta)) {
+    const specs = meta.filter(
+      (spec): spec is string => typeof spec === 'string' && spec.trim().length > 0
+    )
+    return specs.length > 0 ? specs.join(',') : null
+  }
+  if (typeof meta === 'object') {
+    const specs: string[] = []
+    for (const [field, value] of Object.entries(meta)) {
+      if (value === true) {
+        specs.push(field)
+      } else if (typeof value === 'string' && value.trim().length > 0) {
+        specs.push(`${field}:${value.trim()}`)
+      }
+    }
+    return specs.length > 0 ? specs.join(',') : null
+  }
+  return null
+}
 
 const appendStateQueryParams = (baseUrl: string, options: SpotilocalStateQueryOptions): string => {
   const params: Array<[string, string]> = []
@@ -280,6 +324,17 @@ const appendStateQueryParams = (baseUrl: string, options: SpotilocalStateQueryOp
     if (count >= 1) {
       params.push(['previous', String(count)])
     }
+  }
+  const serializedMeta = serializeMetaOption(options.meta)
+  if (serializedMeta) {
+    params.push(['meta', serializedMeta])
+  }
+  if (
+    typeof options.waveformBins === 'number' &&
+    Number.isFinite(options.waveformBins) &&
+    options.waveformBins >= 1
+  ) {
+    params.push(['waveformBins', String(Math.min(4096, Math.floor(options.waveformBins)))])
   }
   if (params.length === 0) {
     return baseUrl
@@ -439,23 +494,22 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
         )
         return
       }
-      if (result.message.command === 'state') {
-        hasLiveSnapshot = true
-        currentState = result.message.value
-        emitState(currentState)
-      } else if (result.message.command === 'patch') {
-        if (!hasLiveSnapshot || !currentState) {
-          emitError(
-            new SpotilocalClientError(
-              'invalid_message',
-              'Received patch message before initial state snapshot'
-            )
+      const nextState = applySpotilocalMessage(
+        hasLiveSnapshot ? currentState : null,
+        result.message
+      )
+      if (!nextState) {
+        emitError(
+          new SpotilocalClientError(
+            'invalid_message',
+            'Received patch message before initial state snapshot'
           )
-          return
-        }
-        currentState = applySpotilocalPatch(currentState, result.message.value)
-        emitState(currentState)
+        )
+        return
       }
+      hasLiveSnapshot = true
+      currentState = nextState
+      emitState(currentState)
     })
 
     ws.addEventListener('error', (event) => {
@@ -608,7 +662,10 @@ export const fetchSpotilocalHealth = async (
     typeof json.version !== 'string' ||
     typeof json.schemaVersion !== 'number' ||
     typeof json.isPlaying !== 'boolean' ||
-    (json.isLoggedIn !== null && typeof json.isLoggedIn !== 'boolean')
+    (json.isLoggedIn !== null && typeof json.isLoggedIn !== 'boolean') ||
+    !isRecord(json.capabilities) ||
+    typeof json.capabilities.extraMetadata !== 'boolean' ||
+    typeof json.capabilities.passiveLyrics !== 'boolean'
   ) {
     throw new SpotilocalClientError(
       'invalid_message',
@@ -650,5 +707,9 @@ export const fetchSpotilocalState = async (
       `Spotilocal returned incompatible schemaVersion (expected ${SPOTILOCAL_SCHEMA_VERSION})`
     )
   }
-  return json as unknown as SpotilocalState
+  const decoded =
+    'meta' in json && json.meta !== undefined
+      ? { ...json, meta: decodeSpotilocalMeta(json.meta) }
+      : json
+  return decoded as unknown as SpotilocalState
 }

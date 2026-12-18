@@ -87,6 +87,7 @@ const saveCurrentTrack = (
 applicationStore.subscribe(
   (state) => ({
     isPlaying: state.isPlaying,
+    isTransitionPreview: state.isTransitionPreview,
     current: state.current,
     currentTrackUri: state.currentTrackUri,
     isStateHealthy: state.isStateHealthy,
@@ -101,9 +102,9 @@ applicationStore.subscribe(
       }
       return
     }
-    // Hold previous track text while an incoming track is briefly awaiting metadata resolution
-    // so OBS text sources do not flash blank on uncached skips.
-    if (!slice.isStateHealthy && slice.currentTrackUri) {
+    // Hold previous track text during Mix Editor transition previews or brief metadata resolution
+    // so OBS text sources stay frozen while auditioning transitions and do not flash blank on skips.
+    if (slice.isTransitionPreview || (!slice.isStateHealthy && slice.currentTrackUri)) {
       return
     }
     saveCurrentTrack(

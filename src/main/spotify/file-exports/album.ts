@@ -96,6 +96,7 @@ const saveCurrentAlbum = (
 applicationStore.subscribe(
   (state) => ({
     isPlaying: state.isPlaying,
+    isTransitionPreview: state.isTransitionPreview,
     current: state.current,
     currentTrackUri: state.currentTrackUri,
     isStateHealthy: state.isStateHealthy,
@@ -109,7 +110,7 @@ applicationStore.subscribe(
       }
       return
     }
-    if (!slice.isStateHealthy && slice.currentTrackUri) {
+    if (slice.isTransitionPreview || (!slice.isStateHealthy && slice.currentTrackUri)) {
       return
     }
     saveCurrentAlbum(

@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
   classifySpotifyLoginResponse,
+  extractBearerToken,
   isAllowedSpotifyNavigationUrl,
   isAllowedSpotifyPermission,
+  isAllowedSpotifyTokenHost,
   isSpotifyPlayerOrigin,
   resolveSafeExternalReleaseUrl
 } from './security'
@@ -186,5 +188,41 @@ describe('main process security boundaries', () => {
         statusCode: 200
       })
     ).toBeNull()
+  })
+
+  it('strictly allowlists Spotify Bearer token hosts and extracts Authorization headers case-insensitively', () => {
+    expect(isAllowedSpotifyTokenHost('https://spclient.wg.spotify.com/extended-metadata/v0')).toBe(
+      true
+    )
+    expect(isAllowedSpotifyTokenHost('https://gae2-spclient.spotify.com/color-lyrics/v2')).toBe(
+      true
+    )
+    expect(isAllowedSpotifyTokenHost('https://api-partner.spotify.com/pathfinder/v2/query')).toBe(
+      true
+    )
+    expect(isAllowedSpotifyTokenHost('https://api.spotify.com/v1/tracks')).toBe(true)
+
+    expect(isAllowedSpotifyTokenHost('http://spclient.wg.spotify.com/extended-metadata/v0')).toBe(
+      false
+    )
+    expect(isAllowedSpotifyTokenHost('https://spclient.wg.spotify.com:8443/')).toBe(false)
+    expect(isAllowedSpotifyTokenHost('https://open.spotify.com/')).toBe(false)
+    expect(isAllowedSpotifyTokenHost('https://spclient.wg.spotify.com.evil.com/')).toBe(false)
+    expect(isAllowedSpotifyTokenHost('https://evil-spclient.spotify.com.attacker.test/')).toBe(
+      false
+    )
+    expect(isAllowedSpotifyTokenHost('not-a-url')).toBe(false)
+
+    expect(extractBearerToken({ Authorization: 'Bearer token_1234567890' })).toBe(
+      'token_1234567890'
+    )
+    expect(extractBearerToken({ authorization: 'bearer   token_abcdef1234  ' })).toBe(
+      'token_abcdef1234'
+    )
+    // Rejects short/malformed/non-Bearer headers
+    expect(extractBearerToken({ Authorization: 'Bearer short' })).toBeNull()
+    expect(extractBearerToken({ Authorization: 'Basic abc123456789' })).toBeNull()
+    expect(extractBearerToken({ Authorization: 'Bearer ' })).toBeNull()
+    expect(extractBearerToken({})).toBeNull()
   })
 })

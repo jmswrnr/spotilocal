@@ -22,6 +22,8 @@ describe('User settings', async () => {
           applicationStore.setState({
             userSettings: {
               ...DEFAULT_USER_SETTINGS,
+              saveTextFiles: true,
+              saveMediumImage: true,
               emptyFilesWhenPaused: false
             }
           })
@@ -42,6 +44,8 @@ describe('User settings', async () => {
         applicationStore.setState({
           userSettings: {
             ...DEFAULT_USER_SETTINGS,
+            saveTextFiles: true,
+            saveMediumImage: true,
             emptyFilesWhenPaused: false
           }
         })
@@ -66,6 +70,8 @@ describe('User settings', async () => {
         applicationStore.setState({
           userSettings: {
             ...DEFAULT_USER_SETTINGS,
+            saveTextFiles: true,
+            saveMediumImage: true,
             emptyFilesWhenPaused: true
           }
         })

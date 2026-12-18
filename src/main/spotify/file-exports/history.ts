@@ -465,7 +465,7 @@ applicationStore.subscribe(
     currentTrackUri: state.currentTrackUri,
     currentTrackProvider: state.currentTrackProvider,
     currentTrackMetadata: state.currentTrackMetadata,
-    isTransitionPreview: state.isTransitionPreview
+    rawIsTransitionPreview: state.rawIsTransitionPreview
   }),
   (slice) => {
     if (
@@ -473,7 +473,7 @@ applicationStore.subscribe(
       slice.currentTrackUri.startsWith('spotify:track:') &&
       !isAdItem(slice.currentTrackUri, slice.currentTrackMetadata, slice.currentTrackProvider) &&
       slice.enableHistory &&
-      !slice.isTransitionPreview &&
+      !slice.rawIsTransitionPreview &&
       slice.currentPlaybackId &&
       slice.currentPlaybackId !== slice.latestStoredPlaybackId
     ) {

@@ -147,6 +147,7 @@ const saveCurrentImage = async (
 applicationStore.subscribe(
   (state) => ({
     isPlaying: state.isPlaying,
+    isTransitionPreview: state.isTransitionPreview,
     current: state.current,
     currentTrackUri: state.currentTrackUri,
     isStateHealthy: state.isStateHealthy,
@@ -156,8 +157,8 @@ applicationStore.subscribe(
     saveLargeImage: state.userSettings.saveLargeImage
   }),
   (slice) => {
-    // Hold previous track artwork while an incoming track briefly awaits metadata resolution.
-    if (!slice.isStateHealthy && slice.currentTrackUri) {
+    // Hold previous track artwork during Mix Editor transition previews or brief metadata resolution.
+    if (slice.isTransitionPreview || (!slice.isStateHealthy && slice.currentTrackUri)) {
       return
     }
     void saveCurrentImage(

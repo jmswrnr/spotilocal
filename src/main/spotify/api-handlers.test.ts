@@ -77,7 +77,11 @@ describe('Handle Spotify track data', async () => {
       const { applicationStore } = await import('../state')
       handleSpotifyTrackData(trackData)
       applicationStore.setState({
-        userSettings: DEFAULT_USER_SETTINGS
+        userSettings: {
+          ...DEFAULT_USER_SETTINGS,
+          saveTextFiles: true,
+          saveMediumImage: true
+        }
       })
 
       vi.clearAllMocks()
@@ -345,7 +349,7 @@ describe('player_state source ordering and proto3 edge cases', () => {
         'ws'
       )
       expect(applicationStore.getState().queue).toHaveLength(1)
-      expect(applicationStore.getState().isShuffling).toBe(true)
+      expect(applicationStore.getState().shuffleMode).toBe('on')
       expect(applicationStore.getState().repeatMode).toBe('track')
       expect(applicationStore.getState().context?.uri).toBe('spotify:playlist:pl1')
       expect(applicationStore.getState().device?.name).toBe('Mac')
@@ -373,7 +377,7 @@ describe('player_state source ordering and proto3 edge cases', () => {
       )
       expect(applicationStore.getState().positionMs).toBe(0)
       expect(applicationStore.getState().queue).toHaveLength(0)
-      expect(applicationStore.getState().isShuffling).toBe(false)
+      expect(applicationStore.getState().shuffleMode).toBe('off')
       expect(applicationStore.getState().repeatMode).toBe('off')
       expect(applicationStore.getState().context).toBeNull()
 

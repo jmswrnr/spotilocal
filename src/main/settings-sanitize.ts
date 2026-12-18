@@ -8,6 +8,7 @@ const BOOLEAN_USER_SETTING_KEYS: ReadonlyArray<keyof UserSettings> = [
   'saveMediumImage',
   'saveLargeImage',
   'enableWebWidget',
+  'allowExtraMetadata',
   'enableHistory',
   'runOnStartup',
   'dev_showSpotifyPlayer',
