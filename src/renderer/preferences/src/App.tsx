@@ -1031,7 +1031,7 @@ export const App = () => {
                   </CopyButton>
                   <ToggleRow
                     label="Allow fetching extra metadata"
-                    title="Sends additional on-demand metadata requests using your Spotify session for connected local apps (use at your own risk)"
+                    title="Sends additional metadata requests using your Spotify session to pre-resolve upcoming queue tracks and fetch opt-in ?meta= details for connected local apps (use at your own risk)"
                     checked={allowExtraMetadata}
                     onToggle={() =>
                       window.electron.ipcRenderer.send('set-user-settings', {

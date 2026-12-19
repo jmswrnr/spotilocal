@@ -794,10 +794,11 @@ describe('player_state source ordering and proto3 edge cases', () => {
         albumUri: 'spotify:album:req-a'
       })
 
-      // Playing requestedUri via playingUri now resolves cleanly at 0ms with live artwork
+      // Playing requestedUri via cold playingUri holds for V2 playingUri and falls back to
+      // fresh requestedUri with live artwork if paused or after the 2s unhealthy fallback timeout.
       handleSpotifyPlayerState({
         timestamp: '1000',
-        is_paused: false,
+        is_paused: true,
         position_as_of_timestamp: '0',
         duration: '200000',
         playback_id: 'pb-session2',

@@ -62,7 +62,8 @@ import {
   EXT_PUBLISHING_METADATA_TRAIT,
   EXT_THREEBAND_WAVEFORMS,
   EXT_TRACK_V4,
-  EXT_VISUAL_IDENTITY_TRAIT
+  EXT_VISUAL_IDENTITY_TRAIT,
+  gidToSpotifyUri
 } from './decoders'
 import { ExtendedMetadataCache } from './cache'
 import {
@@ -569,6 +570,150 @@ describe('Extended metadata protobuf & lyrics decoders', () => {
     expect(decodeMixState(pbVarint(1, 1))).toBe(true)
   })
 
+  it('decodes gidToSpotifyUri and full EXT_TRACK_V4 trackInfo (cover_group, legacy cover, artists, explicit)', () => {
+    // 16-byte GID -> 22-char base62 Spotify URI (rejects all-zero and wrong-length GIDs)
+    expect(gidToSpotifyUri(new Uint8Array(16), 'track')).toBeNull()
+    const lastByte61 = new Uint8Array(16)
+    lastByte61[15] = 61
+    expect(gidToSpotifyUri(lastByte61, 'album')).toBe('spotify:album:000000000000000000000Z')
+    const lastByte35 = new Uint8Array(16)
+    lastByte35[15] = 35
+    expect(gidToSpotifyUri(lastByte35, 'track')).toBe('spotify:track:000000000000000000000z')
+    expect(gidToSpotifyUri(new Uint8Array(15), 'track')).toBeNull()
+    expect(gidToSpotifyUri(new Uint8Array(17), 'track')).toBeNull()
+
+    const trackGid = new Uint8Array(16)
+    trackGid[15] = 1
+    const albumGid = new Uint8Array(16)
+    albumGid[15] = 2
+    const artistGid = new Uint8Array(16)
+    artistGid[15] = 3
+    const fileIdSmall = Uint8Array.from({ length: 20 }, (_, i) => i + 1)
+    const fileIdLarge = Uint8Array.from({ length: 20 }, (_, i) => 0xa0 + i)
+    const hexOf = (bytes: Uint8Array) =>
+      Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+
+    const fullTrackV4Bytes = concatBytes(
+      pbBytes(1, trackGid),
+      pbString(2, 'Krack (Release B)'),
+      pbMessage(
+        3,
+        pbBytes(1, albumGid),
+        pbString(2, 'Nite Versions'),
+        pbString(5, 'PIAS'),
+        pbMessage(
+          17, // cover_group (width/height are ZigZag sint32 per metadata.proto!)
+          pbMessage(1, pbBytes(1, fileIdSmall), pbVarint(2, 1), pbSint32(3, 64), pbSint32(4, 64)),
+          pbMessage(1, pbBytes(1, fileIdLarge), pbVarint(2, 2), pbSint32(3, 640), pbSint32(4, 640)),
+          pbMessage(1, pbBytes(1, fileIdLarge), pbVarint(2, 3)) // omitted width/height -> XLARGE enum (1200 > 640)
+        )
+      ),
+      pbMessage(4, pbBytes(1, artistGid), pbString(2, 'Soulwax')),
+      pbSint32(7, 326387),
+      pbVarint(9, 1), // explicit = true
+      pbString(36, 'spotify:track:0000000000000000000001')
+    )
+    const decoded = decodeTrackV4(fullTrackV4Bytes)
+    expect(decoded?.trackInfo).toEqual({
+      uri: 'spotify:track:0000000000000000000001',
+      name: 'Krack (Release B)',
+      durationMs: 326387,
+      explicit: true,
+      album: {
+        uri: 'spotify:album:0000000000000000000002',
+        name: 'Nite Versions',
+        images: [
+          {
+            width: 64,
+            height: 64,
+            url: `https://i.scdn.co/image/${hexOf(fileIdSmall)}`
+          },
+          {
+            width: 640,
+            height: 640,
+            url: `https://i.scdn.co/image/${hexOf(fileIdLarge)}`
+          },
+          {
+            width: 1200,
+            height: 1200,
+            url: `https://i.scdn.co/image/${hexOf(fileIdLarge)}`
+          }
+        ]
+      },
+      artists: [{ uri: 'spotify:artist:0000000000000000000003', name: 'Soulwax' }]
+    })
+
+    // Legacy Album.cover (field 9) fallback when cover_group (17) is absent
+    const legacyCoverBytes = concatBytes(
+      pbBytes(1, trackGid),
+      pbString(2, 'Legacy Cover Track'),
+      pbMessage(
+        3,
+        pbBytes(1, albumGid),
+        pbString(2, 'Legacy Album'),
+        pbMessage(9, pbBytes(1, fileIdLarge), pbVarint(2, 0)) // size=DEFAULT (300)
+      ),
+      pbMessage(4, pbBytes(1, artistGid), pbString(2, 'Soulwax'))
+    )
+    expect(decodeTrackV4(legacyCoverBytes)?.trackInfo?.album.images).toEqual([
+      {
+        width: 300,
+        height: 300,
+        url: `https://i.scdn.co/image/${hexOf(fileIdLarge)}`
+      }
+    ])
+
+    // Multiple cover_group fields append rather than overwriting earlier image variants
+    const multiCoverGroupBytes = concatBytes(
+      pbBytes(1, trackGid),
+      pbString(2, 'Multi CoverGroup Track'),
+      pbMessage(
+        3,
+        pbBytes(1, albumGid),
+        pbString(2, 'Multi Group Album'),
+        pbMessage(
+          17,
+          pbMessage(1, pbBytes(1, fileIdSmall), pbVarint(2, 1), pbSint32(3, 64), pbSint32(4, 64))
+        ),
+        pbMessage(
+          17,
+          pbMessage(1, pbBytes(1, fileIdLarge), pbVarint(2, 2), pbSint32(3, 640), pbSint32(4, 640))
+        )
+      ),
+      pbMessage(4, pbBytes(1, artistGid), pbString(2, 'Soulwax'))
+    )
+    expect(decodeTrackV4(multiCoverGroupBytes)?.trackInfo?.album.images).toHaveLength(2)
+
+    // Partial payloads missing artists, albumName, or albumImages omit trackInfo cleanly
+    const noArtistsBytes = concatBytes(
+      pbBytes(1, trackGid),
+      pbString(2, 'No Artist'),
+      pbMessage(3, pbBytes(1, albumGid), pbString(2, 'Album')),
+      pbSint32(8, 50)
+    )
+    expect(decodeTrackV4(noArtistsBytes)?.trackInfo).toBeUndefined()
+
+    const emptyAlbumNameBytes = concatBytes(
+      pbBytes(1, trackGid),
+      pbString(2, 'No Album Name'),
+      pbMessage(
+        3,
+        pbBytes(1, albumGid),
+        pbMessage(17, pbMessage(1, pbBytes(1, fileIdLarge), pbVarint(2, 2)))
+      ),
+      pbMessage(4, pbBytes(1, artistGid), pbString(2, 'Soulwax'))
+    )
+    expect(decodeTrackV4(emptyAlbumNameBytes)?.trackInfo).toBeUndefined()
+
+    const noAlbumImagesBytes = concatBytes(
+      pbBytes(1, trackGid),
+      pbString(2, 'No Album Images'),
+      pbMessage(3, pbBytes(1, albumGid), pbString(2, 'Album With No Art')),
+      pbMessage(4, pbBytes(1, artistGid), pbString(2, 'Soulwax'))
+    )
+    expect(decodeTrackV4(noAlbumImagesBytes)?.trackInfo).toBeUndefined()
+  })
+
   it('decodes 237 THREEBAND_WAVEFORMS, 217 BEATS, 218 VOCAL_ACTIVITY, binning, and passive color-lyrics', () => {
     // 237 packed + unpacked + clamping + binning (field 2 is window duration in ms, e.g. 20 ms)
     const wfBytes = concatBytes(
@@ -869,6 +1014,24 @@ describe('ExtendedMetadataCache', () => {
       isrc: 'USPLAY123456',
       popularity: 77,
       languages: ['en']
+    })
+
+    // Pending (undefined) primary must NOT prematurely borrow a relink counterpart's catalog
+    expect(
+      cache.getTrackCatalogWithFallback('spotify:track:pendingPrimary', ['spotify:track:playCat'])
+    ).toBeUndefined()
+    expect(cache.getTrackV4('spotify:track:playCat')?.isrc).toBe('USPLAY123456')
+
+    // Once primary receives confirmed 404 null for both 10 and 183, fallback activates cleanly
+    cache.setLightKind('spotify:track:pendingPrimary', EXT_TRACK_V4, null, { source: 'active' })
+    cache.setLightKind('spotify:track:pendingPrimary', EXT_PUBLISHING_METADATA_TRAIT, null, {
+      source: 'active'
+    })
+    expect(
+      cache.getTrackCatalogWithFallback('spotify:track:pendingPrimary', ['spotify:track:playCat'])
+    ).toMatchObject({
+      label: 'Play Label',
+      isrc: 'USPLAY123456'
     })
   })
 })
@@ -1647,5 +1810,392 @@ describe('ExtendedMetadataFetcher', () => {
     )
     await Promise.all([gen2Promise, gen2Dup])
     expect(cache.getTrackAudio('spotify:track:genRace')?.bpm).toBeCloseTo(140)
+  })
+
+  it('pre-resolves queuePreresolveUris in two EXT_TRACK_V4 hops (requested -> canonicalUri), fires hydration after batch commit, and isolates relinked 179 colors to exposedUri', async () => {
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+    const cache = new ExtendedMetadataCache()
+    const fetcher = new ExtendedMetadataFetcher(cache)
+    fetcher.setAccessToken('token-preresolve')
+
+    const hydratedEvents: Array<{
+      entityUri: string
+      cachedBeforeCallback: boolean
+      albumName: string | undefined
+    }> = []
+    let hydrationCallbackCount = 0
+    fetcher.setTrackV4HydrationHandler((entries) => {
+      hydrationCallbackCount += 1
+      for (const { entityUri, decoded } of entries) {
+        hydratedEvents.push({
+          entityUri,
+          cachedBeforeCallback: cache.getTrackV4(entityUri) !== undefined,
+          albumName: decoded.trackInfo?.album.name
+        })
+      }
+    })
+
+    const makeTrackV4Payload = (
+      trackByte: number,
+      albumByte: number,
+      artistByte: number,
+      trackName: string,
+      albumName: string,
+      canonicalUri: string
+    ) => {
+      const tGid = new Uint8Array(16)
+      tGid[15] = trackByte
+      const aGid = new Uint8Array(16)
+      aGid[15] = albumByte
+      const arGid = new Uint8Array(16)
+      arGid[15] = artistByte
+      const coverId = new Uint8Array(20).fill(albumByte)
+      return concatBytes(
+        pbBytes(1, tGid),
+        pbString(2, trackName),
+        pbMessage(
+          3,
+          pbBytes(1, aGid),
+          pbString(2, albumName),
+          pbMessage(
+            17,
+            pbMessage(1, pbBytes(1, coverId), pbVarint(2, 2), pbSint32(3, 640), pbSint32(4, 640))
+          )
+        ),
+        pbMessage(4, pbBytes(1, arGid), pbString(2, 'Soulwax')),
+        pbString(36, canonicalUri)
+      )
+    }
+
+    const qReq = 'spotify:track:qReqPre1'
+    const qCanon = 'spotify:track:qCanonPre1'
+
+    mockNetFetch
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_TRACK_V4,
+              entityUri: qReq,
+              statusCode: 200,
+              ttl: 600,
+              value: makeTrackV4Payload(1, 10, 20, 'Krack', 'Release A', qCanon)
+            }
+          ])
+        )
+      )
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_TRACK_V4,
+              entityUri: qCanon,
+              statusCode: 200,
+              ttl: 600,
+              value: makeTrackV4Payload(2, 11, 20, 'Krack', 'Release B', qCanon)
+            }
+          ])
+        )
+      )
+
+    // Zero WS ?meta= tracks — ONLY queuePreresolveUris!
+    fetcher.setDemand({
+      tracks: [],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: [qReq, qCanon],
+      queuePreresolveUris: [qReq]
+    })
+
+    await vi.advanceTimersByTimeAsync(500)
+    expect(mockNetFetch).toHaveBeenCalledTimes(2)
+    expect(hydratedEvents).toEqual([
+      { entityUri: qReq, cachedBeforeCallback: true, albumName: 'Release A' },
+      { entityUri: qCanon, cachedBeforeCallback: true, albumName: 'Release B' }
+    ])
+
+    // No further fetches once both requested & canonicalUri are cached
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(mockNetFetch).toHaveBeenCalledTimes(2)
+
+    // Relinked fallbackUri: 222 audio falls back to fallbackUri on 404, but 179 colors MUST stay
+    // strictly on exposedUri (never cross-fetch fallbackUri's colors!).
+    mockNetFetch.mockClear()
+    mockNetFetch
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_AUDIO_ATTRIBUTES_V2,
+              entityUri: 'spotify:track:playStrict',
+              statusCode: 404
+            },
+            {
+              kind: EXT_VISUAL_IDENTITY_TRAIT,
+              entityUri: 'spotify:track:playStrict',
+              statusCode: 404
+            }
+          ])
+        )
+      )
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_AUDIO_ATTRIBUTES_V2,
+              entityUri: 'spotify:track:reqStrict',
+              statusCode: 200,
+              value: pbFloat64(1, 127)
+            }
+          ])
+        )
+      )
+
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: 'spotify:track:playStrict',
+          fallbackUri: 'spotify:track:reqStrict',
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio', 'colors']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: ['spotify:track:playStrict', 'spotify:track:reqStrict']
+    })
+
+    await vi.advanceTimersByTimeAsync(150)
+    expect(mockNetFetch).toHaveBeenCalledTimes(2)
+    const fallbackBody = JSON.parse(String((mockNetFetch.mock.calls[1][1] as RequestInit).body))
+    expect(fallbackBody.entityRequest).toHaveLength(1)
+    expect(fallbackBody.entityRequest[0].entityUri).toBe('spotify:track:reqStrict')
+    expect(
+      fallbackBody.entityRequest[0].query.map((q: { extensionKind: number }) => q.extensionKind)
+    ).toEqual([EXT_AUDIO_ATTRIBUTES_V2])
+    expect(cache.getTrackAudio('spotify:track:reqStrict')?.bpm).toBeCloseTo(127)
+
+    // Medium #8: Hop 1 & Hop 2 freshness expiry (and negative-cache expiry) re-fetch cleanly
+    mockNetFetch.mockClear()
+    const expReq = 'spotify:track:qExpReq'
+    const expCanon = 'spotify:track:qExpCanon'
+    // Seed expired negative cache on both expReq & expCanon (TTL=60s, expired after 61s)
+    mockNetFetch
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_TRACK_V4,
+              entityUri: expReq,
+              statusCode: 200,
+              ttl: 60,
+              value: makeTrackV4Payload(3, 12, 20, 'Exp', 'Exp A', expCanon)
+            }
+          ])
+        )
+      )
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            { kind: EXT_TRACK_V4, entityUri: expCanon, statusCode: 404, ttl: 60 }
+          ])
+        )
+      )
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_TRACK_V4,
+              entityUri: expReq,
+              statusCode: 200,
+              ttl: 600,
+              value: makeTrackV4Payload(3, 12, 20, 'Exp', 'Exp A2', expCanon)
+            },
+            {
+              kind: EXT_TRACK_V4,
+              entityUri: expCanon,
+              statusCode: 200,
+              ttl: 600,
+              value: makeTrackV4Payload(4, 13, 20, 'Exp', 'Exp B', expCanon)
+            }
+          ])
+        )
+      )
+
+    fetcher.setDemand({
+      tracks: [],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: [expReq, expCanon],
+      queuePreresolveUris: [expReq]
+    })
+    await vi.advanceTimersByTimeAsync(500)
+    expect(mockNetFetch).toHaveBeenCalledTimes(2)
+    expect(cache.getTrackV4(expCanon)).toBeNull()
+
+    // Advance past 60s TTL (and negative-cache TTL 300s) -> re-setting demand re-fetches both hops!
+    await vi.advanceTimersByTimeAsync(305_000)
+    fetcher.setDemand({
+      tracks: [],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: [expReq, expCanon],
+      queuePreresolveUris: [expReq]
+    })
+    await vi.advanceTimersByTimeAsync(500)
+    expect(mockNetFetch).toHaveBeenCalledTimes(3)
+    expect(cache.getTrackV4(expCanon)?.trackInfo?.album.name).toBe('Exp B')
+
+    // Medium #11: priorityTrackV4Uris fetches EXT_TRACK_V4 on the 15ms high-priority lane
+    mockNetFetch.mockClear()
+    const coldDirectUri = 'spotify:track:coldDirect1'
+    mockNetFetch.mockResolvedValueOnce(
+      makeBinaryResponse(
+        buildBatchedResponse([
+          {
+            kind: EXT_TRACK_V4,
+            entityUri: coldDirectUri,
+            statusCode: 200,
+            ttl: 600,
+            value: makeTrackV4Payload(5, 14, 20, 'Cold Direct', 'Cold Album', coldDirectUri)
+          }
+        ])
+      )
+    )
+    fetcher.setDemand({
+      tracks: [],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: [coldDirectUri],
+      priorityTrackV4Uris: [coldDirectUri]
+    })
+    await vi.advanceTimersByTimeAsync(30)
+    expect(mockNetFetch).toHaveBeenCalledTimes(1)
+    expect(cache.getTrackV4(coldDirectUri)?.trackInfo?.album.name).toBe('Cold Album')
+
+    // Pass 2: batched hydration invokes handler ONCE per multi-item batch, and 304 re-emits cached trackInfo
+    mockNetFetch.mockClear()
+    hydrationCallbackCount = 0
+    hydratedEvents.length = 0
+    const batchU1 = 'spotify:track:qBatchHydrate1'
+    const batchU2 = 'spotify:track:qBatchHydrate2'
+    mockNetFetch
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_TRACK_V4,
+              entityUri: batchU1,
+              statusCode: 200,
+              etag: 'bh1',
+              ttl: 60,
+              value: makeTrackV4Payload(6, 15, 20, 'Batch 1', 'Batch Alb 1', batchU1)
+            },
+            {
+              kind: EXT_TRACK_V4,
+              entityUri: batchU2,
+              statusCode: 200,
+              etag: 'bh2',
+              ttl: 60,
+              value: makeTrackV4Payload(7, 16, 20, 'Batch 2', 'Batch Alb 2', batchU2)
+            }
+          ])
+        )
+      )
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            { kind: EXT_TRACK_V4, entityUri: batchU1, statusCode: 304, etag: 'bh1-new', ttl: 600 },
+            { kind: EXT_TRACK_V4, entityUri: batchU2, statusCode: 304, etag: 'bh2-new', ttl: 600 }
+          ])
+        )
+      )
+    fetcher.setDemand({
+      tracks: [],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: [batchU1, batchU2],
+      queuePreresolveUris: [batchU1, batchU2]
+    })
+    await vi.advanceTimersByTimeAsync(300)
+    expect(hydrationCallbackCount).toBe(1)
+    expect(hydratedEvents.map((e) => e.entityUri)).toEqual([batchU1, batchU2])
+
+    // After 61s TTL expiry, 304 Not Modified refreshes AND re-invokes batched hydration handler once!
+    await vi.advanceTimersByTimeAsync(61_000)
+    hydrationCallbackCount = 0
+    hydratedEvents.length = 0
+    fetcher.setDemand({
+      tracks: [],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: [batchU1, batchU2],
+      queuePreresolveUris: [batchU1, batchU2]
+    })
+    await vi.advanceTimersByTimeAsync(300)
+    expect(hydrationCallbackCount).toBe(1)
+    expect(hydratedEvents.map((e) => e.entityUri)).toEqual([batchU1, batchU2])
+
+    // Pass 2: k10=404 alone (from queue pre-resolve) while k183 is undefined must NOT emit premature catalog: null;
+    // and trackInfo-only k10 (zero catalog fields) keeps isKindNull=false (preserving valid stats) while falling back!
+    const onlyK10NullUri = 'spotify:track:onlyK10Null'
+    const onlyK10NullFallback = 'spotify:track:onlyK10NullFallback'
+    cache.setLightKind(onlyK10NullUri, EXT_TRACK_V4, null, { source: 'active' })
+    cache.setLightKind(onlyK10NullFallback, EXT_TRACK_V4, null, { source: 'active' })
+    expect(cache.getTrackCatalog(onlyK10NullUri)).toBeUndefined()
+    expect(cache.getTrackCatalogWithFallback(onlyK10NullUri, [onlyK10NullFallback])).toBeUndefined()
+    cache.setLightKind(onlyK10NullUri, EXT_PUBLISHING_METADATA_TRAIT, null, { source: 'active' })
+    expect(cache.getTrackCatalog(onlyK10NullUri)).toBeNull()
+
+    const trackInfoOnlyUri = 'spotify:track:trackInfoOnly1'
+    const trackInfoFallbackUri = 'spotify:track:trackInfoFallback1'
+    const trackInfoOnlyPayload = concatBytes(
+      pbBytes(1, Uint8Array.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8])),
+      pbString(2, 'Sparse Track'),
+      pbMessage(
+        3,
+        pbBytes(1, Uint8Array.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 18])),
+        pbString(2, 'Sparse Album'),
+        pbMessage(
+          17,
+          pbMessage(
+            1,
+            pbBytes(1, new Uint8Array(20).fill(0x55)),
+            pbVarint(2, 2),
+            pbSint32(3, 640),
+            pbSint32(4, 640)
+          )
+        )
+      ),
+      pbMessage(
+        4,
+        pbBytes(1, Uint8Array.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 28])),
+        pbString(2, 'Sparse Artist')
+      )
+    )
+    const decodedSparse = decodeTrackV4(trackInfoOnlyPayload)
+    expect(decodedSparse?.trackInfo?.name).toBe('Sparse Track')
+    cache.setLightKind(trackInfoOnlyUri, EXT_TRACK_V4, decodedSparse, { source: 'active' })
+    expect(cache.isKindNull(trackInfoOnlyUri, EXT_TRACK_V4)).toBe(false)
+    expect(cache.isTrackV4CatalogEmpty(trackInfoOnlyUri)).toBe(true)
+    expect(cache.getTrackCatalog(trackInfoOnlyUri)).toBeUndefined()
+    cache.setLightKind(trackInfoFallbackUri, EXT_TRACK_V4, cache.getTrackV4(batchU1)!, {
+      source: 'active'
+    })
+    expect(
+      cache.getTrackCatalogWithFallback(trackInfoOnlyUri, [trackInfoFallbackUri])?.canonicalUri
+    ).toBe(batchU1)
   })
 })

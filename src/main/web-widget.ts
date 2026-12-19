@@ -26,11 +26,18 @@ import { is } from '@electron-toolkit/utils'
 import { join } from 'node:path'
 import { shallow } from 'zustand/shallow'
 import { logger } from './logger'
-import { getActiveTransitionRawTrackUris, getPlayingTrackUris } from './spotify/api-handlers'
+import {
+  getActiveTransitionRawTrackUris,
+  getPlayingTrackUris,
+  getRequestedTrackUris,
+  handleSpotifyTrackDataV1
+} from './spotify/api-handlers'
+import { isSyntheticTrack } from './spotify/image-url'
 import {
   canonicalizeContextUriForFetch,
   extendedMetadataCache,
   extendedMetadataFetcher,
+  HydratedTrackV4Entry,
   MetadataDemand,
   SpotilocalBeatsWire,
   SpotilocalVocalsWire,
@@ -46,6 +53,7 @@ const WS_MAX_BUFFERED_BYTES = 1_048_576 // 1 MiB slow-consumer cap
 const WS_MAX_BUFFERED_BYTES_TIMELINE = 4_194_304 // 4 MiB cap for timeline-opted sockets
 const DEFAULT_OPT_IN_LIST_LIMIT = 5
 const MAX_OPT_IN_LIST_LIMIT = 20
+const QUEUE_PRERESOLVE_LIMIT = 10
 const MAX_WAVEFORM_BINS = 4_096
 const MAX_UNBINNED_TIMELINE_TRACKS = 5
 const QUEUE_PREFETCH_BUFFER = 2
@@ -464,32 +472,127 @@ const getPlayingUriCandidates = (exposedUri: string, state: UserExposedState): s
       candidates.push(uri)
     }
   }
+  let suppressAliasFallback = false
   const appState = applicationStore.getState()
-  if (state.current && state.current.type === 'track' && state.current.uri === exposedUri) {
-    addUnique(appState.currentTrackUri)
+  const isExposedCurrent = Boolean(
+    state.current && state.current.type === 'track' && state.current.uri === exposedUri
+  )
+  if (isExposedCurrent) {
+    const isHealthyCurrentMatch = Boolean(
+      appState.isStateHealthy &&
+      (!appState.currentTrackUri || appState.resolvedForTrackUri === appState.currentTrackUri) &&
+      (!appState.currentPlaybackId || state.current!.playbackId === appState.currentPlaybackId)
+    )
+    if (isHealthyCurrentMatch) {
+      const currentRawUri = appState.currentTrackUri ?? appState.resolvedForTrackUri
+      if (currentRawUri === exposedUri) {
+        // Exposed URI IS already the active playing URI (including across bare pauses where
+        // `currentTrackUri` is cleared while `resolvedForTrackUri` persists) — never override it
+        // with a stale multi-hop alias (A -> B -> C) from an earlier play.
+        suppressAliasFallback = true
+      } else {
+        addUnique(currentRawUri)
+      }
+    } else if (
+      (!appState.isStateHealthy || !appState.currentTrackUri) &&
+      appState.current &&
+      appState.current.type === 'track' &&
+      appState.current.uri === exposedUri &&
+      appState.current.playbackId === state.current!.playbackId &&
+      appState.resolvedForTrackUri
+    ) {
+      // While holding the prior healthy track during an unhealthy wait, consult the held track's
+      // own `resolvedForTrackUri` rather than incoming `currentTrackUri` or stale alias history.
+      if (appState.resolvedForTrackUri === exposedUri) {
+        suppressAliasFallback = true
+      } else {
+        addUnique(appState.resolvedForTrackUri)
+      }
+    }
   }
   const activeRaw = getActiveTransitionRawTrackUris()
-  if (activeRaw && state.transition?.status === 'active') {
+  if (
+    activeRaw &&
+    state.transition?.status === 'active' &&
+    activeRaw.fromExposedUri === state.transition.from.uri &&
+    activeRaw.toExposedUri === state.transition.to.uri
+  ) {
     if (state.transition.from.uri === exposedUri) {
-      addUnique(activeRaw.fromRawTrackUri)
+      if (activeRaw.fromRawTrackUri === exposedUri) {
+        suppressAliasFallback = true
+      } else {
+        addUnique(activeRaw.fromRawTrackUri)
+      }
     }
     if (state.transition.to.uri === exposedUri) {
-      addUnique(activeRaw.toRawTrackUri)
+      if (activeRaw.toRawTrackUri === exposedUri) {
+        suppressAliasFallback = true
+      } else {
+        addUnique(activeRaw.toRawTrackUri)
+      }
     }
   }
-  for (const playingUri of getPlayingTrackUris(exposedUri)) {
-    addUnique(playingUri)
+  if (
+    appState.isStateHealthy &&
+    appState.queueNextTracks?.some(
+      (entry) =>
+        entry?.uri === exposedUri &&
+        typeof entry.metadata?.requested_uri === 'string' &&
+        entry.metadata.requested_uri !== exposedUri
+    )
+  ) {
+    suppressAliasFallback = true
+  }
+  if (!suppressAliasFallback) {
+    for (const playingUri of getPlayingTrackUris(exposedUri)) {
+      addUnique(playingUri)
+    }
+  }
+  return candidates
+}
+
+const getRequestedUriCandidates = (exposedUri: string, state: UserExposedState): string[] => {
+  const candidates: string[] = []
+  const addUnique = (uri: string | undefined) => {
+    if (uri && uri !== exposedUri && !candidates.includes(uri)) {
+      candidates.push(uri)
+    }
+  }
+  const appState = applicationStore.getState()
+  if (
+    appState.isStateHealthy &&
+    state.current &&
+    state.current.type === 'track' &&
+    state.current.uri === exposedUri &&
+    (!appState.currentTrackUri || appState.currentTrackUri === exposedUri) &&
+    appState.resolvedForTrackUri === exposedUri &&
+    (!appState.currentPlaybackId || state.current.playbackId === appState.currentPlaybackId)
+  ) {
+    addUnique(appState.currentTrackMetadata?.requested_uri)
+  }
+  if (appState.isStateHealthy && appState.queueNextTracks) {
+    for (const nextItem of appState.queueNextTracks) {
+      if (nextItem?.uri === exposedUri) {
+        addUnique(nextItem.metadata?.requested_uri)
+      }
+    }
+  }
+  for (const requestedUri of getRequestedTrackUris(exposedUri)) {
+    addUnique(requestedUri)
   }
   return candidates
 }
 
 const resolveRelinkedField = <T>(
   primaryUris: readonly string[],
-  fallbackUri: string,
+  fallbackUris: readonly string[],
   getter: (uri: string) => T | null | undefined,
-  treatPrimaryNullAsFinal = false
+  options?: { treatPrimaryNullAsFinal?: boolean; allowPendingFallback?: boolean }
 ): T | null | undefined => {
+  const treatPrimaryNullAsFinal = Boolean(options?.treatPrimaryNullAsFinal)
+  const allowPendingFallback = Boolean(options?.allowPendingFallback)
   let sawPrimaryNull = false
+  let sawPrimaryPending = false
   for (const uri of primaryUris) {
     const val = getter(uri)
     if (val !== undefined && val !== null) {
@@ -497,13 +600,27 @@ const resolveRelinkedField = <T>(
     }
     if (val === null) {
       sawPrimaryNull = true
+    } else {
+      sawPrimaryPending = true
     }
   }
-  const fallbackVal = getter(fallbackUri)
-  if (fallbackVal !== undefined) {
-    return fallbackVal
+  if (primaryUris.length > 0 && sawPrimaryPending && !sawPrimaryNull && !allowPendingFallback) {
+    return undefined
   }
-  if (sawPrimaryNull && (treatPrimaryNullAsFinal || primaryUris.length === 0)) {
+  let sawFallbackNull = false
+  for (const fallbackUri of fallbackUris) {
+    const fallbackVal = getter(fallbackUri)
+    if (fallbackVal !== undefined && fallbackVal !== null) {
+      return fallbackVal
+    }
+    if (fallbackVal === null) {
+      sawFallbackNull = true
+    }
+  }
+  if (sawPrimaryNull && (treatPrimaryNullAsFinal || fallbackUris.length === 0 || sawFallbackNull)) {
+    return null
+  }
+  if (primaryUris.length === 0 && sawFallbackNull) {
     return null
   }
   return undefined
@@ -511,16 +628,20 @@ const resolveRelinkedField = <T>(
 
 const resolveDescriptiveField = <T>(
   exposedUri: string,
-  playingUris: readonly string[],
-  getter: (uri: string) => T | null | undefined
+  fallbackUris: readonly string[],
+  getter: (uri: string) => T | null | undefined,
+  allowPendingFallback = false
 ): T | null | undefined => {
   const direct = getter(exposedUri)
   if (direct !== undefined && direct !== null) {
     return direct
   }
+  if (direct === undefined && !allowPendingFallback) {
+    return undefined
+  }
   let sawFallbackNull = false
-  for (const playingUri of playingUris) {
-    const val = getter(playingUri)
+  for (const fallbackUri of fallbackUris) {
+    const val = getter(fallbackUri)
     if (val !== undefined && val !== null) {
       return val
     }
@@ -528,7 +649,7 @@ const resolveDescriptiveField = <T>(
       sawFallbackNull = true
     }
   }
-  if (direct === null && (playingUris.length === 0 || sawFallbackNull)) {
+  if (direct === null && (fallbackUris.length === 0 || sawFallbackNull)) {
     return null
   }
   return undefined
@@ -702,6 +823,13 @@ export const projectWireMeta = (
     if (item.type === 'track' && item.isLocal) continue
 
     const playingUris = item.type === 'track' ? getPlayingUriCandidates(uri, state) : []
+    const requestedUris =
+      item.type === 'track' && playingUris.length === 0 ? getRequestedUriCandidates(uri, state) : []
+    const audioPrimaryUris = playingUris.length > 0 ? playingUris : [uri]
+    const audioFallbackUris = playingUris.length > 0 ? [uri] : requestedUris
+    const allowAudioPendingFallback = playingUris.length > 0
+    const descFallbackUris = playingUris.length > 0 ? playingUris : requestedUris
+    const allowExtraMetadata = applicationStore.getState().userSettings.allowExtraMetadata
     const entry: WireTrackMeta = {}
     let hasAnyField = false
 
@@ -709,77 +837,101 @@ export const projectWireMeta = (
       let val: unknown = undefined
       switch (field) {
         case 'colors':
-          val = resolveDescriptiveField(uri, playingUris, (u) =>
-            extendedMetadataCache.getTrackColors(u)
-          )
+          // Colors & widescreen belong strictly to the displayed release artwork.
+          val = extendedMetadataCache.getTrackColors(uri)
           break
         case 'widescreen':
-          val = resolveDescriptiveField(uri, playingUris, (u) =>
-            extendedMetadataCache.getTrackWidescreen(u)
-          )
+          val = extendedMetadataCache.getTrackWidescreen(uri)
           break
         case 'canvas':
           if (item.type === 'track') {
-            val = resolveDescriptiveField(uri, playingUris, (u) =>
-              extendedMetadataCache.getTrackCanvas(u)
-            )
+            // When `allowExtraMetadata` is OFF, Canvas is passive-only (observed on Spotify's
+            // `playingUri` request). Treat a primary confirmed 404 (`null`) as final and allow
+            // pending fallback across linked URIs (matching `lyrics`). When ON, actively fetched
+            // Canvas queries `exposedUri` first with 404 fallback to `descFallbackUris`.
+            val = allowExtraMetadata
+              ? resolveDescriptiveField(
+                  uri,
+                  descFallbackUris,
+                  (u) => extendedMetadataCache.getTrackCanvas(u),
+                  false
+                )
+              : resolveRelinkedField(
+                  audioPrimaryUris,
+                  audioFallbackUris,
+                  (u) => extendedMetadataCache.getTrackCanvas(u),
+                  { treatPrimaryNullAsFinal: true, allowPendingFallback: true }
+                )
           }
           break
         case 'audio':
           if (item.type === 'track') {
-            val = resolveRelinkedField(playingUris, uri, (u) =>
-              extendedMetadataCache.getTrackAudio(u)
+            val = resolveRelinkedField(
+              audioPrimaryUris,
+              audioFallbackUris,
+              (u) => extendedMetadataCache.getTrackAudio(u),
+              { allowPendingFallback: allowAudioPendingFallback }
             )
           }
           break
         case 'stats':
           if (item.type === 'track') {
-            val = resolveDescriptiveField(uri, playingUris, (u) =>
+            val = resolveDescriptiveField(uri, descFallbackUris, (u) =>
               extendedMetadataCache.getTrackStats(u)
             )
           }
           break
         case 'genres':
           if (item.type === 'track') {
-            val = resolveDescriptiveField(uri, playingUris, (u) =>
+            val = resolveDescriptiveField(uri, descFallbackUris, (u) =>
               extendedMetadataCache.getTrackGenres(u)
             )
           }
           break
         case 'catalog':
           if (item.type === 'track') {
-            val = extendedMetadataCache.getTrackCatalogWithFallback(uri, playingUris)
+            val = extendedMetadataCache.getTrackCatalogWithFallback(uri, descFallbackUris)
           }
           break
         case 'waveform':
           if (item.type === 'track') {
-            val = resolveRelinkedField(playingUris, uri, (u) =>
-              extendedMetadataCache.getTrackWaveformWire(u, options.waveformBins)
+            val = resolveRelinkedField(
+              audioPrimaryUris,
+              audioFallbackUris,
+              (u) => extendedMetadataCache.getTrackWaveformWire(u, options.waveformBins),
+              { allowPendingFallback: allowAudioPendingFallback }
             )
           }
           break
         case 'beats':
           if (item.type === 'track') {
-            val = resolveRelinkedField(playingUris, uri, (u) =>
-              extendedMetadataCache.getTrackBeatsWire(u)
+            val = resolveRelinkedField(
+              audioPrimaryUris,
+              audioFallbackUris,
+              (u) => extendedMetadataCache.getTrackBeatsWire(u),
+              { allowPendingFallback: allowAudioPendingFallback }
             )
           }
           break
         case 'vocals':
           if (item.type === 'track') {
-            val = resolveRelinkedField(playingUris, uri, (u) =>
-              extendedMetadataCache.getTrackVocalsWire(u, options.waveformBins)
+            val = resolveRelinkedField(
+              audioPrimaryUris,
+              audioFallbackUris,
+              (u) => extendedMetadataCache.getTrackVocalsWire(u, options.waveformBins),
+              { allowPendingFallback: allowAudioPendingFallback }
             )
           }
           break
         case 'lyrics':
           if (item.type === 'track') {
-            // Passive lyrics are captured from Spotify's own request on playingUri.
+            // Lyrics are always passive-only; allow pending fallback across linked URIs
+            // while still treating a confirmed primary 404 (null) as final.
             val = resolveRelinkedField(
-              playingUris,
-              uri,
+              audioPrimaryUris,
+              audioFallbackUris,
               (u) => extendedMetadataCache.getTrackLyrics(u),
-              true
+              { treatPrimaryNullAsFinal: true, allowPendingFallback: true }
             )
           }
           break
@@ -1131,6 +1283,7 @@ const buildOneShotMetaDemand = (
     {
       exposedUri: string
       playingUri?: string
+      fallbackUri?: string
       itemType: TrackDemandTarget['itemType']
       isLocal: boolean
       fields: Set<SpotilocalMetaField>
@@ -1157,9 +1310,14 @@ const buildOneShotMetaDemand = (
       if (!target) {
         const playingCandidates =
           item.type === 'track' ? getPlayingUriCandidates(item.uri, state) : []
+        const requestedCandidates =
+          item.type === 'track' && playingCandidates.length === 0
+            ? getRequestedUriCandidates(item.uri, state)
+            : []
         target = {
           exposedUri: item.uri,
           playingUri: playingCandidates[0],
+          fallbackUri: requestedCandidates[0],
           itemType: item.type,
           isLocal: false,
           fields: new Set(),
@@ -1376,13 +1534,61 @@ const DEFAULT_SUBSCRIPTION_OPTIONS: StateProjectionOptions = parseStateQueryOpti
   new URLSearchParams()
 )
 
+const collectQueuePreresolveUris = (appState: ApplicationState): string[] => {
+  const nextTracks = appState.queueNextTracks
+  if (!nextTracks || nextTracks.length === 0) {
+    return []
+  }
+  const uris: string[] = []
+  const seen = new Set<string>()
+  for (const entry of nextTracks) {
+    if (!entry || typeof entry.uri !== 'string' || !entry.uri.startsWith('spotify:track:')) {
+      continue
+    }
+    const meta = entry.metadata
+    if (
+      meta?.hidden === 'true' ||
+      meta?.removed === 'true' ||
+      meta?.hidden_in_queue === 'true' ||
+      meta?.is_advertisement === 'true' ||
+      entry.provider === 'ad' ||
+      entry.provider === 'interruption' ||
+      (Array.isArray(entry.removed) && entry.removed.length > 0)
+    ) {
+      continue
+    }
+    if (seen.has(entry.uri)) {
+      continue
+    }
+    seen.add(entry.uri)
+    uris.push(entry.uri)
+    if (uris.length >= QUEUE_PRERESOLVE_LIMIT) {
+      break
+    }
+  }
+  return uris
+}
+
+const hasDirectLiveTrackArtwork = (appState: ApplicationState, uri: string): boolean => {
+  const existing = Object.hasOwn(appState.trackMap, uri) ? appState.trackMap[uri] : undefined
+  return Boolean(
+    existing &&
+    existing.uri === uri &&
+    !isSyntheticTrack(existing) &&
+    Object.hasOwn(appState.albumMap, existing.albumUri) &&
+    Object.hasOwn(appState.imageUriUrlMap, existing.albumUri)
+  )
+}
+
 const recomputeMetaDemand = () => {
   const state = lastHealthyState
+  const appState = applicationStore.getState()
   const trackTargets = new Map<
     string,
     {
       exposedUri: string
       playingUri?: string
+      fallbackUri?: string
       itemType: TrackDemandTarget['itemType']
       isLocal: boolean
       fields: Set<SpotilocalMetaField>
@@ -1393,6 +1599,32 @@ const recomputeMetaDemand = () => {
   const artistPriority = new Map<string, 'high' | 'low'>()
   let wantsContext = false
 
+  const addTrackDemandByUri = (
+    exposedUri: string,
+    itemType: TrackDemandTarget['itemType'],
+    field: SpotilocalMetaField,
+    priority: 'high' | 'low',
+    opts?: { playingUri?: string; fallbackUri?: string }
+  ) => {
+    let target = trackTargets.get(exposedUri)
+    if (!target) {
+      target = {
+        exposedUri,
+        playingUri: opts?.playingUri,
+        fallbackUri: opts?.fallbackUri,
+        itemType,
+        isLocal: false,
+        fields: new Set(),
+        priority
+      }
+      trackTargets.set(exposedUri, target)
+    }
+    target.fields.add(field)
+    if (priority === 'high') {
+      target.priority = 'high'
+    }
+  }
+
   const addTrackDemand = (
     item: SpotilocalCurrent | SpotilocalPlayableItem | null | undefined,
     field: SpotilocalMetaField,
@@ -1400,24 +1632,20 @@ const recomputeMetaDemand = () => {
   ) => {
     if (!item || item.type === 'ad') return
     if (item.type === 'track' && item.isLocal) return
-    let target = trackTargets.get(item.uri)
-    if (!target) {
+    if (!trackTargets.has(item.uri)) {
       const playingCandidates =
         item.type === 'track' ? getPlayingUriCandidates(item.uri, state) : []
-      target = {
-        exposedUri: item.uri,
+      const requestedCandidates =
+        item.type === 'track' && playingCandidates.length === 0
+          ? getRequestedUriCandidates(item.uri, state)
+          : []
+      addTrackDemandByUri(item.uri, item.type, field, priority, {
         playingUri: playingCandidates[0],
-        itemType: item.type,
-        isLocal: item.type === 'track' ? item.isLocal : false,
-        fields: new Set(),
-        priority
-      }
-      trackTargets.set(item.uri, target)
+        fallbackUri: requestedCandidates[0]
+      })
+      return
     }
-    target.fields.add(field)
-    if (priority === 'high') {
-      target.priority = 'high'
-    }
+    addTrackDemandByUri(item.uri, item.type, field, priority)
   }
 
   const addAlbumDemand = (uri: string | null | undefined, priority: 'high' | 'low') => {
@@ -1439,12 +1667,24 @@ const recomputeMetaDemand = () => {
   const applyItemForField = (
     item: SpotilocalCurrent | SpotilocalPlayableItem | null | undefined,
     field: SpotilocalMetaField,
-    priority: 'high' | 'low'
+    priority: 'high' | 'low',
+    prewarmCanonical = false
   ) => {
     if (!item || item.type === 'ad') return
     if (field === 'album') {
       if (item.type === 'track' && !item.isLocal) {
         addAlbumDemand(item.album.uri, priority)
+        if (prewarmCanonical) {
+          const canonicalUri = extendedMetadataCache.getTrackV4(item.uri)?.canonicalUri
+          if (canonicalUri && canonicalUri !== item.uri) {
+            const canonTrack = Object.hasOwn(appState.trackMap, canonicalUri)
+              ? appState.trackMap[canonicalUri]
+              : undefined
+            if (canonTrack && canonTrack.uri === canonicalUri && !isSyntheticTrack(canonTrack)) {
+              addAlbumDemand(canonTrack.albumUri, 'low')
+            }
+          }
+        }
       }
       return
     }
@@ -1453,6 +1693,19 @@ const recomputeMetaDemand = () => {
         for (const artist of item.artists) {
           addArtistDemand(artist.uri, priority)
         }
+        if (prewarmCanonical) {
+          const canonicalUri = extendedMetadataCache.getTrackV4(item.uri)?.canonicalUri
+          if (canonicalUri && canonicalUri !== item.uri) {
+            const canonTrack = Object.hasOwn(appState.trackMap, canonicalUri)
+              ? appState.trackMap[canonicalUri]
+              : undefined
+            if (canonTrack && canonTrack.uri === canonicalUri && !isSyntheticTrack(canonTrack)) {
+              for (const artistUri of canonTrack.artistUris) {
+                addArtistDemand(artistUri, 'low')
+              }
+            }
+          }
+        }
       }
       return
     }
@@ -1460,8 +1713,18 @@ const recomputeMetaDemand = () => {
       return
     }
     addTrackDemand(item, field, priority)
+    // When a queued/upcoming track has a distinct `EXT_TRACK_V4.canonicalUri`, pre-warm the
+    // demanded fields (waveform, beats, colors, audio, etc.) on `canonicalUri` too so switching
+    // into a relinked track renders with zero flash (while keeping `item.uri` warm for non-relinked tracks).
+    if (prewarmCanonical && item.type === 'track' && !item.isLocal) {
+      const canonicalUri = extendedMetadataCache.getTrackV4(item.uri)?.canonicalUri
+      if (canonicalUri && canonicalUri !== item.uri && canonicalUri.startsWith('spotify:track:')) {
+        addTrackDemandByUri(canonicalUri, 'track', field, 'low', { fallbackUri: item.uri })
+      }
+    }
   }
 
+  const currentDemandedTrackFields = new Set<SpotilocalMetaField>()
   for (const client of wss.clients) {
     if (client.readyState !== WebSocket.OPEN) continue
     const sub = clientSubscriptions.get(client)
@@ -1476,7 +1739,8 @@ const recomputeMetaDemand = () => {
     const applyForClient = (
       item: SpotilocalCurrent | SpotilocalPlayableItem | null | undefined,
       field: SpotilocalMetaField,
-      priority: 'high' | 'low'
+      priority: 'high' | 'low',
+      prewarmCanonical = false
     ) => {
       if (!item || item.type === 'ad') return
       if (
@@ -1486,7 +1750,7 @@ const recomputeMetaDemand = () => {
       ) {
         return
       }
-      applyItemForField(item, field, priority)
+      applyItemForField(item, field, priority, prewarmCanonical)
     }
 
     for (const [rawField, scope] of Object.entries(metaOpts) as Array<
@@ -1495,6 +1759,9 @@ const recomputeMetaDemand = () => {
       if (rawField === 'context') {
         wantsContext = true
         continue
+      }
+      if (rawField !== 'album' && rawField !== 'artist') {
+        currentDemandedTrackFields.add(rawField)
       }
 
       // 1. Current + active transition decks -> high priority
@@ -1508,25 +1775,25 @@ const recomputeMetaDemand = () => {
       if (scope === 'current') {
         // Low-priority pre-warm next incoming track so track changes & transitions are instant
         // with zero extra WS traffic.
-        applyForClient(state.queue[0], rawField, 'low')
+        applyForClient(state.queue[0], rawField, 'low', true)
         if (sub.options.transitions && state.transition?.status === 'upcoming') {
-          applyForClient(state.transition.to, rawField, 'low')
+          applyForClient(state.transition.to, rawField, 'low', true)
         }
       } else {
         // `:next` / `:queue` / `:all` -> immediate next track(s) at high priority even when `queue === 0`
-        applyForClient(state.queue[0], rawField, 'high')
+        applyForClient(state.queue[0], rawField, 'high', true)
         if (sub.options.transitions && state.transition?.status === 'upcoming') {
-          applyForClient(state.transition.to, rawField, 'high')
+          applyForClient(state.transition.to, rawField, 'high', true)
         }
 
         if (scope === 'next' || sub.options.queue <= 0) {
           // Low-priority pre-warm `queue[1]` so an "Up Next" display is instant on track change.
-          applyForClient(state.queue[1], rawField, 'low')
+          applyForClient(state.queue[1], rawField, 'low', true)
         } else {
           // `:queue` / `:all` with `queue > 0` -> bounded to `client.options.queue` (+2 pre-queue buffer)
           const queueLimit = Math.min(state.queue.length, sub.options.queue + QUEUE_PREFETCH_BUFFER)
           for (let i = 1; i < queueLimit; i++) {
-            applyForClient(state.queue[i], rawField, 'low')
+            applyForClient(state.queue[i], rawField, 'low', true)
           }
         }
 
@@ -1541,7 +1808,7 @@ const recomputeMetaDemand = () => {
     }
   }
 
-  // Always pin currently referenced playback URIs (including relinked playingUris) so LRU never evicts them.
+  // Always pin currently referenced playback URIs (including relinked counterparts) so LRU never evicts them.
   const pinnedSet = new Set<string>()
   const pinItem = (item: SpotilocalCurrent | SpotilocalPlayableItem | null | undefined) => {
     if (!item || item.type === 'ad') return
@@ -1549,6 +1816,9 @@ const recomputeMetaDemand = () => {
     if (item.type === 'track') {
       for (const playingUri of getPlayingUriCandidates(item.uri, state)) {
         pinnedSet.add(playingUri)
+      }
+      for (const requestedUri of getRequestedUriCandidates(item.uri, state)) {
+        pinnedSet.add(requestedUri)
       }
       if (item.album.uri) pinnedSet.add(item.album.uri)
       for (const artist of item.artists) {
@@ -1569,13 +1839,84 @@ const recomputeMetaDemand = () => {
     if (spec) pinnedSet.add(spec.fetchUri)
   }
 
+  const priorityTrackV4Uris: string[] = []
+  const needsCurrentDirectV4 = Boolean(
+    appState.currentTrackUri &&
+    appState.currentTrackUri.startsWith('spotify:track:') &&
+    !hasDirectLiveTrackArtwork(appState, appState.currentTrackUri) &&
+    (!appState.isStateHealthy ||
+      ((appState.rawIsPlaying || appState.rawIsBuffering) &&
+        appState.current?.type === 'track' &&
+        appState.current.uri !== appState.currentTrackUri))
+  )
+  if (needsCurrentDirectV4 && appState.currentTrackUri) {
+    priorityTrackV4Uris.push(appState.currentTrackUri)
+    pinnedSet.add(appState.currentTrackUri)
+    // Also start fetching demanded `current`-scope metadata (waveform, beats, colors, audio, etc.)
+    // for the cold incoming track in parallel with V2/V4 resolution so it lands with minimal delay.
+    if (currentDemandedTrackFields.size > 0) {
+      const incomingRequestedUri = appState.currentTrackMetadata?.requested_uri
+      const fallbackUri =
+        incomingRequestedUri && incomingRequestedUri !== appState.currentTrackUri
+          ? incomingRequestedUri
+          : undefined
+      for (const field of currentDemandedTrackFields) {
+        addTrackDemandByUri(appState.currentTrackUri, 'track', field, 'high', { fallbackUri })
+      }
+    }
+  }
+
+  const queuePreresolveUris = collectQueuePreresolveUris(appState)
+  const cachedRehydrateCandidates: string[] = [...priorityTrackV4Uris]
+  for (const queueUri of queuePreresolveUris) {
+    pinnedSet.add(queueUri)
+    cachedRehydrateCandidates.push(queueUri)
+    const cachedCanonical = extendedMetadataCache.getTrackV4(queueUri)?.canonicalUri
+    if (cachedCanonical) {
+      pinnedSet.add(cachedCanonical)
+      cachedRehydrateCandidates.push(cachedCanonical)
+      const canonTrack = Object.hasOwn(appState.trackMap, cachedCanonical)
+        ? appState.trackMap[cachedCanonical]
+        : undefined
+      if (canonTrack && canonTrack.uri === cachedCanonical && !isSyntheticTrack(canonTrack)) {
+        pinnedSet.add(canonTrack.albumUri)
+      }
+    }
+  }
+
+  // If `trackMap` / `imageUriUrlMap` FIFO-evicted a track whose `EXT_TRACK_V4` is still cached
+  // in `extendedMetadataCache`, re-hydrate it via a microtask without waiting for a network refetch.
+  if (
+    appState.isLoggedIn === true &&
+    appState.userSettings.enableWebWidget &&
+    appState.userSettings.allowExtraMetadata &&
+    cachedRehydrateCandidates.length > 0
+  ) {
+    const entriesToRehydrate: HydratedTrackV4Entry[] = []
+    for (const candidateUri of cachedRehydrateCandidates) {
+      if (hasDirectLiveTrackArtwork(appState, candidateUri)) continue
+      const cachedV4 = extendedMetadataCache.getTrackV4(candidateUri)
+      if (
+        cachedV4?.trackInfo &&
+        (!cachedV4.trackInfo.uri || cachedV4.trackInfo.uri === candidateUri)
+      ) {
+        entriesToRehydrate.push({ entityUri: candidateUri, decoded: cachedV4 })
+      }
+    }
+    if (entriesToRehydrate.length > 0) {
+      scheduleCachedTrackV4Rehydration(entriesToRehydrate)
+    }
+  }
+
   const demand: MetadataDemand = {
     tracks: Array.from(trackTargets.values()),
     albums: Array.from(albumPriority.entries()).map(([uri, priority]) => ({ uri, priority })),
     artists: Array.from(artistPriority.entries()).map(([uri, priority]) => ({ uri, priority })),
     context:
       wantsContext && state.context ? { uri: state.context.uri, type: state.context.type } : null,
-    pinnedUris: Array.from(pinnedSet)
+    pinnedUris: Array.from(pinnedSet),
+    priorityTrackV4Uris,
+    queuePreresolveUris
   }
   extendedMetadataFetcher.setDemand(demand)
 }
@@ -1807,6 +2148,88 @@ const scheduleMetaBroadcast = () => {
   })
 }
 
+const pendingTrackV4Rehydrations = new Map<string, HydratedTrackV4Entry>()
+let trackV4RehydrationScheduled = false
+
+const scheduleCachedTrackV4Rehydration = (entries: readonly HydratedTrackV4Entry[]) => {
+  for (const entry of entries) {
+    pendingTrackV4Rehydrations.set(entry.entityUri, entry)
+  }
+  if (trackV4RehydrationScheduled) {
+    return
+  }
+  trackV4RehydrationScheduled = true
+  queueMicrotask(() => {
+    trackV4RehydrationScheduled = false
+    const batch = Array.from(pendingTrackV4Rehydrations.values())
+    pendingTrackV4Rehydrations.clear()
+    const appState = applicationStore.getState()
+    if (
+      appState.isLoggedIn !== true ||
+      !appState.userSettings.enableWebWidget ||
+      !appState.userSettings.allowExtraMetadata
+    ) {
+      return
+    }
+    const stillCached = batch.filter((entry) => {
+      const current = extendedMetadataCache.getTrackV4(entry.entityUri)
+      return Boolean(current?.trackInfo)
+    })
+    hydrateTracksFromV4Entries(stillCached, true)
+  })
+}
+
+const hydrateTracksFromV4Entries = (
+  entries: readonly HydratedTrackV4Entry[],
+  fromCachedRehydration = false
+) => {
+  if (entries.length === 0) {
+    return
+  }
+  const appState = applicationStore.getState()
+  const batch: Parameters<typeof handleSpotifyTrackDataV1>[0] = []
+  const seenUris = new Set<string>()
+  let discoveredCanonicalToPin = false
+  for (const { entityUri, decoded } of entries) {
+    const info = decoded.trackInfo
+    if (!info || !entityUri.startsWith('spotify:track:')) {
+      continue
+    }
+    if (info.uri && info.uri !== entityUri) {
+      continue
+    }
+    if (decoded.canonicalUri && decoded.canonicalUri !== entityUri) {
+      discoveredCanonicalToPin = true
+    }
+    if (seenUris.has(entityUri) || hasDirectLiveTrackArtwork(appState, entityUri)) {
+      continue
+    }
+    seenUris.add(entityUri)
+    batch.push({
+      uri: entityUri,
+      name: info.name,
+      duration_ms: info.durationMs ?? undefined,
+      explicit: info.explicit,
+      album: {
+        uri: info.album.uri,
+        name: info.album.name,
+        images: info.album.images
+      },
+      artists: info.artists
+    })
+  }
+  if (batch.length > 0) {
+    handleSpotifyTrackDataV1(batch)
+  }
+  if (!fromCachedRehydration && discoveredCanonicalToPin) {
+    recomputeMetaDemand()
+  }
+}
+
+extendedMetadataFetcher.setTrackV4HydrationHandler((entries) => {
+  hydrateTracksFromV4Entries(entries, false)
+})
+
 extendedMetadataCache.subscribe(() => {
   scheduleMetaBroadcast()
 })
@@ -1817,7 +2240,15 @@ const broadcastStateUpdate = (nextState: UserExposedState) => {
     return
   }
   lastHealthyState = nextState
-  recomputeMetaDemand()
+  if (
+    'current' in fullDiff ||
+    'transition' in fullDiff ||
+    'queue' in fullDiff ||
+    'previous' in fullDiff ||
+    'context' in fullDiff
+  ) {
+    recomputeMetaDemand()
+  }
 
   if (wss.clients.size === 0) {
     return
@@ -1953,6 +2384,9 @@ applicationStore.subscribe((state) => {
 applicationStore.subscribe(
   (state) => state.userSettings.allowExtraMetadata,
   (allowExtraMetadata) => {
+    if (!allowExtraMetadata) {
+      pendingTrackV4Rehydrations.clear()
+    }
     extendedMetadataFetcher.onAllowExtraMetadataChanged(allowExtraMetadata)
     recomputeMetaDemand()
     scheduleMetaBroadcast()
@@ -1963,8 +2397,33 @@ applicationStore.subscribe(
   (state) => state.userSettings.enableWebWidget,
   (enableWebWidget) => {
     if (!enableWebWidget) {
+      pendingTrackV4Rehydrations.clear()
       extendedMetadataFetcher.resetSession({ wipeToken: true })
+    } else {
+      recomputeMetaDemand()
     }
+  }
+)
+
+applicationStore.subscribe(
+  (state) => collectQueuePreresolveUris(state),
+  () => {
+    recomputeMetaDemand()
+  },
+  { equalityFn: shallow }
+)
+
+applicationStore.subscribe(
+  (state) =>
+    state.currentTrackUri &&
+    (!state.isStateHealthy ||
+      ((state.rawIsPlaying || state.rawIsBuffering) &&
+        state.current?.type === 'track' &&
+        state.current.uri !== state.currentTrackUri))
+      ? state.currentTrackUri
+      : undefined,
+  () => {
+    recomputeMetaDemand()
   }
 )
 
@@ -1975,6 +2434,7 @@ applicationStore.subscribe(
       recomputeMetaDemand()
       extendedMetadataFetcher.onAuthReady()
     } else if (isLoggedIn === false) {
+      pendingTrackV4Rehydrations.clear()
       extendedMetadataFetcher.resetSession({ wipeToken: true })
     }
   }

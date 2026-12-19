@@ -477,8 +477,28 @@ export const getPlayingTrackUris = (exposedUri: string): string[] => {
   return Array.from(playingSet).reverse()
 }
 
+/**
+ * Directional lookup: given a playing track URI, returns the associated
+ * `requested_uri` track URIs (most-recently-observed first).
+ */
+export const getRequestedTrackUris = (playingUri: string): string[] => {
+  const requestedSet = requestedUrisByPlayingUri.get(playingUri)
+  if (!requestedSet || requestedSet.size === 0) {
+    return []
+  }
+  return Array.from(requestedSet).reverse()
+}
+
+/**
+ * True when `trackMap[uri]` was populated from an explicit legacy V1 `linked_from` payload
+ * (as opposed to a V2/history-inferred fallback alias).
+ */
+export const isExplicitV1AliasUri = (uri: string): boolean => explicitV1AliasUris.has(uri)
+
 export type ActiveTransitionRawTrackUris = {
+  fromExposedUri?: string
   fromRawTrackUri?: string
+  toExposedUri?: string
   toRawTrackUri?: string
 }
 
@@ -607,7 +627,14 @@ const pruneMetadataCaches = (state: ApplicationState): void => {
     pinTrackUri(entry.trackUri)
   }
 
-  if (needsTrackPrune) pruneRecord(state.trackMap, MAX_TRACK_CACHE, pinnedTracks)
+  if (needsTrackPrune) {
+    pruneRecord(state.trackMap, MAX_TRACK_CACHE, pinnedTracks)
+    for (const uri of explicitV1AliasUris) {
+      if (!Object.hasOwn(state.trackMap, uri)) {
+        explicitV1AliasUris.delete(uri)
+      }
+    }
+  }
   if (needsAlbumPrune) pruneRecord(state.albumMap, MAX_ALBUM_CACHE, pinnedAlbums)
   if (needsArtistPrune) pruneRecord(state.artistMap, MAX_ARTIST_CACHE, pinnedArtists)
   if (needsEpisodePrune) pruneRecord(state.episodeMap, MAX_EPISODE_CACHE, pinnedTracks)
@@ -708,9 +735,7 @@ export const handleSpotifyTrackDataV1 = (tracks: TrackDataV1[] | undefined) => {
           }
 
           if (!preserveExistingV1Alias || explicitLinkedFromUri) {
-            if (!explicitLinkedFromUri) {
-              explicitV1AliasUris.delete(cleanTrack.uri)
-            }
+            explicitV1AliasUris.delete(cleanTrack.uri)
             if (!trackEqual(existingAtUri, cleanTrack)) {
               state.trackMap[cleanTrack.uri] = cleanTrack
             }
@@ -766,10 +791,11 @@ export const handleSpotifyTrackDataV1 = (tracks: TrackDataV1[] | undefined) => {
           const existingAlbum = Object.hasOwn(state.albumMap, track.album.uri)
             ? state.albumMap[track.album.uri]
             : undefined
-          if (!existingAlbum || existingAlbum.name !== albumName) {
+          const nextAlbumName = albumName || existingAlbum?.name || ''
+          if (!existingAlbum || existingAlbum.name !== nextAlbumName) {
             const cleanAlbum: Album = {
               uri: track.album.uri,
-              name: albumName
+              name: nextAlbumName
             }
             state.albumMap[cleanAlbum.uri] = cleanAlbum
           }
@@ -1115,8 +1141,9 @@ export const handleSpotifyClusterData = (cluster: unknown, source: 'ws' | 'http'
   if (!deviceEqual(state.device, nextDevice)) {
     patch.device = nextDevice
   }
-  if (isClusterNotPlaying && state.rawIsPlaying) {
+  if (isClusterNotPlaying && (state.rawIsPlaying || state.rawIsBuffering)) {
     patch.rawIsPlaying = false
+    patch.rawIsBuffering = false
     patch.rawPlaybackSpeed = 0
     if (hasValidClusterTs && (currentServerTs === undefined || clusterTs >= currentServerTs)) {
       patch.serverLastUpdatedAt = clusterTs
@@ -1198,6 +1225,7 @@ export const handleSpotifyPlayerState = (
         player_state.is_playing === false ||
         (player_state.is_playing === undefined && player_state.is_paused === undefined)
       const isBuffering = player_state.is_buffering === true
+      state.rawIsBuffering = !isExplicitlyStopped && !player_state.is_paused && isBuffering
       state.rawIsPlaying = !isExplicitlyStopped && !player_state.is_paused && !isBuffering
       if (
         'position_as_of_timestamp' in player_state &&

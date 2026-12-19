@@ -139,6 +139,7 @@ export const applicationStore = create<ApplicationState>()(
     previous: [],
     rawIsTransitionPreview: false,
     rawIsPlaying: false,
+    rawIsBuffering: false,
     rawPositionMs: 0,
     rawDurationMs: 0,
     rawPlaybackSpeed: 0,

@@ -190,6 +190,7 @@ export interface ApplicationState extends RemoteApplicationState {
   rawIsTransitionPreview: boolean
   /** Raw captured Spotify playback values before any transition hold is applied. */
   rawIsPlaying: boolean
+  rawIsBuffering: boolean
   rawPositionMs: number
   rawDurationMs: number
   rawPlaybackSpeed: number

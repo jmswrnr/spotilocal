@@ -180,7 +180,7 @@ describe('Text and Album File Exports (ads, episodes, chapters, local files)', (
   })
 
   spotiTest(
-    'does not rewrite text or cover art files when a relinked V2 playingUri arrives 160ms later',
+    'holds text and cover art writes while cold relinked playingUri resolves, then writes Release B once with zero rewrites',
     async () => {
       await import('../index')
       const { applicationStore } = await import('../../state')
@@ -222,6 +222,7 @@ describe('Text and Album File Exports (ads, episodes, chapters, local files)', (
 
       vi.clearAllMocks()
 
+      // Relinked track starts while playingUri is still cold -> held cleanly (no Release A flash!)
       handleSpotifyPlayerState({
         timestamp: '1796997219912',
         duration: '326387',
@@ -235,6 +236,34 @@ describe('Text and Album File Exports (ads, episodes, chapters, local files)', (
         }
       })
 
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(fs.writeFile).not.toHaveBeenCalled()
+
+      // +120ms later: V2 returns playingUri (Release B) -> writes Release B text + cover art ONCE
+      handleSpotifyTrackDataV2([
+        {
+          uri: playingUri,
+          name: 'Krack',
+          albumOfTrack: {
+            uri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G',
+            name: 'Nite Versions (Relinked)',
+            coverArt: {
+              sources: [
+                {
+                  width: 300,
+                  height: 300,
+                  url: 'https://i.scdn.co/image/ab67616d00001e02bb8bca02f672c64945486ab1'
+                }
+              ]
+            }
+          },
+          artists: {
+            items: [{ uri: 'spotify:artist:43mWhBXSflupNLuNjM5vff', profile: { name: 'Soulwax' } }]
+          }
+        }
+      ])
+
       await vi.waitFor(() => {
         expect(fs.writeFile).toHaveBeenCalledWith(
           path.join('/mocked-output/dir/Output/', 'Spotilocal.txt'),
@@ -242,7 +271,7 @@ describe('Text and Album File Exports (ads, episodes, chapters, local files)', (
         )
         expect(fs.writeFile).toHaveBeenCalledWith(
           path.join('/mocked-output/dir/Output/', 'Spotilocal_Album.txt'),
-          'Nite Versions'
+          'Nite Versions (Relinked)'
         )
         expect(fs.writeFile).toHaveBeenCalledWith(
           path.join('/mocked-output/dir/Output/', 'Spotilocal_Medium.png'),
@@ -252,20 +281,20 @@ describe('Text and Album File Exports (ads, episodes, chapters, local files)', (
 
       vi.clearAllMocks()
 
-      // +160ms later: V2 returns playingUri with different album URI and artwork URL -> zero disk writes
+      // Subsequent V2 refresh for requestedUri or duplicate playingUri -> zero extra disk writes
       handleSpotifyTrackDataV2([
         {
-          uri: playingUri,
+          uri: requestedUri,
           name: 'Krack',
           albumOfTrack: {
-            uri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G',
+            uri: 'spotify:album:5d36tohU6hNW0AK5sdmbZI',
             name: 'Nite Versions',
             coverArt: {
               sources: [
                 {
                   width: 300,
                   height: 300,
-                  url: 'https://i.scdn.co/image/ab67616d00001e02bb8bca02f672c64945486ab1'
+                  url: 'https://i.scdn.co/image/ab67616d00001e02dc21408c9baeb4180f50c4e7'
                 }
               ]
             }

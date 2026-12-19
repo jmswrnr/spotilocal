@@ -65,6 +65,28 @@ export type DecodedReleaseDate = {
   precision: SpotilocalReleaseDatePrecision
 }
 
+export type DecodedTrackV4Image = {
+  width: number
+  height: number
+  url: string
+}
+
+export type DecodedTrackV4Info = {
+  uri: string | null
+  name: string
+  explicit?: boolean
+  durationMs: number | null
+  album: {
+    uri: string
+    name: string
+    images: DecodedTrackV4Image[]
+  }
+  artists: Array<{
+    uri: string
+    name: string
+  }>
+}
+
 export type DecodedTrackV4 = {
   label: string | null
   releaseDate: DecodedReleaseDate | null
@@ -75,6 +97,7 @@ export type DecodedTrackV4 = {
   isrc: string | null
   languages: string[]
   canonicalUri: string | null
+  trackInfo?: DecodedTrackV4Info
 }
 
 export type DecodedAlbumV4 = {
@@ -811,6 +834,130 @@ export const decodeTrackDescriptors = (bytes: Uint8Array): SpotilocalTrackGenre[
 
 // --- 10: TRACK_V4 (ZigZag sint32!) ---
 
+const BASE62_ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+
+export const hasTrackV4Catalog = (t4: DecodedTrackV4 | null | undefined): t4 is DecodedTrackV4 =>
+  Boolean(
+    t4 &&
+    (t4.label !== null ||
+      t4.releaseDate !== null ||
+      t4.discNumber !== null ||
+      t4.trackNumber !== null ||
+      t4.durationMs !== null ||
+      t4.popularity !== null ||
+      t4.isrc !== null ||
+      t4.languages.length > 0 ||
+      t4.canonicalUri !== null)
+  )
+
+export const gidToSpotifyUri = (
+  gid: Uint8Array,
+  entityType: 'track' | 'album' | 'artist'
+): string | null => {
+  if (gid.byteLength !== 16) {
+    return null
+  }
+  let value = 0n
+  for (let i = 0; i < 16; i++) {
+    value = (value << 8n) | BigInt(gid[i])
+  }
+  if (value === 0n) {
+    return null
+  }
+  let encoded = ''
+  while (value > 0n) {
+    encoded = BASE62_ALPHABET[Number(value % 62n)] + encoded
+    value /= 62n
+  }
+  return `spotify:${entityType}:${encoded.padStart(22, '0')}`
+}
+
+const bytesToLowerHex = (bytes: Uint8Array): string => {
+  let out = ''
+  for (let i = 0; i < bytes.byteLength; i++) {
+    out += bytes[i].toString(16).padStart(2, '0')
+  }
+  return out
+}
+
+const IMAGE_SIZE_TO_WIDTH: Record<number, number> = {
+  0: 300, // DEFAULT
+  1: 64, // SMALL
+  2: 640, // LARGE
+  3: 1200 // XLARGE
+}
+
+const decodeMetadataV4Image = (reader: ProtoReader): DecodedTrackV4Image | null => {
+  let fileIdHex = ''
+  let sizeEnum = 0
+  let width = 0
+  let height = 0
+
+  while (reader.hasMore()) {
+    const tag = reader.readTag()
+    if (!tag) break
+    if (tag.fieldNumber === 1 && tag.wireType === 2) {
+      const bytes = reader.readBytes()
+      if (bytes.byteLength > 0 && bytes.byteLength <= 64) {
+        fileIdHex = bytesToLowerHex(bytes)
+      }
+    } else if (tag.fieldNumber === 2 && tag.wireType === 0) {
+      sizeEnum = reader.readInt32()
+    } else if (tag.fieldNumber === 3 && tag.wireType === 0) {
+      width = reader.readSint32()
+    } else if (tag.fieldNumber === 4 && tag.wireType === 0) {
+      height = reader.readSint32()
+    } else {
+      reader.skipField(tag.wireType)
+    }
+  }
+
+  if (!fileIdHex) {
+    return null
+  }
+  const url = spotifyImageToUrl(`spotify:image:${fileIdHex}`)
+  if (!url) {
+    return null
+  }
+  const resolvedWidth = width > 0 ? width : (IMAGE_SIZE_TO_WIDTH[sizeEnum] ?? 300)
+  const resolvedHeight = height > 0 ? height : resolvedWidth
+  return { width: resolvedWidth, height: resolvedHeight, url }
+}
+
+const decodeMetadataV4ImageGroup = (reader: ProtoReader): DecodedTrackV4Image[] => {
+  const images: DecodedTrackV4Image[] = []
+  while (reader.hasMore()) {
+    const tag = reader.readTag()
+    if (!tag) break
+    if (tag.fieldNumber === 1 && tag.wireType === 2) {
+      const img = decodeMetadataV4Image(reader.readSubReader())
+      if (img) {
+        images.push(img)
+      }
+    } else {
+      reader.skipField(tag.wireType)
+    }
+  }
+  return images
+}
+
+const decodeMetadataV4Artist = (reader: ProtoReader): { uri: string; name: string } | null => {
+  let uri: string | null = null
+  let name = ''
+  while (reader.hasMore()) {
+    const tag = reader.readTag()
+    if (!tag) break
+    if (tag.fieldNumber === 1 && tag.wireType === 2) {
+      uri = gidToSpotifyUri(reader.readBytes(), 'artist')
+    } else if (tag.fieldNumber === 2 && tag.wireType === 2) {
+      name = reader.readString().trim()
+    } else {
+      reader.skipField(tag.wireType)
+    }
+  }
+  return uri && name ? { uri, name } : null
+}
+
 const decodeZigZagDate = (reader: ProtoReader): DecodedReleaseDate | null => {
   let year = 0
   let month: number | undefined
@@ -851,6 +998,14 @@ const decodeExternalId = (reader: ProtoReader): { type: string; id: string } | n
 
 export const decodeTrackV4 = (bytes: Uint8Array): DecodedTrackV4 | null => {
   const reader = new ProtoReader(bytes)
+  let trackUri: string | null = null
+  let trackName = ''
+  let explicit: boolean | undefined
+  let albumUri: string | null = null
+  let albumName = ''
+  const albumCoverImages: DecodedTrackV4Image[] = []
+  const albumCoverGroupImages: DecodedTrackV4Image[] = []
+  const artists: Array<{ uri: string; name: string }> = []
   let label: string | null = null
   let releaseDate: DecodedReleaseDate | null = null
   let discNumber: number | null = null
@@ -865,21 +1020,38 @@ export const decodeTrackV4 = (bytes: Uint8Array): DecodedTrackV4 | null => {
   while (reader.hasMore()) {
     const tag = reader.readTag()
     if (!tag) break
-    if (tag.fieldNumber === 3 && tag.wireType === 2) {
+    if (tag.fieldNumber === 1 && tag.wireType === 2) {
+      trackUri = gidToSpotifyUri(reader.readBytes(), 'track')
+    } else if (tag.fieldNumber === 2 && tag.wireType === 2) {
+      trackName = reader.readString().trim()
+    } else if (tag.fieldNumber === 3 && tag.wireType === 2) {
       const aReader = reader.readSubReader()
       while (aReader.hasMore()) {
         const aTag = aReader.readTag()
         if (!aTag) break
-        if (aTag.fieldNumber === 5 && aTag.wireType === 2) {
+        if (aTag.fieldNumber === 1 && aTag.wireType === 2) {
+          albumUri = gidToSpotifyUri(aReader.readBytes(), 'album')
+        } else if (aTag.fieldNumber === 2 && aTag.wireType === 2) {
+          albumName = aReader.readString().trim()
+        } else if (aTag.fieldNumber === 5 && aTag.wireType === 2) {
           label = aReader.readString().trim() || null
           if (label) hasAny = true
         } else if (aTag.fieldNumber === 6 && aTag.wireType === 2) {
           releaseDate = decodeZigZagDate(aReader.readSubReader())
           if (releaseDate) hasAny = true
+        } else if (aTag.fieldNumber === 9 && aTag.wireType === 2) {
+          const img = decodeMetadataV4Image(aReader.readSubReader())
+          if (img) albumCoverImages.push(img)
+        } else if (aTag.fieldNumber === 17 && aTag.wireType === 2) {
+          const groupImgs = decodeMetadataV4ImageGroup(aReader.readSubReader())
+          if (groupImgs.length > 0) albumCoverGroupImages.push(...groupImgs)
         } else {
           aReader.skipField(aTag.wireType)
         }
       }
+    } else if (tag.fieldNumber === 4 && tag.wireType === 2) {
+      const artist = decodeMetadataV4Artist(reader.readSubReader())
+      if (artist) artists.push(artist)
     } else if (tag.fieldNumber === 5 && tag.wireType === 0) {
       const val = reader.readSint32()
       if (val > 0) {
@@ -904,6 +1076,8 @@ export const decodeTrackV4 = (bytes: Uint8Array): DecodedTrackV4 | null => {
         popularity = val
         hasAny = true
       }
+    } else if (tag.fieldNumber === 9 && tag.wireType === 0) {
+      explicit = reader.readBool()
     } else if (tag.fieldNumber === 10 && tag.wireType === 2) {
       const ext = decodeExternalId(reader.readSubReader())
       if (ext && ext.type === 'isrc') {
@@ -924,7 +1098,24 @@ export const decodeTrackV4 = (bytes: Uint8Array): DecodedTrackV4 | null => {
     }
   }
 
-  if (!hasAny) {
+  const albumImages = albumCoverGroupImages.length > 0 ? albumCoverGroupImages : albumCoverImages
+  const trackInfo: DecodedTrackV4Info | undefined =
+    trackName && albumUri && albumName && albumImages.length > 0 && artists.length > 0
+      ? {
+          uri: trackUri,
+          name: trackName,
+          ...(typeof explicit === 'boolean' ? { explicit } : {}),
+          durationMs,
+          album: {
+            uri: albumUri,
+            name: albumName,
+            images: albumImages
+          },
+          artists
+        }
+      : undefined
+
+  if (!hasAny && !trackInfo) {
     return null
   }
   return {
@@ -936,7 +1127,8 @@ export const decodeTrackV4 = (bytes: Uint8Array): DecodedTrackV4 | null => {
     popularity,
     isrc,
     languages: Array.from(languageSet),
-    canonicalUri
+    canonicalUri,
+    ...(trackInfo ? { trackInfo } : {})
   }
 }
 

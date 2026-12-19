@@ -42,6 +42,7 @@ import {
   EXT_TRACK_V4,
   EXT_VISUAL_IDENTITY_TRAIT,
   EXT_VOCAL_ACTIVITY,
+  hasTrackV4Catalog,
   SpotilocalBeatsWire,
   SpotilocalVocalsWire,
   SpotilocalWaveformWire
@@ -623,32 +624,52 @@ export class ExtendedMetadataCache {
     return rec.value as SpotilocalTrackGenre[] | null
   }
 
+  getTrackV4(uri: string): DecodedTrackV4 | null | undefined {
+    const rec = this.lightMap.get(uri)?.kinds.get(EXT_TRACK_V4)
+    if (!rec) return undefined
+    return rec.value as DecodedTrackV4 | null
+  }
+
+  /**
+   * True when `EXT_TRACK_V4` has settled for `uri` without any catalog fields (either 404 `null`
+   * or a `trackInfo`-only payload). Separate from `isKindNull` so valid `trackInfo`-only tracks
+   * are never treated as invalid tracks during `playCount === 0` suppression.
+   */
+  isTrackV4CatalogEmpty(uri: string): boolean {
+    const rec = this.lightMap.get(uri)?.kinds.get(EXT_TRACK_V4)
+    if (!rec) return false
+    return !hasTrackV4Catalog(rec.value as DecodedTrackV4 | null)
+  }
+
   getTrackCatalog(uri: string): SpotilocalTrackCatalogMeta | null | undefined {
     const bucket = this.lightMap.get(uri)
     if (!bucket) return undefined
     const k10 = bucket.kinds.get(EXT_TRACK_V4)
     const k183 = bucket.kinds.get(EXT_PUBLISHING_METADATA_TRAIT)
     if (!k10 && !k183) return undefined
+    const rawT4 = (k10?.value as DecodedTrackV4 | null) ?? null
+    const t4 = hasTrackV4Catalog(rawT4) ? rawT4 : null
+    const pub = (k183?.value as DecodedPublishingMetadata | null) ?? null
+    if (!t4 && !pub) {
+      // Do not emit premature `catalog: null` while either kind is still pending (e.g. when queue
+      // pre-resolution fetched `EXT_TRACK_V4` alone before `EXT_PUBLISHING_METADATA_TRAIT`).
+      return k10 !== undefined && k183 !== undefined ? null : undefined
+    }
     if (bucket.memoCatalog && bucket.memoCatalog.k10 === k10 && bucket.memoCatalog.k183 === k183) {
       return bucket.memoCatalog.value
     }
-    const t4 = (k10?.value as DecodedTrackV4 | null) ?? null
-    const pub = (k183?.value as DecodedPublishingMetadata | null) ?? null
-    let value: SpotilocalTrackCatalogMeta | null = null
-    if (t4 || pub) {
-      const release = pub?.releaseDate ?? t4?.releaseDate ?? null
-      value = {
-        isrc: t4?.isrc ?? null,
-        label: t4?.label ?? null,
-        releaseDate: release?.date ?? null,
-        releaseDatePrecision: release?.precision ?? null,
-        popularity: t4?.popularity ?? null,
-        discNumber: t4?.discNumber ?? null,
-        trackNumber: t4?.trackNumber ?? null,
-        durationMs: t4?.durationMs ?? null,
-        languages: t4?.languages ?? [],
-        canonicalUri: t4?.canonicalUri ?? null
-      }
+    const release = pub?.releaseDate ?? t4?.releaseDate ?? null
+    const value: SpotilocalTrackCatalogMeta = {
+      isrc: t4?.isrc ?? null,
+      label: t4?.label ?? null,
+      releaseDate: release?.date ?? null,
+      releaseDatePrecision: release?.precision ?? null,
+      popularity: t4?.popularity ?? null,
+      discNumber: t4?.discNumber ?? null,
+      trackNumber: t4?.trackNumber ?? null,
+      durationMs: t4?.durationMs ?? null,
+      languages: t4?.languages ?? [],
+      canonicalUri: t4?.canonicalUri ?? null
     }
     bucket.memoCatalog = { k10, k183, value }
     return value
@@ -656,33 +677,46 @@ export class ExtendedMetadataCache {
 
   getTrackCatalogWithFallback(
     exposedUri: string,
-    playingUris: readonly string[]
+    fallbackUris: readonly string[]
   ): SpotilocalTrackCatalogMeta | null | undefined {
-    if (playingUris.length === 0) {
+    if (fallbackUris.length === 0) {
       return this.getTrackCatalog(exposedUri)
     }
+    const hasKindCatalogData = (kind: number, rec: CachedKindRecord): boolean =>
+      kind === EXT_TRACK_V4
+        ? hasTrackV4Catalog(rec.value as DecodedTrackV4 | null)
+        : rec.value !== null
     const resolveKind = (kind: number): CachedKindRecord | undefined => {
       const direct = this.lightMap.get(exposedUri)?.kinds.get(kind)
-      if (direct && direct.value !== null) {
+      if (direct === undefined) {
+        return undefined
+      }
+      if (hasKindCatalogData(kind, direct)) {
         return direct
       }
       let sawFallbackNull = false
-      for (const playingUri of playingUris) {
-        const alt = this.lightMap.get(playingUri)?.kinds.get(kind)
-        if (alt && alt.value !== null) {
+      for (const fallbackUri of fallbackUris) {
+        const alt = this.lightMap.get(fallbackUri)?.kinds.get(kind)
+        if (alt && hasKindCatalogData(kind, alt)) {
           return alt
         }
-        if (alt && alt.value === null) {
+        if (alt && !hasKindCatalogData(kind, alt)) {
           sawFallbackNull = true
         }
       }
-      return direct && sawFallbackNull ? direct : undefined
+      return sawFallbackNull ? direct : undefined
     }
 
     const k10 = resolveKind(EXT_TRACK_V4)
     const k183 = resolveKind(EXT_PUBLISHING_METADATA_TRAIT)
     if (!k10 && !k183) {
       return undefined
+    }
+    const rawT4 = (k10?.value as DecodedTrackV4 | null) ?? null
+    const t4 = hasTrackV4Catalog(rawT4) ? rawT4 : null
+    const pub = (k183?.value as DecodedPublishingMetadata | null) ?? null
+    if (!t4 && !pub) {
+      return k10 !== undefined && k183 !== undefined ? null : undefined
     }
     const primaryBucket = this.lightMap.get(exposedUri)
     if (
@@ -692,23 +726,18 @@ export class ExtendedMetadataCache {
     ) {
       return primaryBucket.memoCatalog.value
     }
-    const t4 = (k10?.value as DecodedTrackV4 | null) ?? null
-    const pub = (k183?.value as DecodedPublishingMetadata | null) ?? null
-    let value: SpotilocalTrackCatalogMeta | null = null
-    if (t4 || pub) {
-      const release = pub?.releaseDate ?? t4?.releaseDate ?? null
-      value = {
-        isrc: t4?.isrc ?? null,
-        label: t4?.label ?? null,
-        releaseDate: release?.date ?? null,
-        releaseDatePrecision: release?.precision ?? null,
-        popularity: t4?.popularity ?? null,
-        discNumber: t4?.discNumber ?? null,
-        trackNumber: t4?.trackNumber ?? null,
-        durationMs: t4?.durationMs ?? null,
-        languages: t4?.languages ?? [],
-        canonicalUri: t4?.canonicalUri ?? null
-      }
+    const release = pub?.releaseDate ?? t4?.releaseDate ?? null
+    const value: SpotilocalTrackCatalogMeta = {
+      isrc: t4?.isrc ?? null,
+      label: t4?.label ?? null,
+      releaseDate: release?.date ?? null,
+      releaseDatePrecision: release?.precision ?? null,
+      popularity: t4?.popularity ?? null,
+      discNumber: t4?.discNumber ?? null,
+      trackNumber: t4?.trackNumber ?? null,
+      durationMs: t4?.durationMs ?? null,
+      languages: t4?.languages ?? [],
+      canonicalUri: t4?.canonicalUri ?? null
     }
     if (primaryBucket) {
       primaryBucket.memoCatalog = { k10, k183, value }

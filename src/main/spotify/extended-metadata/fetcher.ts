@@ -20,6 +20,7 @@ import {
   decodeThreeBandWaveforms,
   decodeTrackDescriptors,
   decodeTrackV4,
+  DecodedTrackV4,
   decodeVisualIdentity,
   decodeVocalActivity,
   EXT_ALBUM_V4,
@@ -91,7 +92,10 @@ const HEAVY_KINDS = new Set<number>([EXT_THREEBAND_WAVEFORMS, EXT_BEATS, EXT_VOC
 
 export type TrackDemandTarget = {
   exposedUri: string
+  /** Audio-primary playing URI when `exposedUri` is an older `requested_uri` (e.g. cold `queue[0]`). */
   playingUri?: string
+  /** Secondary relink counterpart URI for 404 fallback when `exposedUri` IS already the playing URI. */
+  fallbackUri?: string
   itemType: 'track' | 'episode' | 'chapter' | 'unknown'
   isLocal: boolean
   fields: ReadonlySet<SpotilocalMetaField>
@@ -104,7 +108,18 @@ export type MetadataDemand = {
   artists: Array<{ uri: string; priority: 'high' | 'low' }>
   context: { uri: string; type: SpotilocalContextType } | null
   pinnedUris: string[]
+  /** Optional cold currently-playing track URIs to resolve via `EXT_TRACK_V4` at high priority. */
+  priorityTrackV4Uris?: string[]
+  /** Optional raw upcoming `queueNextTracks` track URIs to pre-resolve via `EXT_TRACK_V4` (low priority). */
+  queuePreresolveUris?: string[]
 }
+
+export type HydratedTrackV4Entry = {
+  entityUri: string
+  decoded: DecodedTrackV4
+}
+
+export type TrackV4HydrationHandler = (entries: readonly HydratedTrackV4Entry[]) => void
 
 export type CanonicalContextFetchSpec = {
   fetchUri: string
@@ -295,8 +310,10 @@ export class ExtendedMetadataFetcher {
     albums: [],
     artists: [],
     context: null,
-    pinnedUris: []
+    pinnedUris: [],
+    queuePreresolveUris: []
   }
+  private trackV4HydrationHandler: TrackV4HydrationHandler | null = null
   private readonly inFlightKeys = new Set<string>()
   private readonly inFlightPromises = new Map<string, Promise<void>>()
   private readonly activeControllers = new Set<AbortController>()
@@ -360,6 +377,10 @@ export class ExtendedMetadataFetcher {
     this.scheduleLanes()
   }
 
+  setTrackV4HydrationHandler(handler: TrackV4HydrationHandler | null): void {
+    this.trackV4HydrationHandler = handler
+  }
+
   onAllowExtraMetadataChanged(enabled: boolean): void {
     if (!enabled) {
       this.sessionGeneration += 1
@@ -390,7 +411,8 @@ export class ExtendedMetadataFetcher {
       albums: [],
       artists: [],
       context: null,
-      pinnedUris: []
+      pinnedUris: [],
+      queuePreresolveUris: []
     }
     this.cache.clearAll()
   }
@@ -474,7 +496,9 @@ export class ExtendedMetadataFetcher {
       this.demand.tracks.length > 0 ||
       this.demand.albums.length > 0 ||
       this.demand.artists.length > 0 ||
-      this.demand.context !== null
+      this.demand.context !== null ||
+      (this.demand.priorityTrackV4Uris?.length ?? 0) > 0 ||
+      (this.demand.queuePreresolveUris?.length ?? 0) > 0
     )
   }
 
@@ -652,23 +676,81 @@ export class ExtendedMetadataFetcher {
         STANDARD_TRACK_URI_RE.test(track.playingUri)
           ? track.playingUri
           : undefined
+      const validFallbackUri =
+        !validPlayingUri &&
+        track.fallbackUri &&
+        track.fallbackUri !== track.exposedUri &&
+        STANDARD_TRACK_URI_RE.test(track.fallbackUri)
+          ? track.fallbackUri
+          : undefined
 
       const kinds = trackFieldsToKinds(track.fields, track.itemType)
       for (const kind of kinds) {
-        if (validPlayingUri && AUDIO_ROUTED_KINDS.has(kind)) {
-          // Route audio/timeline kinds on playingUri first; fall back to exposedUri if playingUri returned null/404.
-          if (this.cache.isKindNull(validPlayingUri, kind)) {
-            enqueue(track.exposedUri, kind)
+        if (AUDIO_ROUTED_KINDS.has(kind)) {
+          if (validPlayingUri) {
+            // Cold requested_uri exposed (e.g. queue[0]): route audio/timeline kinds on playingUri first,
+            // falling back to exposedUri if playingUri returned null/404.
+            if (this.cache.isKindNull(validPlayingUri, kind)) {
+              enqueue(track.exposedUri, kind)
+            } else {
+              enqueue(validPlayingUri, kind)
+            }
+          } else if (validFallbackUri) {
+            // exposedUri IS the playing URI: route audio/timeline kinds on exposedUri first,
+            // falling back to requested_uri if exposedUri returned null/404.
+            if (this.cache.isKindNull(track.exposedUri, kind)) {
+              enqueue(validFallbackUri, kind)
+            } else {
+              enqueue(track.exposedUri, kind)
+            }
           } else {
-            enqueue(validPlayingUri, kind)
+            enqueue(track.exposedUri, kind)
           }
+        } else if (kind === EXT_VISUAL_IDENTITY_TRAIT) {
+          // Colors & widescreen are coupled to the displayed release artwork — never cross-fetch a different release.
+          enqueue(track.exposedUri, kind)
         } else {
-          // Route descriptive/catalog kinds on exposedUri first; fall back to playingUri if exposedUri returned null/404.
-          if (validPlayingUri && this.cache.isKindNull(track.exposedUri, kind)) {
-            enqueue(validPlayingUri, kind)
+          // Route descriptive/catalog kinds on exposedUri first; fall back to relink counterpart on 404/null
+          // (or `trackInfo`-only `EXT_TRACK_V4` without catalog fields).
+          const counterpartUri = validPlayingUri ?? validFallbackUri
+          const primaryMissing =
+            kind === EXT_TRACK_V4
+              ? this.cache.isTrackV4CatalogEmpty(track.exposedUri)
+              : this.cache.isKindNull(track.exposedUri, kind)
+          if (counterpartUri && primaryMissing) {
+            enqueue(counterpartUri, kind)
           } else {
             enqueue(track.exposedUri, kind)
           }
+        }
+      }
+    }
+
+    if (
+      (priority === 'high' || priority === 'all') &&
+      demand.priorityTrackV4Uris &&
+      demand.priorityTrackV4Uris.length > 0
+    ) {
+      for (const trackUri of demand.priorityTrackV4Uris) {
+        if (STANDARD_TRACK_URI_RE.test(trackUri)) {
+          enqueue(trackUri, EXT_TRACK_V4)
+        }
+      }
+    }
+
+    if (priority === 'low' && demand.queuePreresolveUris && demand.queuePreresolveUris.length > 0) {
+      for (const queueUri of demand.queuePreresolveUris) {
+        if (!STANDARD_TRACK_URI_RE.test(queueUri)) {
+          continue
+        }
+        enqueue(queueUri, EXT_TRACK_V4)
+        const cachedV4 = this.cache.getTrackV4(queueUri)
+        if (
+          cachedV4?.canonicalUri &&
+          cachedV4.canonicalUri !== queueUri &&
+          STANDARD_TRACK_URI_RE.test(cachedV4.canonicalUri)
+        ) {
+          enqueue(cachedV4.canonicalUri, EXT_TRACK_V4)
         }
       }
     }
@@ -895,9 +977,21 @@ export class ExtendedMetadataFetcher {
         this.errorBackoffUntil = 0
 
         const decodedItems = decodeBatchedExtensionResponse(bytes)
-        const hadRelinkFallbackNeeded = this.applyResponseItems(decodedItems, entityRequest)
-        if (hadRelinkFallbackNeeded) {
-          releaseInFlightKeys()
+        const { needsReschedule, hydratedTrackV4s } = this.applyResponseItems(
+          decodedItems,
+          entityRequest
+        )
+        // Release in-flight keys BEFORE running hydration callbacks or rescheduling lanes so
+        // store updates triggered by hydration never see stale in-flight entries.
+        releaseInFlightKeys()
+        if (hydratedTrackV4s.length > 0 && this.trackV4HydrationHandler) {
+          try {
+            this.trackV4HydrationHandler(hydratedTrackV4s)
+          } catch {
+            // Isolate hydration callback failures from batch processing.
+          }
+        }
+        if (needsReschedule) {
           this.scheduleLanes()
         }
       } catch (error) {
@@ -944,7 +1038,7 @@ export class ExtendedMetadataFetcher {
       entityUri: string
       query: Array<{ extensionKind: number; etag: string }>
     }>
-  ): boolean {
+  ): { needsReschedule: boolean; hydratedTrackV4s: HydratedTrackV4Entry[] } {
     const now = Date.now()
     // Identify invalid tracks where 179 or 10 returned 404 so bogus 185 total_plays=0 is suppressed.
     const invalidTrackUris = new Set<string>()
@@ -958,6 +1052,8 @@ export class ExtendedMetadataFetcher {
     }
 
     const receivedPairs = new Set<string>()
+    const hydratedTrackV4s: HydratedTrackV4Entry[] = []
+    const queuePreresolveSet = new Set(this.demand.queuePreresolveUris ?? [])
     let needsReschedule = false
 
     this.cache.runBatch(() => {
@@ -975,6 +1071,11 @@ export class ExtendedMetadataFetcher {
           )
           if (!refreshed) {
             needsReschedule = true
+          } else if (item.extensionKind === EXT_TRACK_V4) {
+            const cachedV4 = this.cache.getTrackV4(item.entityUri)
+            if (cachedV4?.trackInfo) {
+              hydratedTrackV4s.push({ entityUri: item.entityUri, decoded: cachedV4 })
+            }
           }
           continue
         }
@@ -996,8 +1097,26 @@ export class ExtendedMetadataFetcher {
 
         const payload = item.value ?? new Uint8Array(0)
         try {
-          this.decodeAndStoreItem(item, payload, invalidTrackUris, now)
-          if (this.cache.isKindNull(item.entityUri, item.extensionKind)) {
+          const decodedTrackV4 = this.decodeAndStoreItem(item, payload, invalidTrackUris, now)
+          if (decodedTrackV4) {
+            if (decodedTrackV4.trackInfo) {
+              hydratedTrackV4s.push({ entityUri: item.entityUri, decoded: decodedTrackV4 })
+            }
+            if (
+              queuePreresolveSet.has(item.entityUri) &&
+              decodedTrackV4.canonicalUri &&
+              decodedTrackV4.canonicalUri !== item.entityUri &&
+              STANDARD_TRACK_URI_RE.test(decodedTrackV4.canonicalUri) &&
+              !this.cache.getKindFreshness(decodedTrackV4.canonicalUri, EXT_TRACK_V4, now).isFresh
+            ) {
+              needsReschedule = true
+            }
+          }
+          if (
+            this.cache.isKindNull(item.entityUri, item.extensionKind) ||
+            (item.extensionKind === EXT_TRACK_V4 &&
+              this.cache.isTrackV4CatalogEmpty(item.entityUri))
+          ) {
             needsReschedule = true
           }
         } catch {
@@ -1018,7 +1137,7 @@ export class ExtendedMetadataFetcher {
       }
     })
 
-    return needsReschedule
+    return { needsReschedule, hydratedTrackV4s }
   }
 
   private storeNegative(
@@ -1045,7 +1164,7 @@ export class ExtendedMetadataFetcher {
     payload: Uint8Array,
     invalidTrackUris: Set<string>,
     now: number
-  ): void {
+  ): DecodedTrackV4 | null {
     const opts = {
       etag: item.etag,
       cacheTtlInSeconds: item.cacheTtlInSeconds,
@@ -1061,10 +1180,10 @@ export class ExtendedMetadataFetcher {
           decodeVisualIdentity(payload),
           opts
         )
-        return
+        return null
       case EXT_CANVAS_V1:
         this.cache.setLightKind(item.entityUri, EXT_CANVAS_V1, decodeCanvasV1(payload), opts)
-        return
+        return null
       case EXT_AUDIO_ATTRIBUTES_V2:
         this.cache.setLightKind(
           item.entityUri,
@@ -1072,7 +1191,7 @@ export class ExtendedMetadataFetcher {
           decodeAudioAttributesV2(payload),
           opts
         )
-        return
+        return null
       case EXT_ON_PLATFORM_REPUTATION_TRAIT: {
         const rep = decodeReputationTrait(payload)
         const isInvalidTrack =
@@ -1085,7 +1204,7 @@ export class ExtendedMetadataFetcher {
         } else {
           this.cache.setLightKind(item.entityUri, EXT_ON_PLATFORM_REPUTATION_TRAIT, rep, opts)
         }
-        return
+        return null
       }
       case EXT_TRACK_DESCRIPTOR:
         this.cache.setLightKind(
@@ -1094,13 +1213,15 @@ export class ExtendedMetadataFetcher {
           decodeTrackDescriptors(payload),
           opts
         )
-        return
-      case EXT_TRACK_V4:
-        this.cache.setLightKind(item.entityUri, EXT_TRACK_V4, decodeTrackV4(payload), opts)
-        return
+        return null
+      case EXT_TRACK_V4: {
+        const decoded = decodeTrackV4(payload)
+        this.cache.setLightKind(item.entityUri, EXT_TRACK_V4, decoded, opts)
+        return decoded
+      }
       case EXT_ALBUM_V4:
         this.cache.setLightKind(item.entityUri, EXT_ALBUM_V4, decodeAlbumV4(payload), opts)
-        return
+        return null
       case EXT_PUBLISHING_METADATA_TRAIT:
         this.cache.setLightKind(
           item.entityUri,
@@ -1108,7 +1229,7 @@ export class ExtendedMetadataFetcher {
           decodePublishingMetadata(payload),
           opts
         )
-        return
+        return null
       case EXT_CONSUMPTION_EXPERIENCE_TRAIT:
         this.cache.setLightKind(
           item.entityUri,
@@ -1116,7 +1237,7 @@ export class ExtendedMetadataFetcher {
           decodeConsumptionExperience(payload),
           opts
         )
-        return
+        return null
       case EXT_IDENTITY_TRAIT:
         this.cache.setLightKind(
           item.entityUri,
@@ -1124,7 +1245,7 @@ export class ExtendedMetadataFetcher {
           decodeIdentityTrait(payload),
           opts
         )
-        return
+        return null
       case EXT_LIST_METADATA_V2:
         this.cache.setLightKind(
           item.entityUri,
@@ -1132,19 +1253,21 @@ export class ExtendedMetadataFetcher {
           decodeListMetadataV2(payload),
           opts
         )
-        return
+        return null
       case EXT_MIX_STATE:
         this.cache.setLightKind(item.entityUri, EXT_MIX_STATE, decodeMixState(payload), opts)
-        return
+        return null
       case EXT_THREEBAND_WAVEFORMS:
         this.cache.setWaveform(item.entityUri, decodeThreeBandWaveforms(payload), opts)
-        return
+        return null
       case EXT_BEATS:
         this.cache.setBeats(item.entityUri, decodeBeats(payload), opts)
-        return
+        return null
       case EXT_VOCAL_ACTIVITY:
         this.cache.setVocals(item.entityUri, decodeVocalActivity(payload), opts)
-        return
+        return null
+      default:
+        return null
     }
   }
 }

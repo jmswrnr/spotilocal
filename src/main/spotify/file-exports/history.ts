@@ -11,7 +11,7 @@ import { formatArtists, formatName } from '@shared/utils'
 import { atomicDeleteFile, atomicWriteFile } from './atomic-write'
 import { logger } from '../../logger'
 import { isSafeSpotifyKey, isSyntheticTrack } from '../image-url'
-import { getLinkedTrackUris } from '../api-handlers'
+import { getLinkedTrackUris, getPlayingTrackUris, getRequestedTrackUris } from '../api-handlers'
 import { isAdItem, resetPreviousTracker } from '../resolver'
 
 const HISTORY_WRITE_DEBOUNCE_MS = 250
@@ -111,13 +111,19 @@ const buildScopedHistoryPayload = (slice: {
   }
 
   for (const entry of slice.history) {
-    const track = ownGet(slice.trackMap, entry.trackUri)
+    const rawDirectTrack = ownGet(slice.trackMap, entry.trackUri)
+    const track = rawDirectTrack && !isSyntheticTrack(rawDirectTrack) ? rawDirectTrack : undefined
     if (track) {
       fallbackHistoryMetadata.delete(entry.trackUri)
       trackMap[entry.trackUri] = track
       includeTrackDeps(track)
-      if (track.uri !== entry.trackUri) {
-        trackMap[track.uri] = track
+      if (track.uri !== entry.trackUri && !Object.hasOwn(trackMap, track.uri)) {
+        const directOwn = ownGet(slice.trackMap, track.uri)
+        const preferredDirect = directOwn && !isSyntheticTrack(directOwn) ? directOwn : track
+        trackMap[track.uri] = preferredDirect
+        if (preferredDirect !== track) {
+          includeTrackDeps(preferredDirect)
+        }
       }
       if (track.linkedFromUri && track.linkedFromUri !== track.uri) {
         const rawLinked = ownGet(slice.trackMap, track.linkedFromUri)
@@ -131,7 +137,10 @@ const buildScopedHistoryPayload = (slice: {
           includeTrackDeps(rawLinked)
         }
       }
-      for (const linkedUri of getLinkedTrackUris(entry.trackUri)) {
+      for (const linkedUri of [
+        ...getRequestedTrackUris(entry.trackUri),
+        ...getPlayingTrackUris(entry.trackUri)
+      ]) {
         if (Object.hasOwn(trackMap, linkedUri)) continue
         const rawCounterpart = ownGet(slice.trackMap, linkedUri)
         if (
@@ -143,6 +152,35 @@ const buildScopedHistoryPayload = (slice: {
           includeTrackDeps(rawCounterpart)
         }
       }
+      continue
+    }
+    // If history recorded a fast-skipped relinked `playingUri` before its V2 metadata landed
+    // (or only has a persisted synthetic fallback record), upgrade via any real cached linked
+    // counterpart (preferring the most recently observed link) so TXT/CSV/JSON stay rich.
+    let resolvedLinkedFallback = false
+    for (const linkedUri of [
+      ...getRequestedTrackUris(entry.trackUri),
+      ...getPlayingTrackUris(entry.trackUri)
+    ]) {
+      const rawCounterpart = ownGet(slice.trackMap, linkedUri)
+      if (rawCounterpart && !isSyntheticTrack(rawCounterpart)) {
+        fallbackHistoryMetadata.delete(entry.trackUri)
+        trackMap[entry.trackUri] = rawCounterpart
+        if (!Object.hasOwn(trackMap, linkedUri)) {
+          trackMap[linkedUri] = rawCounterpart
+        }
+        includeTrackDeps(rawCounterpart)
+        resolvedLinkedFallback = true
+        break
+      }
+    }
+    if (resolvedLinkedFallback) {
+      continue
+    }
+    if (rawDirectTrack) {
+      fallbackHistoryMetadata.delete(entry.trackUri)
+      trackMap[entry.trackUri] = rawDirectTrack
+      includeTrackDeps(rawDirectTrack)
       continue
     }
     const fallback = fallbackHistoryMetadata.get(entry.trackUri)
@@ -477,20 +515,10 @@ applicationStore.subscribe(
       slice.currentPlaybackId &&
       slice.currentPlaybackId !== slice.latestStoredPlaybackId
     ) {
-      // Prefer canonical requested_uri (V2 GraphQL keys tracks under requested_uri without linked_from;
-      // V1 keys under both uri and linked_from.uri), unless trackMap only knows currentTrackUri.
+      // Record the direct playing URI so history aligns with Spotify's Now Playing release
+      // (while `buildScopedHistoryPayload` falls back via linked aliases on instant skips).
       const state = applicationStore.getState()
-      const requestedUri = slice.currentTrackMetadata?.requested_uri
-      const validRequestedUri =
-        isSafeSpotifyKey(requestedUri) && requestedUri.startsWith('spotify:track:')
-          ? requestedUri
-          : undefined
-      const trackUri =
-        validRequestedUri &&
-        (!Object.hasOwn(state.trackMap, slice.currentTrackUri) ||
-          Object.hasOwn(state.trackMap, validRequestedUri))
-          ? validRequestedUri
-          : slice.currentTrackUri
+      const trackUri = slice.currentTrackUri
       if (!Object.hasOwn(state.trackMap, trackUri)) {
         const fallback = extractFallbackHistoryMetadata(trackUri, slice.currentTrackMetadata)
         if (fallback) {

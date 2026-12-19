@@ -440,25 +440,36 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         album: { uri: 'spotify:album:888', name: '888 Album' }
       })
 
-      // 2. 2026 relinked track where playing URI is unfamiliar but metadata.requested_uri matches trackMap
-      handleSpotifyPlayerState({
-        timestamp: '200',
-        is_paused: false,
-        position_as_of_timestamp: '0',
-        duration: '2000',
-        playback_id: 'pb-req',
-        track: {
-          uri: 'spotify:track:regional-alias-xyz',
-          metadata: {
-            requested_uri: 'spotify:track:1337'
+      // 2. 2026 relinked track where playing URI is unfamiliar: holds while playing (`isStateHealthy: false`),
+      //    then falls back cleanly to requested_uri after 2s timeout (or when paused).
+      vi.useFakeTimers()
+      try {
+        handleSpotifyPlayerState({
+          timestamp: '200',
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '2000',
+          playback_id: 'pb-req',
+          track: {
+            uri: 'spotify:track:regional-alias-xyz',
+            metadata: {
+              requested_uri: 'spotify:track:1337'
+            }
           }
-        }
-      })
-      expect(applicationStore.getState().current).toMatchObject({
-        type: 'track',
-        uri: 'spotify:track:1337',
-        name: '1337 Track'
-      })
+        })
+        expect(applicationStore.getState().isStateHealthy).toBe(false)
+        expect(applicationStore.getState().current?.uri).toBe('spotify:track:888')
+
+        await vi.advanceTimersByTimeAsync(2_100)
+        expect(applicationStore.getState().isStateHealthy).toBe(true)
+        expect(applicationStore.getState().current).toMatchObject({
+          type: 'track',
+          uri: 'spotify:track:1337',
+          name: '1337 Track'
+        })
+      } finally {
+        vi.useRealTimers()
+      }
     }
   )
 
@@ -710,7 +721,8 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         (curr) => emittedCurrents.push(curr?.uri ?? null)
       )
 
-      // 2. Relinked playback starts: playingUri is uncached, requested_uri is cached -> emits once at 0ms
+      // 2. Relinked playback starts: playingUri is cold, requested_uri is cached -> held (`isStateHealthy: false`),
+      //    ZERO premature Release A emission!
       handleSpotifyPlayerState({
         timestamp: '1796997219912',
         is_paused: false,
@@ -730,22 +742,12 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         ]
       })
 
-      expect(emittedCurrents).toEqual([requestedUri])
-      const beforeV2 = applicationStore.getState().current
-      expect(beforeV2).toMatchObject({
-        type: 'track',
-        uri: requestedUri,
-        name: 'Krack',
-        album: {
-          uri: 'spotify:album:5d36tohU6hNW0AK5sdmbZI',
-          images: {
-            large: 'https://i.scdn.co/image/ab67616d0000b273dc21408c9baeb4180f50c4e7'
-          }
-        }
-      })
+      expect(emittedCurrents).toEqual([])
+      expect(applicationStore.getState().isStateHealthy).toBe(false)
+      expect(applicationStore.getState().queue[0]?.uri).toBe(requestedUri)
 
-      // 3. +160ms later, V2 returns the relinked playingUri -> MUST NOT flip current or queue[0],
-      //    and MUST record linkedFromUri on trackMap[playingUri] for history consumers
+      // 3. +120ms later, V2 returns the relinked playingUri -> emits ONCE with Release B (matching Spotify Player!),
+      //    upgrades queue[0] to playingUri, and records linkedFromUri on trackMap[playingUri] for history consumers
       handleSpotifyTrackDataV2([
         {
           uri: playingUri,
@@ -779,9 +781,21 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         }
       ])
 
-      expect(applicationStore.getState().current).toBe(beforeV2)
-      expect(emittedCurrents).toEqual([requestedUri])
-      expect(applicationStore.getState().queue[0]?.uri).toBe(requestedUri)
+      const afterV2 = applicationStore.getState().current
+      expect(applicationStore.getState().isStateHealthy).toBe(true)
+      expect(emittedCurrents).toEqual([playingUri])
+      expect(afterV2).toMatchObject({
+        type: 'track',
+        uri: playingUri,
+        name: 'Krack',
+        album: {
+          uri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G',
+          images: {
+            large: 'https://i.scdn.co/image/ab67616d0000b273bb8bca02f672c64945486ab1'
+          }
+        }
+      })
+      expect(applicationStore.getState().queue[0]?.uri).toBe(playingUri)
       expect(applicationStore.getState().trackMap[playingUri]?.linkedFromUri).toBe(requestedUri)
 
       // 4. Bare pause + resume preserves the pin (no mid-song URI flip)
@@ -801,9 +815,10 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
           metadata: { requested_uri: requestedUri }
         }
       })
-      expect(applicationStore.getState().current?.uri).toBe(requestedUri)
+      expect(applicationStore.getState().current?.uri).toBe(playingUri)
 
-      // 5. Repeat-track (Play 2 with new playbackId) stays on requestedUri and records distinct Play 1 (pb-krack-1) in previous[0]
+      // 5. Repeat-track (Play 2 with new playbackId) resolves immediately at 0ms on warm playingUri
+      //    and records distinct Play 1 (pb-krack-1) in previous[0]
       handleSpotifyPlayerState({
         timestamp: '1796997550000',
         is_paused: false,
@@ -816,14 +831,14 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
           metadata: { requested_uri: requestedUri }
         }
       })
-      expect(applicationStore.getState().current?.uri).toBe(requestedUri)
+      expect(applicationStore.getState().current?.uri).toBe(playingUri)
       expect(applicationStore.getState().previous).toHaveLength(1)
       expect(applicationStore.getState().previous[0]).toMatchObject({
-        uri: requestedUri,
+        uri: playingUri,
         playbackId: 'pb-krack-1'
       })
 
-      // 6. V1 linked_from overwrites trackMap[requestedUri] in place mid-playback -> pinned current stays put
+      // 6. V1 linked_from arrives mid-playback -> pinned playingUri stays put cleanly
       handleSpotifyTrackDataV1([
         {
           uri: playingUri,
@@ -844,13 +859,12 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         }
       ])
       const pinnedAfterV1 = applicationStore.getState().current
-      expect(pinnedAfterV1?.uri).toBe(requestedUri)
+      expect(pinnedAfterV1?.uri).toBe(playingUri)
       if (pinnedAfterV1?.type === 'track') {
-        expect(pinnedAfterV1.album?.uri).toBe('spotify:album:5d36tohU6hNW0AK5sdmbZI')
+        expect(pinnedAfterV1.album?.uri).toBe('spotify:album:5ftdUoPzoh1y5bIroXw68G')
       }
 
-      // 7. Skip to another track -> previous[0] stays pinned as requestedUri (enrichPreviousItem does NOT flip it)
-      //    while late Canvas keyed under playingUri STILL attaches to previous[0]
+      // 7. Skip to another track -> previous[0] stays on playingUri while late Canvas attaches live
       handleSpotifyTrackDataV2([
         {
           uri: 'spotify:track:next-song',
@@ -876,7 +890,7 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         playback_id: 'pb-next',
         track: { uri: 'spotify:track:next-song' }
       })
-      expect(applicationStore.getState().previous[0]?.uri).toBe(requestedUri)
+      expect(applicationStore.getState().previous[0]?.uri).toBe(playingUri)
 
       handleSpotifyCanvasData({
         __typename: 'Track',
@@ -888,7 +902,7 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
           url: 'https://canvaz.scdn.co/krack.mp4'
         }
       })
-      expect(applicationStore.getState().previous[0]?.uri).toBe(requestedUri)
+      expect(applicationStore.getState().previous[0]?.uri).toBe(playingUri)
       const prev0 = applicationStore.getState().previous[0]
       expect(prev0?.type === 'track' ? prev0.canvas : null).toBe('https://canvaz.scdn.co/krack.mp4')
 
@@ -947,11 +961,11 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
       })
       expect(applicationStore.getState().current).toBeNull()
 
-      // Artwork-less history-hydrated requested_uri resolves initially, is NOT pinned,
+      // Artwork-less history-hydrated requested_uri falls back when paused (NOT pinned),
       // and upgrades cleanly once live playingUri with artwork arrives
       handleSpotifyPlayerState({
         timestamp: '200',
-        is_paused: false,
+        is_paused: true,
         position_as_of_timestamp: '0',
         duration: '200000',
         playback_id: 'pb-hydrated',
@@ -1025,9 +1039,10 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         }
       ])
 
+      // Paused startup falls back unpinned to requestedUri (isExplicit: null when label missing)
       handleSpotifyPlayerState({
         timestamp: '1000',
-        is_paused: false,
+        is_paused: true,
         position_as_of_timestamp: '0',
         duration: '200000',
         playback_id: 'pb-exp-1',
@@ -1045,8 +1060,8 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         canvas: null
       })
 
-      // Late V2 response for playingUri carries contentRating: EXPLICIT -> upgrades isExplicit on
-      // pinned active current from null -> true WITHOUT flipping uri or album
+      // Late V2 response for playingUri carries contentRating: EXPLICIT -> upgrades unpinned fallback
+      // cleanly to Release B (`playingUri`) with `isExplicit: true` and pins Release B!
       handleSpotifyTrackDataV2([
         {
           uri: playingUri,
@@ -1068,11 +1083,11 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
       const afterExplicit = applicationStore.getState().current
       expect(afterExplicit).toMatchObject({
         type: 'track',
-        uri: requestedUri,
+        uri: playingUri,
         isExplicit: true,
         album: {
-          uri: 'spotify:album:req-album',
-          images: { medium: 'https://i.scdn.co/image/reqart' }
+          uri: 'spotify:album:play-album',
+          images: { medium: 'https://i.scdn.co/image/playart' }
         }
       })
 
@@ -1089,7 +1104,7 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
       })
       expect(applicationStore.getState().current).toMatchObject({
         type: 'track',
-        uri: requestedUri,
+        uri: playingUri,
         canvas: 'https://canvaz.scdn.co/exp.mp4'
       })
 
@@ -1169,10 +1184,11 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         }
       ])
 
-      // Frame 1: real Spotify Connect player_state carries Release B's image_url in track.metadata
+      // Frame 1 (paused fallback to requestedUri): real Spotify Connect player_state carries Release B's
+      // image_url in track.metadata -> MUST NOT contaminate Release A on fallback current or queue[0]
       handleSpotifyPlayerState({
         timestamp: '1000',
-        is_paused: false,
+        is_paused: true,
         position_as_of_timestamp: '0',
         duration: '326387',
         playback_id: 'pb-art-1',
@@ -1206,7 +1222,32 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
       expect(getArtworkUrl(curr1)).toBe(releaseACover)
       expect(getArtworkUrl(applicationStore.getState().queue[0])).toBe(releaseACover)
 
-      // Frame 2: even if a second frame adds image_url under requestedUri or playingUri, pinned current.images stays put
+      // Once V2 arrives for playingUri, current upgrades & pins on Release B; a Frame 2 late
+      // meta.image_url MUST NOT mutate pinned current.images
+      handleSpotifyTrackDataV2([
+        {
+          uri: playingUri,
+          name: 'Krack',
+          albumOfTrack: {
+            uri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G',
+            name: 'Nite Versions',
+            coverArt: {
+              sources: [{ width: 640, height: 640, url: releaseBCover }]
+            }
+          },
+          artists: {
+            items: [{ uri: 'spotify:artist:43mWhBXSflupNLuNjM5vff', profile: { name: 'Soulwax' } }]
+          }
+        }
+      ])
+      const currPinnedB = applicationStore.getState().current
+      expect(currPinnedB).toMatchObject({
+        type: 'track',
+        uri: playingUri,
+        album: { uri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G' }
+      })
+      expect(getArtworkUrl(currPinnedB)).toBe(releaseBCover)
+
       handleSpotifyPlayerState({
         timestamp: '1160',
         is_paused: false,
@@ -1221,10 +1262,10 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
           }
         }
       })
-      expect(applicationStore.getState().current).toBe(curr1)
-      expect(getArtworkUrl(applicationStore.getState().current)).toBe(releaseACover)
+      expect(applicationStore.getState().current).toBe(currPinnedB)
+      expect(getArtworkUrl(applicationStore.getState().current)).toBe(releaseBCover)
 
-      // Skip to another track, then V1 aliases requestedUri -> playingUri -> previous[0] keeps Release A cover
+      // Skip to another track -> previous[0] keeps Release B cover cleanly
       handleSpotifyTrackDataV2([
         {
           uri: 'spotify:track:other',
@@ -1260,9 +1301,8 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
           artists: [{ uri: 'spotify:artist:43mWhBXSflupNLuNjM5vff', name: 'Soulwax' }]
         }
       ])
-      expect(applicationStore.getState().previous[0]?.uri).toBe(requestedUri)
-      expect(applicationStore.getState().previous[0]?.images).toBeNull()
-      expect(getArtworkUrl(applicationStore.getState().previous[0])).toBe(releaseACover)
+      expect(applicationStore.getState().previous[0]?.uri).toBe(playingUri)
+      expect(getArtworkUrl(applicationStore.getState().previous[0])).toBe(releaseBCover)
     }
   )
 
@@ -1328,7 +1368,7 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
       })
       expect(applicationStore.getState().previous).toHaveLength(0)
 
-      // 2. Fast-skip V2 relinked track with isExplicit: null -> late playingUri explicit upgrades previous[0] AND queue[0]
+      // 2. Fast-skip paused fallback relinked track with isExplicit: null -> late playingUri explicit upgrades previous[0] AND queue[0]
       const reqFast = 'spotify:track:req-fast'
       const playFast = 'spotify:track:play-fast'
       handleSpotifyTrackDataV2([
@@ -1359,7 +1399,7 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
       ])
       handleSpotifyPlayerState({
         timestamp: '2000',
-        is_paused: false,
+        is_paused: true,
         position_as_of_timestamp: '0',
         duration: '200000',
         playback_id: 'pb-fast-1',
@@ -1399,11 +1439,11 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         isExplicit: true
       })
       expect(applicationStore.getState().queue[0]).toMatchObject({
-        uri: reqFast,
+        uri: playFast,
         isExplicit: true
       })
 
-      // 3. Repeat-track after mid-song V1 alias records pb-v1-rep-1 cleanly on reqFast (no ghost playFast)
+      // 3. Repeat-track after mid-song V1 alias records pb-v1-rep-1 cleanly on playFast
       //    and does not duplicate on subsequent updates for pb-v1-rep-2
       handleSpotifyPlayerState({
         timestamp: '3000',
@@ -1437,7 +1477,7 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
       })
       expect(applicationStore.getState().previous).toHaveLength(prevLenBeforeRepeat + 1)
       expect(applicationStore.getState().previous[0]).toMatchObject({
-        uri: reqFast,
+        uri: playFast,
         playbackId: 'pb-v1-rep-1'
       })
       handleSpotifyPlayerState({
@@ -1636,13 +1676,13 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         show: { uri: 'spotify:show:sh99', name: 'Deep Dive Show', publisher: 'Deep Media' }
       })
 
-      // 4. Cold requested_uri fallback (spotify:track:-guarded) works without trackMap entry
+      // 4. Cold relinked track with meta.title holds while playing and keeps playingUri (never rewrites to requested_uri)
       handleSpotifyPlayerState({
         timestamp: '50000',
-        is_paused: false,
+        is_paused: true,
         position_as_of_timestamp: '0',
         duration: '190000',
-        playback_speed: 1,
+        playback_speed: 0,
         playback_id: 'pb-cold',
         track: {
           uri: 'spotify:track:coldPlaying',
@@ -1656,7 +1696,7 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
       })
       expect(applicationStore.getState().current).toMatchObject({
         type: 'track',
-        uri: 'spotify:track:coldRequested',
+        uri: 'spotify:track:coldPlaying',
         name: 'Cold Relink'
       })
 
@@ -1975,6 +2015,386 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
           authors: [{ uri: null, name: 'Primary Author' }]
         }
       })
+    }
+  )
+
+  spotiTest(
+    'prevents post-timeout freeze loops, holds through is_buffering, ignores history fallback aliases, preserves unpause, and retains fast-skipped relinked history on logout',
+    async () => {
+      vi.useFakeTimers()
+      try {
+        await import('./index')
+        const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } =
+          await import('./api-handlers')
+        const { resetPlaybackState } = await import('./resolver')
+        const { applicationStore } = await import('../state')
+
+        const reqA = 'spotify:track:rev-req-a'
+        const playB = 'spotify:track:rev-play-b'
+
+        // 1. High #1 + Low #1: cold relinked track with meta.title fallback times out at 2s and MUST NOT
+        //    re-enter a 2s unhealthy freeze loop on subsequent seeks/updates.
+        handleSpotifyPlayerState({
+          timestamp: '1000',
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '200000',
+          playback_id: 'pb-loop-1',
+          track: {
+            uri: playB,
+            metadata: { requested_uri: reqA, title: 'Loop Track', artist_name: 'Artist' }
+          }
+        })
+        expect(applicationStore.getState().isStateHealthy).toBe(false)
+
+        vi.advanceTimersByTime(2_000)
+        expect(applicationStore.getState().isStateHealthy).toBe(true)
+        expect(applicationStore.getState().current?.uri).toBe(playB)
+
+        // Subsequent seek while still lacking live artwork must stay healthy (no 2s freeze loop!)
+        handleSpotifyPlayerState({
+          timestamp: '3500',
+          is_paused: false,
+          position_as_of_timestamp: '15000',
+          duration: '200000',
+          playback_id: 'pb-loop-1',
+          track: {
+            uri: playB,
+            metadata: { requested_uri: reqA, title: 'Loop Track', artist_name: 'Artist' }
+          }
+        })
+        expect(applicationStore.getState().isStateHealthy).toBe(true)
+        expect(applicationStore.getState().positionMs).toBe(15000)
+
+        // Low #1: switching away to another unresolved track clears unhealthyTimedOutUri so returning
+        // to playB (new playback_id) holds cleanly again.
+        handleSpotifyPlayerState({
+          timestamp: '4000',
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '150000',
+          playback_id: 'pb-other-unres',
+          track: { uri: 'spotify:track:rev-other-cold' }
+        })
+        expect(applicationStore.getState().isStateHealthy).toBe(false)
+
+        handleSpotifyPlayerState({
+          timestamp: '4100',
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '200000',
+          playback_id: 'pb-loop-2',
+          track: {
+            uri: playB,
+            metadata: { requested_uri: reqA, title: 'Loop Track', artist_name: 'Artist' }
+          }
+        })
+        expect(applicationStore.getState().isStateHealthy).toBe(false)
+
+        // 2. High #3: is_buffering: true on a cold relinked track engages the hold gate (no Release A flash!)
+        const prevUri = 'spotify:track:rev-prev'
+        const bufReq = 'spotify:track:rev-buf-req'
+        const bufPlay = 'spotify:track:rev-buf-play'
+        handleSpotifyTrackDataV2([
+          {
+            uri: prevUri,
+            name: 'Prev Song',
+            albumOfTrack: {
+              uri: 'spotify:album:rev-prev',
+              name: 'Prev Album',
+              coverArt: {
+                sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/rev-prev' }]
+              }
+            },
+            artists: { items: [{ uri: 'spotify:artist:rev', profile: { name: 'Rev Artist' } }] }
+          },
+          {
+            uri: bufReq,
+            name: 'Buffered Track',
+            albumOfTrack: {
+              uri: 'spotify:album:rev-buf-a',
+              name: 'Release A',
+              coverArt: {
+                sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/rev-buf-a' }]
+              }
+            },
+            artists: { items: [{ uri: 'spotify:artist:rev', profile: { name: 'Rev Artist' } }] }
+          }
+        ])
+        handleSpotifyPlayerState({
+          timestamp: '5000',
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '180000',
+          playback_id: 'pb-prev',
+          track: { uri: prevUri }
+        })
+        expect(applicationStore.getState().current?.uri).toBe(prevUri)
+
+        const prevLenBeforeBuf = applicationStore.getState().previous.length
+        handleSpotifyPlayerState({
+          timestamp: '5100',
+          is_playing: true,
+          is_paused: false,
+          is_buffering: true,
+          position_as_of_timestamp: '0',
+          duration: '200000',
+          playback_id: 'pb-buf-1',
+          track: { uri: bufPlay, metadata: { requested_uri: bufReq } }
+        })
+        expect(applicationStore.getState().isStateHealthy).toBe(false)
+        expect(applicationStore.getState().current?.uri).toBe(prevUri)
+        expect(applicationStore.getState().previous).toHaveLength(prevLenBeforeBuf)
+
+        // Real pause releases immediately to Release A fallback
+        handleSpotifyPlayerState({
+          timestamp: '5150',
+          is_playing: true,
+          is_paused: true,
+          is_buffering: false,
+          position_as_of_timestamp: '0',
+          duration: '200000',
+          playback_id: 'pb-buf-1',
+          track: { uri: bufPlay, metadata: { requested_uri: bufReq } }
+        })
+        expect(applicationStore.getState().isStateHealthy).toBe(true)
+        expect(applicationStore.getState().current?.uri).toBe(bufReq)
+        expect(applicationStore.getState().isPlaying).toBe(false)
+
+        // 3. Medium #9: clicking Play on an already-exposed paused cold relinked track MUST NOT freeze isPlaying: false
+        handleSpotifyPlayerState({
+          timestamp: '5200',
+          is_playing: true,
+          is_paused: false,
+          is_buffering: false,
+          position_as_of_timestamp: '50',
+          duration: '200000',
+          playback_id: 'pb-buf-1',
+          track: { uri: bufPlay, metadata: { requested_uri: bufReq } }
+        })
+        expect(applicationStore.getState().isStateHealthy).toBe(true)
+        expect(applicationStore.getState().isPlaying).toBe(true)
+        expect(applicationStore.getState().current?.uri).toBe(bufReq)
+
+        // Late V2 still upgrades unpinned Release A -> Release B cleanly
+        handleSpotifyTrackDataV2([
+          {
+            uri: bufPlay,
+            name: 'Buffered Track',
+            albumOfTrack: {
+              uri: 'spotify:album:rev-buf-b',
+              name: 'Release B',
+              coverArt: {
+                sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/rev-buf-b' }]
+              }
+            },
+            artists: { items: [{ uri: 'spotify:artist:rev', profile: { name: 'Rev Artist' } }] }
+          }
+        ])
+        expect(applicationStore.getState().current?.uri).toBe(bufPlay)
+
+        // 4. High #5: persisted/logout fallback alias (`trackMap[playX] = { uri: reqX }`) MUST NOT
+        //    bypass the cold relinked hold gate or leak Release A on a direct play of `playX`.
+        const aliasReq = 'spotify:track:rev-alias-req'
+        const aliasPlay = 'spotify:track:rev-alias-play'
+        const trackReqRecord = {
+          uri: aliasReq,
+          name: 'Alias Song',
+          albumUri: 'spotify:album:rev-alias-a',
+          artistUris: ['spotify:artist:rev']
+        }
+        applicationStore.setState((s) => ({
+          trackMap: {
+            ...s.trackMap,
+            [aliasReq]: trackReqRecord,
+            [aliasPlay]: trackReqRecord
+          },
+          albumMap: {
+            ...s.albumMap,
+            'spotify:album:rev-alias-a': { uri: 'spotify:album:rev-alias-a', name: 'Alias Rel A' }
+          },
+          imageUriUrlMap: {
+            ...s.imageUriUrlMap,
+            'spotify:album:rev-alias-a': {
+              small: 'https://i.scdn.co/image/alias-a',
+              medium: 'https://i.scdn.co/image/alias-a',
+              large: 'https://i.scdn.co/image/alias-a'
+            }
+          }
+        }))
+        // Relinked play of aliasPlay must STILL wait (not bypass hold gate via aliasReq!)
+        handleSpotifyPlayerState({
+          timestamp: '6000',
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '200000',
+          playback_id: 'pb-alias-1',
+          track: { uri: aliasPlay, metadata: { requested_uri: aliasReq } }
+        })
+        expect(applicationStore.getState().isStateHealthy).toBe(false)
+
+        // Direct non-relinked play of aliasPlay (no requested_uri) must NOT emit aliasReq!
+        handleSpotifyPlayerState({
+          timestamp: '6100',
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '200000',
+          playback_id: 'pb-alias-direct',
+          track: { uri: aliasPlay }
+        })
+        expect(applicationStore.getState().isStateHealthy).toBe(false)
+        expect(applicationStore.getState().current?.uri).not.toBe(aliasReq)
+
+        // 5. High #6: logout MUST retain `retainedTrackMap[fastPlay]` even when `fastReq` was
+        //    already retained by an earlier playbackHistory entry!
+        const fastReq = 'spotify:track:rev-fast-req'
+        const fastPlay = 'spotify:track:rev-fast-play'
+        handleSpotifyTrackDataV2([
+          {
+            uri: fastReq,
+            name: 'Fast Logout Song',
+            albumOfTrack: { uri: 'spotify:album:rev-fast', name: 'Fast Logout Album' },
+            artists: { items: [{ uri: 'spotify:artist:rev', profile: { name: 'Rev Artist' } }] }
+          }
+        ])
+        // Establish link alias fastPlay <-> fastReq without populating trackMap[fastPlay]
+        handleSpotifyPlayerState({
+          timestamp: '7000',
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '200000',
+          playback_id: 'pb-fast-logout',
+          track: { uri: fastPlay, metadata: { requested_uri: fastReq } }
+        })
+        applicationStore.setState({
+          playbackHistory: [
+            { trackUri: fastReq, timestamp: 1000 },
+            { trackUri: fastPlay, timestamp: 2000 }
+          ]
+        })
+        resetPlaybackState()
+        const afterLogout = applicationStore.getState()
+        expect(afterLogout.trackMap[fastReq]?.name).toBe('Fast Logout Song')
+        expect(afterLogout.trackMap[fastPlay]?.name).toBe('Fast Logout Song')
+
+        // 6. Pass 2 N1: V2-inferred `requested_uri` fallback alias MUST NOT hijack or pin direct play of `reqA`
+        const v2Req = 'spotify:track:rev-v2-req-direct'
+        const v2Play = 'spotify:track:rev-v2-play-direct'
+        handleSpotifyPlayerState({
+          timestamp: '8000',
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '200000',
+          playback_id: 'pb-v2-rel',
+          track: { uri: v2Play, metadata: { requested_uri: v2Req } }
+        })
+        // V2 arrives only for v2Play -> backfills trackMap[v2Req] with { uri: v2Play, linkedFromUri: v2Req }
+        handleSpotifyTrackDataV2([
+          {
+            uri: v2Play,
+            name: 'Direct Req Song',
+            albumOfTrack: {
+              uri: 'spotify:album:rev-v2-b',
+              name: 'Release B',
+              coverArt: {
+                sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/rev-v2-b' }]
+              }
+            },
+            artists: { items: [{ uri: 'spotify:artist:rev', profile: { name: 'Rev Artist' } }] }
+          }
+        ])
+        expect(applicationStore.getState().current?.uri).toBe(v2Play)
+        expect(applicationStore.getState().trackMap[v2Req]?.uri).toBe(v2Play)
+
+        // Now play v2Req DIRECTLY (no requested_uri): must NOT pin Release B! Must wait & resolve to Release A!
+        handleSpotifyPlayerState({
+          timestamp: '8500',
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '200000',
+          playback_id: 'pb-v2-direct-a',
+          track: { uri: v2Req }
+        })
+        expect(applicationStore.getState().isStateHealthy).toBe(false)
+        handleSpotifyTrackDataV2([
+          {
+            uri: v2Req,
+            name: 'Direct Req Song',
+            albumOfTrack: {
+              uri: 'spotify:album:rev-v2-a',
+              name: 'Release A',
+              coverArt: {
+                sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/rev-v2-a' }]
+              }
+            },
+            artists: { items: [{ uri: 'spotify:artist:rev', profile: { name: 'Rev Artist' } }] }
+          }
+        ])
+        expect(applicationStore.getState().isStateHealthy).toBe(true)
+        expect(applicationStore.getState().current).toMatchObject({
+          uri: v2Req,
+          album: { uri: 'spotify:album:rev-v2-a', name: 'Release A' }
+        })
+
+        // 7. Pass 3 Medium #2: fast-skipping a direct play of `reqUri` (with `meta.title` before V2 arrives)
+        //    MUST NOT let `enrichPreviousItem` hijack `previous[0]` to a V2-inferred fallback alias!
+        const prevHijackReq = 'spotify:track:rev-prev-hijack-req'
+        const prevHijackPlay = 'spotify:track:rev-prev-hijack-play'
+        handleSpotifyPlayerState({
+          timestamp: '9000',
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '200000',
+          playback_id: 'pb-ph-rel',
+          track: { uri: prevHijackPlay, metadata: { requested_uri: prevHijackReq } }
+        })
+        handleSpotifyTrackDataV2([
+          {
+            uri: prevHijackPlay,
+            name: 'Prev Hijack Song',
+            albumOfTrack: {
+              uri: 'spotify:album:rev-ph-b',
+              name: 'Release B',
+              coverArt: {
+                sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/rev-ph-b' }]
+              }
+            },
+            artists: { items: [{ uri: 'spotify:artist:rev', profile: { name: 'Rev Artist' } }] }
+          }
+        ])
+        expect(applicationStore.getState().trackMap[prevHijackReq]?.uri).toBe(prevHijackPlay)
+
+        // Play `prevHijackReq` directly with `meta.title` (cold, no V2 for `prevHijackReq` yet),
+        // then immediately skip to `v2Req` -> `previous[0]` MUST stay `prevHijackReq` (NOT Release B)!
+        handleSpotifyPlayerState({
+          timestamp: '9100',
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '200000',
+          playback_id: 'pb-ph-direct',
+          track: {
+            uri: prevHijackReq,
+            metadata: { title: 'Prev Hijack Direct', artist_name: 'Rev Artist' }
+          }
+        })
+        expect(applicationStore.getState().current?.uri).toBe(prevHijackReq)
+        handleSpotifyPlayerState({
+          timestamp: '9200',
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '200000',
+          playback_id: 'pb-ph-after',
+          track: { uri: v2Req }
+        })
+        const prevHijack0 = applicationStore.getState().previous[0]
+        expect(prevHijack0?.type).toBe('track')
+        expect(prevHijack0?.uri).toBe(prevHijackReq)
+        if (prevHijack0?.type === 'track') {
+          expect(prevHijack0.album.uri).not.toBe('spotify:album:rev-ph-b')
+        }
+      } finally {
+        vi.useRealTimers()
+      }
     }
   )
 })

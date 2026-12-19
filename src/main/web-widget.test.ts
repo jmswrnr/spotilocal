@@ -615,7 +615,7 @@ describe('web-widget HTTP & WebSocket server', () => {
     }
   })
 
-  it('broadcasts a single WS state update on relinked track start and zero patches when V2 playingUri arrives 160ms later', async () => {
+  it('holds WS broadcast on cold relinked track start and emits a single Release B patch when V2 playingUri arrives', async () => {
     await import('./spotify/resolver')
     const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } =
       await import('./spotify/api-handlers')
@@ -654,6 +654,7 @@ describe('web-widget HTTP & WebSocket server', () => {
     // Connection sends initial idle snapshot; clear before track start.
     wsClient.sent.length = 0
 
+    // Cold playingUri -> held (`isStateHealthy: false`), ZERO premature Release A patch!
     handleSpotifyPlayerState({
       timestamp: '1796997219912',
       is_paused: false,
@@ -666,13 +667,9 @@ describe('web-widget HTTP & WebSocket server', () => {
         metadata: { requested_uri: requestedUri }
       }
     })
+    expect(wsClient.sent).toHaveLength(0)
 
-    expect(wsClient.sent).toHaveLength(1)
-    const firstMsg = JSON.parse(wsClient.sent[0])
-    expect(firstMsg.command).toBe('patch')
-    expect(firstMsg.value.current.uri).toBe(requestedUri)
-
-    // +160ms later: V2 returns the relinked playingUri -> ZERO additional WS messages
+    // +120ms later: V2 returns playingUri (Release B) -> ONE clean WS patch with Release B artwork & album
     handleSpotifyTrackDataV2([
       {
         uri: playingUri,
@@ -697,9 +694,15 @@ describe('web-widget HTTP & WebSocket server', () => {
     ])
 
     expect(wsClient.sent).toHaveLength(1)
+    const firstMsg = JSON.parse(wsClient.sent[0])
+    expect(firstMsg.command).toBe('patch')
+    expect(firstMsg.value.current.uri).toBe(playingUri)
+    expect(firstMsg.value.current.album.images.large).toBe(
+      'https://i.scdn.co/image/ab67616d0000b273bb8bca02f672c64945486ab1'
+    )
   })
 
-  it('sends zero 2nd WS patch when meta.is_explicit is present, and a metadata-only patch when isExplicit upgrades null -> true', async () => {
+  it('sends zero 2nd WS patch when meta.is_explicit matches, and a metadata-only patch when isExplicit upgrades null -> true', async () => {
     await import('./spotify/resolver')
     const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } =
       await import('./spotify/api-handlers')
@@ -711,24 +714,25 @@ describe('web-widget HTTP & WebSocket server', () => {
     const req2 = 'spotify:track:ws-req-late-exp'
     const play2 = 'spotify:track:ws-play-late-exp'
 
+    // Both playingUris are already warm (e.g. pre-resolved from queue without contentRating)
     handleSpotifyTrackDataV2([
       {
-        uri: req1,
+        uri: play1,
         name: 'Song 1',
         albumOfTrack: {
-          uri: 'spotify:album:ws-a1',
-          name: 'A1',
-          coverArt: { sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/a1' }] }
+          uri: 'spotify:album:ws-p1',
+          name: 'P1',
+          coverArt: { sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/p1' }] }
         },
         artists: { items: [{ uri: 'spotify:artist:ar1', profile: { name: 'Ar1' } }] }
       },
       {
-        uri: req2,
+        uri: play2,
         name: 'Song 2',
         albumOfTrack: {
-          uri: 'spotify:album:ws-a2',
-          name: 'A2',
-          coverArt: { sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/a2' }] }
+          uri: 'spotify:album:ws-p2',
+          name: 'P2',
+          coverArt: { sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/p2' }] }
         },
         artists: { items: [{ uri: 'spotify:artist:ar2', profile: { name: 'Ar2' } }] }
       }
@@ -765,7 +769,7 @@ describe('web-widget HTTP & WebSocket server', () => {
     ])
     expect(wsClient.sent).toHaveLength(1)
 
-    // Case 2: both meta.is_explicit and req2 contentRating omitted -> late EXPLICIT sends metadata-only patch
+    // Case 2: both meta.is_explicit and play2 contentRating omitted -> late EXPLICIT sends metadata-only patch
     wsClient.sent.length = 0
     handleSpotifyPlayerState({
       timestamp: '2000',
@@ -777,7 +781,7 @@ describe('web-widget HTTP & WebSocket server', () => {
     })
     expect(wsClient.sent).toHaveLength(1)
     expect(JSON.parse(wsClient.sent[0]).value.current).toMatchObject({
-      uri: req2,
+      uri: play2,
       isExplicit: null
     })
 
@@ -796,9 +800,9 @@ describe('web-widget HTTP & WebSocket server', () => {
     ])
     expect(wsClient.sent).toHaveLength(2)
     expect(JSON.parse(wsClient.sent[1]).value.current).toMatchObject({
-      uri: req2,
+      uri: play2,
       isExplicit: true,
-      album: { uri: 'spotify:album:ws-a2' }
+      album: { uri: 'spotify:album:ws-p2' }
     })
   })
 
@@ -2290,6 +2294,1059 @@ describe('web-widget HTTP & WebSocket server', () => {
     sock2.destroy()
     await new Promise((r) => setTimeout(r, 20))
     expect(abortOut).toEqual([])
+    extendedMetadataFetcher.resetSession({ wipeToken: true })
+  })
+
+  it('pre-resolves relinked queue tracks via EXT_TRACK_V4 without ?meta= clients for 0ms Release B WS emission and isolates cross-release 179 colors', async () => {
+    await import('./spotify/resolver')
+    const { applicationStore } = await import('./state')
+    const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } =
+      await import('./spotify/api-handlers')
+    const { getWebWidgetApp, getWebWidgetWss } = await import('./web-widget')
+    const {
+      extendedMetadataCache,
+      extendedMetadataFetcher,
+      EXT_TRACK_V4,
+      EXT_VISUAL_IDENTITY_TRAIT
+    } = await import('./spotify/extended-metadata')
+
+    const app = getWebWidgetApp()
+    const wss = getWebWidgetWss()
+
+    const encodeVarint = (v: number): number[] => {
+      const out: number[] = []
+      let n = v >>> 0
+      while (n >= 0x80) {
+        out.push((n & 0x7f) | 0x80)
+        n >>>= 7
+      }
+      out.push(n)
+      return out
+    }
+    const concat = (...arrs: Uint8Array[]): Uint8Array => {
+      const total = arrs.reduce((sum, a) => sum + a.byteLength, 0)
+      const out = new Uint8Array(total)
+      let off = 0
+      for (const a of arrs) {
+        out.set(a, off)
+        off += a.byteLength
+      }
+      return out
+    }
+    const pbBytesField = (field: number, data: Uint8Array): Uint8Array =>
+      concat(
+        new Uint8Array([...encodeVarint((field << 3) | 2), ...encodeVarint(data.length)]),
+        data
+      )
+    const pbVarintField = (field: number, value: number): Uint8Array =>
+      new Uint8Array([...encodeVarint(field << 3), ...encodeVarint(value)])
+    const pbStringField = (field: number, value: string): Uint8Array =>
+      pbBytesField(field, new TextEncoder().encode(value))
+
+    const makeTrackV4Response = (
+      entityUri: string,
+      opts: {
+        trackByte: number
+        albumByte: number
+        artistByte: number
+        trackName: string
+        albumName: string
+        artistName: string
+        coverByte: number
+        canonicalUri: string
+      }
+    ): Response => {
+      const tGid = new Uint8Array(16)
+      tGid[15] = opts.trackByte
+      const aGid = new Uint8Array(16)
+      aGid[15] = opts.albumByte
+      const arGid = new Uint8Array(16)
+      arGid[15] = opts.artistByte
+      const coverId = new Uint8Array(20).fill(opts.coverByte)
+
+      const zigzag32 = (n: number): number => ((n << 1) ^ (n >> 31)) >>> 0
+      const pbSint32Field = (field: number, value: number): Uint8Array =>
+        pbVarintField(field, zigzag32(value))
+      const imgMsg = concat(
+        pbBytesField(1, coverId),
+        pbVarintField(2, 2), // LARGE
+        pbSint32Field(3, 640),
+        pbSint32Field(4, 640)
+      )
+      const coverGroupMsg = pbBytesField(1, imgMsg)
+      const albumMsg = concat(
+        pbBytesField(1, aGid),
+        pbStringField(2, opts.albumName),
+        pbBytesField(17, coverGroupMsg)
+      )
+      const artistMsg = concat(pbBytesField(1, arGid), pbStringField(2, opts.artistName))
+      const trackPayload = concat(
+        pbBytesField(1, tGid),
+        pbStringField(2, opts.trackName),
+        pbBytesField(3, albumMsg),
+        pbBytesField(4, artistMsg),
+        pbStringField(36, opts.canonicalUri)
+      )
+      const header = concat(pbVarintField(1, 200), pbVarintField(4, 600))
+      const anyMsg = pbBytesField(2, trackPayload)
+      const entityData = concat(
+        pbBytesField(1, header),
+        pbStringField(2, entityUri),
+        pbBytesField(3, anyMsg)
+      )
+      const arrayMsg = concat(pbVarintField(2, EXT_TRACK_V4), pbBytesField(3, entityData))
+      return new Response(Buffer.from(pbBytesField(2, arrayMsg)), { status: 200 })
+    }
+
+    const introUri = 'spotify:track:0000000000000000000009'
+    const qReqUri = 'spotify:track:000000000000000000000a'
+    const qCanonUri = 'spotify:track:000000000000000000000b'
+    const coverBHex = 'bb'.repeat(20)
+    const releaseBCoverUrl = `https://i.scdn.co/image/${coverBHex}`
+
+    extendedMetadataCache.clearAll()
+    mockNetFetch.mockReset()
+
+    // Seed intro track + Release A metadata for qReqUri (must NOT be overwritten by pre-resolution!)
+    handleSpotifyTrackDataV2([
+      {
+        uri: introUri,
+        name: 'Intro Track',
+        albumOfTrack: {
+          uri: 'spotify:album:intro-alb',
+          name: 'Intro Album',
+          coverArt: {
+            sources: [{ width: 640, height: 640, url: 'https://i.scdn.co/image/intro-cover' }]
+          }
+        },
+        artists: { items: [{ uri: 'spotify:artist:intro-ar', profile: { name: 'Intro Artist' } }] }
+      },
+      {
+        uri: qReqUri,
+        name: 'Krack',
+        albumOfTrack: {
+          uri: 'spotify:album:rel-a-alb',
+          name: 'Release A Album',
+          coverArt: {
+            sources: [{ width: 640, height: 640, url: 'https://i.scdn.co/image/release-a-cover' }]
+          }
+        },
+        artists: { items: [{ uri: 'spotify:artist:soulwax', profile: { name: 'Soulwax' } }] }
+      }
+    ])
+
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+    extendedMetadataFetcher.setAccessToken('preresolve-token')
+
+    mockNetFetch
+      .mockResolvedValueOnce(
+        makeTrackV4Response(qReqUri, {
+          trackByte: 10,
+          albumByte: 10,
+          artistByte: 10,
+          trackName: 'Krack (From V4 Req)',
+          albumName: 'V4 Release A Override Attempt',
+          artistName: 'Soulwax',
+          coverByte: 0xaa,
+          canonicalUri: qCanonUri
+        })
+      )
+      .mockResolvedValueOnce(
+        makeTrackV4Response(qCanonUri, {
+          trackByte: 11,
+          albumByte: 11,
+          artistByte: 10,
+          trackName: 'Krack',
+          albumName: 'Release B Album',
+          artistName: 'Soulwax',
+          coverByte: 0xbb,
+          canonicalUri: qCanonUri
+        })
+      )
+
+    // Plain default WS client with NO `?meta=` query!
+    const wsClient = new FakeClientSocket()
+    wss.clients.add(wsClient as unknown as WebSocket)
+    wss.emit('connection', wsClient as unknown as WebSocket, { url: '/' } as http.IncomingMessage)
+
+    // Playing intro track with qReqUri in next_tracks kicks off background 2-step pre-resolution
+    handleSpotifyPlayerState({
+      timestamp: '1000',
+      is_paused: false,
+      position_as_of_timestamp: '0',
+      duration: '180000',
+      playback_id: 'pb-intro',
+      track: { uri: introUri },
+      next_tracks: [{ uri: qReqUri }]
+    })
+
+    await vi.waitFor(() => {
+      expect(mockNetFetch).toHaveBeenCalledTimes(2)
+      expect(applicationStore.getState().trackMap[qCanonUri]).toBeDefined()
+    })
+
+    // Existing Release A entry for qReqUri was NOT overwritten (safe for non-relinked canonicalUri diffs!)
+    expect(applicationStore.getState().trackMap[qReqUri]?.albumUri).toBe('spotify:album:rel-a-alb')
+    // Canonical Release B track & album artwork are now warm in trackMap/imageUriUrlMap!
+    const canonAlbumUri = applicationStore.getState().trackMap[qCanonUri]!.albumUri
+    expect(applicationStore.getState().albumMap[canonAlbumUri]?.name).toBe('Release B Album')
+    expect(applicationStore.getState().imageUriUrlMap[canonAlbumUri]?.large).toBe(releaseBCoverUrl)
+
+    // Now Spotify advances to qCanonUri (relinked from qReqUri) BEFORE Pathfinder V2 arrives:
+    // WS client MUST receive an immediate 0ms single patch with Release B artwork (no hold, no flash)!
+    wsClient.sent.length = 0
+    handleSpotifyPlayerState({
+      timestamp: '2000',
+      is_paused: false,
+      position_as_of_timestamp: '0',
+      duration: '326387',
+      playback_id: 'pb-preresolved-b',
+      track: {
+        uri: qCanonUri,
+        metadata: { requested_uri: qReqUri }
+      }
+    })
+
+    expect(wsClient.sent).toHaveLength(1)
+    const msg = JSON.parse(wsClient.sent[0])
+    expect(msg.command).toBe('patch')
+    expect(msg.value.current).toMatchObject({
+      uri: qCanonUri,
+      name: 'Krack',
+      album: {
+        name: 'Release B Album',
+        images: { large: releaseBCoverUrl }
+      }
+    })
+
+    // Cross-release 179 color isolation: passive colors on `playCol` MUST NOT leak onto fallback `reqCol`
+    const reqCol = 'spotify:track:req-color-iso'
+    const playCol = 'spotify:track:play-color-iso'
+    const playColors = {
+      accent: '#ff0000',
+      minContrast: null,
+      highContrast: null,
+      higherContrast: null
+    }
+    extendedMetadataCache.setLightKind(
+      playCol,
+      EXT_VISUAL_IDENTITY_TRAIT,
+      {
+        square: null,
+        widescreen: null,
+        wideBanner: null,
+        curatedColors: playColors,
+        colors: playColors,
+        images: null
+      },
+      { etag: 'c-play', cacheTtlInSeconds: 600, source: 'passive' }
+    )
+    handleSpotifyTrackDataV2([
+      {
+        uri: reqCol,
+        name: 'Color Track',
+        albumOfTrack: {
+          uri: 'spotify:album:req-col-alb',
+          name: 'Req Col Album',
+          coverArt: {
+            sources: [{ width: 640, height: 640, url: 'https://i.scdn.co/image/req-col-cover' }]
+          }
+        },
+        artists: { items: [{ uri: 'spotify:artist:col-ar', profile: { name: 'Col Artist' } }] }
+      }
+    ])
+    // Disable active fetches so HTTP /api/state?meta=colors reads purely from cache
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, allowExtraMetadata: false }
+    }))
+    // Paused cold relink exposes `reqCol` fallback while `currentTrackUri` is `playCol`
+    handleSpotifyPlayerState({
+      timestamp: '3000',
+      is_paused: true,
+      position_as_of_timestamp: '0',
+      duration: '180000',
+      playback_id: 'pb-col-iso',
+      track: { uri: playCol, metadata: { requested_uri: reqCol } }
+    })
+    expect(applicationStore.getState().current?.uri).toBe(reqCol)
+    const fallbackColorsRes = JSON.parse((await invokeExpress(app, '/api/state?meta=colors')).body)
+    expect(fallbackColorsRes.meta.tracks[reqCol]?.colors).toBeUndefined()
+
+    // Once V2 arrives for `playCol`, current upgrades to `playCol` and immediately receives `#ff0000`!
+    handleSpotifyTrackDataV2([
+      {
+        uri: playCol,
+        name: 'Color Track',
+        albumOfTrack: {
+          uri: 'spotify:album:play-col-alb',
+          name: 'Play Col Album',
+          coverArt: {
+            sources: [{ width: 640, height: 640, url: 'https://i.scdn.co/image/play-col-cover' }]
+          }
+        },
+        artists: { items: [{ uri: 'spotify:artist:col-ar', profile: { name: 'Col Artist' } }] }
+      }
+    ])
+    expect(applicationStore.getState().current?.uri).toBe(playCol)
+    const playingColorsRes = JSON.parse((await invokeExpress(app, '/api/state?meta=colors')).body)
+    expect(playingColorsRes.meta.tracks[playCol]?.colors?.accent).toBe('#ff0000')
+
+    wsClient.emit('close')
+    wss.clients.clear()
+    extendedMetadataFetcher.resetSession({ wipeToken: true })
+  })
+
+  it('prevents cross-track meta contamination during unhealthy hold, supports passive canvas/lyrics fallback on playingUri, deduplicates queueNextTracks churn, guards GID mismatch, and fetches high-priority EXT_TRACK_V4 on cold hold', async () => {
+    await import('./spotify/resolver')
+    const { applicationStore } = await import('./state')
+    const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } =
+      await import('./spotify/api-handlers')
+    const { getWebWidgetApp, getWebWidgetWss } = await import('./web-widget')
+    const { extendedMetadataCache, extendedMetadataFetcher, EXT_AUDIO_ATTRIBUTES_V2 } =
+      await import('./spotify/extended-metadata')
+
+    const app = getWebWidgetApp()
+    const wss = getWebWidgetWss()
+
+    extendedMetadataCache.clearAll()
+    mockNetFetch.mockReset()
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: false }
+    }))
+
+    // 1. High #2: During cold unhealthy hold on Track B, Track B's audio MUST NOT bleed into held Track A!
+    const trackA = 'spotify:track:0000000000000000000010'
+    const trackB = 'spotify:track:0000000000000000000011'
+    handleSpotifyTrackDataV2([
+      {
+        uri: trackA,
+        name: 'Track A',
+        albumOfTrack: {
+          uri: 'spotify:album:iso-a',
+          name: 'Album A',
+          coverArt: {
+            sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/iso-a' }]
+          }
+        },
+        artists: { items: [{ uri: 'spotify:artist:iso-a', profile: { name: 'Artist A' } }] }
+      }
+    ])
+    extendedMetadataCache.setLightKind(
+      trackB,
+      EXT_AUDIO_ATTRIBUTES_V2,
+      { bpm: 175, key: 'G', mode: 'minor', keyLabel: 'G Minor', camelot: '6A', camelotColor: null },
+      { etag: 'b-audio', cacheTtlInSeconds: 600, source: 'active' }
+    )
+    handleSpotifyPlayerState({
+      timestamp: '10000',
+      is_paused: false,
+      position_as_of_timestamp: '0',
+      duration: '180000',
+      playback_id: 'pb-iso-a',
+      track: { uri: trackA }
+    })
+    expect(applicationStore.getState().current?.uri).toBe(trackA)
+
+    // Transition to cold Track B -> held unhealthy; lastHealthyState.current is still Track A
+    handleSpotifyPlayerState({
+      timestamp: '10100',
+      is_paused: false,
+      position_as_of_timestamp: '0',
+      duration: '180000',
+      playback_id: 'pb-iso-b',
+      track: { uri: trackB },
+      next_tracks: [{ uri: 'spotify:track:0000000000000000000012' }]
+    })
+    expect(applicationStore.getState().isStateHealthy).toBe(false)
+    const heldStateRes = JSON.parse((await invokeExpress(app, '/api/state?meta=audio')).body)
+    expect(heldStateRes.current.uri).toBe(trackA)
+    expect(heldStateRes.meta.tracks[trackA]?.audio).toBeUndefined()
+
+    // 2. Medium #7: Passive canvas (allowExtraMetadata OFF) & passive lyrics fall back to requested_uri when playingUri is exposed
+    const relReq = 'spotify:track:0000000000000000000013'
+    const relPlay = 'spotify:track:0000000000000000000014'
+    const relStaleC = 'spotify:track:0000000000000000000015'
+    handleSpotifyTrackDataV2([
+      {
+        uri: relPlay,
+        name: 'Relink Passive',
+        albumOfTrack: {
+          uri: 'spotify:album:rel-pass',
+          name: 'Rel Pass Album',
+          coverArt: {
+            sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/rel-pass' }]
+          }
+        },
+        artists: { items: [{ uri: 'spotify:artist:rel-pass', profile: { name: 'Rel Pass' } }] }
+      }
+    ])
+    // Establish a stale multi-hop alias relPlay -> relStaleC earlier in the session (Low #2)
+    handleSpotifyPlayerState({
+      timestamp: '10200',
+      is_paused: true,
+      position_as_of_timestamp: '0',
+      duration: '180000',
+      playback_id: 'pb-stale-hop',
+      track: { uri: relStaleC, metadata: { requested_uri: relPlay } }
+    })
+    extendedMetadataCache.setPassiveCanvas(relReq, {
+      url: 'https://canvaz.scdn.co/upload/req-passive.mp4',
+      poster: null,
+      type: 'video_looping',
+      artist: null,
+      uploadedBy: null
+    })
+    extendedMetadataCache.setPassiveLyrics(relReq, {
+      syncType: 'line',
+      language: 'en',
+      isRtl: false,
+      provider: 'Musixmatch',
+      isCapped: false,
+      lines: [{ startTimeMs: 1000, words: 'Fallback lyric line' }]
+    })
+    extendedMetadataCache.setPassiveLyrics(relStaleC, {
+      syncType: 'line',
+      language: 'en',
+      isRtl: false,
+      provider: 'Musixmatch',
+      isCapped: false,
+      lines: [{ startTimeMs: 1000, words: 'Stale C lyric must NOT win' }]
+    })
+
+    // Play relPlay directly with requested_uri: relReq
+    handleSpotifyPlayerState({
+      timestamp: '10300',
+      is_paused: false,
+      position_as_of_timestamp: '0',
+      duration: '180000',
+      playback_id: 'pb-rel-pass',
+      track: { uri: relPlay, metadata: { requested_uri: relReq } }
+    })
+    expect(applicationStore.getState().current?.uri).toBe(relPlay)
+    const passiveRes = JSON.parse((await invokeExpress(app, '/api/state?meta=canvas,lyrics')).body)
+    expect(passiveRes.meta.tracks[relPlay]?.canvas?.url).toBe(
+      'https://canvaz.scdn.co/upload/req-passive.mp4'
+    )
+    expect(passiveRes.meta.tracks[relPlay]?.lyrics?.lines[0]?.words).toBe('Fallback lyric line')
+
+    // Pass 3 Medium #1: bare pause (no `track` field -> `currentTrackUri === undefined`) MUST NOT
+    // break `suppressAliasFallback` or let stale multi-hop `relStaleC` hijack `relPlay`!
+    handleSpotifyPlayerState({ timestamp: '10320', is_paused: true })
+    expect(applicationStore.getState().current?.uri).toBe(relPlay)
+    expect(applicationStore.getState().isPlaying).toBe(false)
+    const barePausedPassiveRes = JSON.parse(
+      (await invokeExpress(app, '/api/state?meta=canvas,lyrics')).body
+    )
+    expect(barePausedPassiveRes.meta.tracks[relPlay]?.canvas?.url).toBe(
+      'https://canvaz.scdn.co/upload/req-passive.mp4'
+    )
+    expect(barePausedPassiveRes.meta.tracks[relPlay]?.lyrics?.lines[0]?.words).toBe(
+      'Fallback lyric line'
+    )
+
+    // Confirmed 404 (null) on primary emits null immediately even when linked counterpart is pending (undefined)
+    const noLyricsReq = 'spotify:track:0000000000000000000018'
+    const noLyricsPlay = 'spotify:track:0000000000000000000019'
+    handleSpotifyTrackDataV2([
+      {
+        uri: noLyricsPlay,
+        name: 'No Lyrics Track',
+        albumOfTrack: {
+          uri: 'spotify:album:no-lyr',
+          name: 'No Lyrics Album',
+          coverArt: {
+            sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/no-lyr' }]
+          }
+        },
+        artists: { items: [{ uri: 'spotify:artist:no-lyr', profile: { name: 'No Lyrics' } }] }
+      }
+    ])
+    extendedMetadataCache.setPassiveLyrics(noLyricsPlay, null)
+    handleSpotifyPlayerState({
+      timestamp: '10350',
+      is_paused: false,
+      position_as_of_timestamp: '0',
+      duration: '180000',
+      playback_id: 'pb-no-lyr',
+      track: { uri: noLyricsPlay, metadata: { requested_uri: noLyricsReq } }
+    })
+    const confirmedNullLyricsRes = JSON.parse(
+      (await invokeExpress(app, '/api/state?meta=lyrics')).body
+    )
+    expect(confirmedNullLyricsRes.meta.tracks[noLyricsPlay]?.lyrics).toBeNull()
+
+    // Switch back to relPlay before testing queue dedupe
+    handleSpotifyPlayerState({
+      timestamp: '10380',
+      is_paused: false,
+      position_as_of_timestamp: '50',
+      duration: '180000',
+      playback_id: 'pb-rel-pass',
+      track: { uri: relPlay, metadata: { requested_uri: relReq } }
+    })
+
+    // 3. Medium #11: Identical queueNextTracks URIs across Dealer frames do NOT re-run setDemand,
+    //    and a cold direct-click track hold populates priorityTrackV4Uris!
+    const setDemandSpy = vi.spyOn(extendedMetadataFetcher, 'setDemand')
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+    const sameQueue = [{ uri: 'spotify:track:0000000000000000000016' }]
+    handleSpotifyPlayerState({
+      timestamp: '10400',
+      is_paused: false,
+      position_as_of_timestamp: '100',
+      duration: '180000',
+      playback_id: 'pb-rel-pass',
+      track: { uri: relPlay, metadata: { requested_uri: relReq } },
+      next_tracks: sameQueue
+    })
+    setDemandSpy.mockClear()
+    // New array reference with identical track URI (simulating Dealer seek/heartbeat frame)
+    handleSpotifyPlayerState({
+      timestamp: '10500',
+      is_paused: false,
+      position_as_of_timestamp: '200',
+      duration: '180000',
+      playback_id: 'pb-rel-pass',
+      track: { uri: relPlay, metadata: { requested_uri: relReq } },
+      next_tracks: [{ uri: 'spotify:track:0000000000000000000016' }]
+    })
+    expect(setDemandSpy).not.toHaveBeenCalled()
+
+    // Cold direct-click track hold populates priorityTrackV4Uris for immediate high-priority resolution
+    const coldClickUri = 'spotify:track:0000000000000000000017'
+    handleSpotifyPlayerState({
+      timestamp: '10600',
+      is_paused: false,
+      position_as_of_timestamp: '0',
+      duration: '180000',
+      playback_id: 'pb-cold-click',
+      track: { uri: coldClickUri },
+      next_tracks: [{ uri: 'spotify:track:0000000000000000000016' }]
+    })
+    expect(applicationStore.getState().isStateHealthy).toBe(false)
+    const lastDemand = setDemandSpy.mock.calls.at(-1)?.[0]
+    expect(lastDemand?.priorityTrackV4Uris).toEqual([coldClickUri])
+
+    // Pass 2 High #1: Passive canvas: null (404) on relinked tracks MUST emit `null` (not `undefined`)
+    // when allowExtraMetadata is OFF, both when playingUri is exposed AND on paused requested_uri fallback.
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: false }
+    }))
+    const cnReq1 = 'spotify:track:0000000000000000000020'
+    const cnPlay1 = 'spotify:track:0000000000000000000021'
+    handleSpotifyTrackDataV2([
+      {
+        uri: cnPlay1,
+        name: 'Canvas Null Play',
+        albumOfTrack: {
+          uri: 'spotify:album:cn-play1',
+          name: 'CN Play 1',
+          coverArt: {
+            sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/cn-play1' }]
+          }
+        },
+        artists: { items: [{ uri: 'spotify:artist:cn-ar', profile: { name: 'CN Artist' } }] }
+      }
+    ])
+    extendedMetadataCache.setPassiveCanvas(cnPlay1, null)
+    handleSpotifyPlayerState({
+      timestamp: '10700',
+      is_paused: false,
+      position_as_of_timestamp: '0',
+      duration: '180000',
+      playback_id: 'pb-cn-1',
+      track: { uri: cnPlay1, metadata: { requested_uri: cnReq1 } }
+    })
+    expect(
+      JSON.parse((await invokeExpress(app, '/api/state?meta=canvas')).body).meta.tracks[cnPlay1]
+        ?.canvas
+    ).toBeNull()
+
+    // Paused requested_uri fallback direction: passive canvas 404 on cnPlay2 must also emit null under cnReq2
+    const cnReq2 = 'spotify:track:0000000000000000000022'
+    const cnPlay2 = 'spotify:track:0000000000000000000023'
+    handleSpotifyTrackDataV2([
+      {
+        uri: cnReq2,
+        name: 'Canvas Null Fallback',
+        albumOfTrack: {
+          uri: 'spotify:album:cn-req2',
+          name: 'CN Req 2',
+          coverArt: {
+            sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/cn-req2' }]
+          }
+        },
+        artists: { items: [{ uri: 'spotify:artist:cn-ar', profile: { name: 'CN Artist' } }] }
+      }
+    ])
+    extendedMetadataCache.setPassiveCanvas(cnPlay2, null)
+    handleSpotifyPlayerState({
+      timestamp: '10800',
+      is_paused: true,
+      position_as_of_timestamp: '0',
+      duration: '180000',
+      playback_id: 'pb-cn-2',
+      track: { uri: cnPlay2, metadata: { requested_uri: cnReq2 } }
+    })
+    expect(applicationStore.getState().current?.uri).toBe(cnReq2)
+    expect(
+      JSON.parse((await invokeExpress(app, '/api/state?meta=canvas')).body).meta.tracks[cnReq2]
+        ?.canvas
+    ).toBeNull()
+
+    // Pass 2 High #2 + Medium #5 + Medium #6: real end-to-end mockNetFetch test verifying:
+    //  (a) GID mismatch (`Track.gid` != `entityUri`) is NOT hydrated into trackMap,
+    //  (b) Valid multi-track batch hydrates BOTH tracks in a single WS patch,
+    //  (c) Deleting a cached track from trackMap re-hydrates via microtask with ZERO new network fetches.
+    const { EXT_TRACK_V4 } = await import('./spotify/extended-metadata')
+    const encodeVarint = (v: number): number[] => {
+      const out: number[] = []
+      let n = v >>> 0
+      while (n >= 0x80) {
+        out.push((n & 0x7f) | 0x80)
+        n >>>= 7
+      }
+      out.push(n)
+      return out
+    }
+    const concat = (...arrs: Uint8Array[]): Uint8Array => {
+      const total = arrs.reduce((sum, a) => sum + a.byteLength, 0)
+      const out = new Uint8Array(total)
+      let off = 0
+      for (const a of arrs) {
+        out.set(a, off)
+        off += a.byteLength
+      }
+      return out
+    }
+    const pbBytesField = (field: number, data: Uint8Array): Uint8Array =>
+      concat(
+        new Uint8Array([...encodeVarint((field << 3) | 2), ...encodeVarint(data.length)]),
+        data
+      )
+    const pbVarintField = (field: number, value: number): Uint8Array =>
+      new Uint8Array([...encodeVarint(field << 3), ...encodeVarint(value)])
+    const pbSint32Field = (field: number, value: number): Uint8Array =>
+      pbVarintField(field, ((value << 1) ^ (value >> 31)) >>> 0)
+    const pbStringField = (field: number, value: string): Uint8Array =>
+      pbBytesField(field, new TextEncoder().encode(value))
+    const makeV4BatchResponse = (
+      items: Array<{
+        entityUri: string
+        gidByte: number
+        albumByte: number
+        name: string
+        albumName: string
+      }>
+    ): Response => {
+      const entityMsgs = items.map((it) => {
+        const tGid = new Uint8Array(16)
+        tGid[15] = it.gidByte
+        const aGid = new Uint8Array(16)
+        aGid[15] = it.albumByte
+        const arGid = new Uint8Array(16)
+        arGid[15] = 1
+        const coverId = new Uint8Array(20).fill(it.albumByte)
+        const imgMsg = concat(
+          pbBytesField(1, coverId),
+          pbVarintField(2, 2),
+          pbSint32Field(3, 640),
+          pbSint32Field(4, 640)
+        )
+        const albumMsg = concat(
+          pbBytesField(1, aGid),
+          pbStringField(2, it.albumName),
+          pbBytesField(17, pbBytesField(1, imgMsg))
+        )
+        const artistMsg = concat(pbBytesField(1, arGid), pbStringField(2, 'Batch Artist'))
+        const trackPayload = concat(
+          pbBytesField(1, tGid),
+          pbStringField(2, it.name),
+          pbBytesField(3, albumMsg),
+          pbBytesField(4, artistMsg),
+          pbStringField(36, it.entityUri)
+        )
+        const header = concat(pbVarintField(1, 200), pbVarintField(4, 600))
+        return pbBytesField(
+          3,
+          concat(
+            pbBytesField(1, header),
+            pbStringField(2, it.entityUri),
+            pbBytesField(3, pbBytesField(2, trackPayload))
+          )
+        )
+      })
+      const arrayMsg = concat(pbVarintField(2, EXT_TRACK_V4), ...entityMsgs)
+      return new Response(Buffer.from(pbBytesField(2, arrayMsg)), { status: 200 })
+    }
+
+    // gidByte 20 -> base62 'k', 21 -> 'l', 22 -> 'm', 23 -> 'n'
+    const goodUri1 = 'spotify:track:000000000000000000000k'
+    const goodUri2 = 'spotify:track:000000000000000000000l'
+    const mismatchUri = 'spotify:track:000000000000000000000m'
+
+    extendedMetadataCache.clearAll()
+    mockNetFetch.mockReset()
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+    extendedMetadataFetcher.setAccessToken('e2e-gid-batch-token')
+    mockNetFetch.mockResolvedValueOnce(
+      makeV4BatchResponse([
+        { entityUri: goodUri1, gidByte: 20, albumByte: 30, name: 'Good 1', albumName: 'Alb 1' },
+        { entityUri: goodUri2, gidByte: 21, albumByte: 31, name: 'Good 2', albumName: 'Alb 2' },
+        // Intentionally mismatched gidByte (23 -> 'n' != 'm')!
+        { entityUri: mismatchUri, gidByte: 23, albumByte: 32, name: 'Wrong', albumName: 'Wrong' }
+      ])
+    )
+
+    const wsBatch = new FakeClientSocket()
+    wss.clients.add(wsBatch as unknown as WebSocket)
+    wss.emit(
+      'connection',
+      wsBatch as unknown as WebSocket,
+      { url: '/?queue=5' } as http.IncomingMessage
+    )
+    handleSpotifyPlayerState({
+      timestamp: '10900',
+      is_paused: false,
+      position_as_of_timestamp: '0',
+      duration: '180000',
+      playback_id: 'pb-cn-1',
+      track: { uri: cnPlay1, metadata: { requested_uri: cnReq1 } },
+      next_tracks: [{ uri: goodUri1 }, { uri: goodUri2 }, { uri: mismatchUri }]
+    })
+    wsBatch.sent.length = 0
+
+    await vi.waitFor(() => {
+      expect(mockNetFetch).toHaveBeenCalledTimes(1)
+      expect(applicationStore.getState().trackMap[goodUri1]).toBeDefined()
+      expect(applicationStore.getState().trackMap[goodUri2]).toBeDefined()
+    })
+    // (a) GID mismatch was rejected!
+    expect(applicationStore.getState().trackMap[mismatchUri]).toBeUndefined()
+    // (b) Both valid queue items arrived in a SINGLE batched WS patch!
+    expect(wsBatch.sent).toHaveLength(1)
+    expect(JSON.parse(wsBatch.sent[0]).value.queue.map((q: { uri: string }) => q.uri)).toEqual([
+      goodUri1,
+      goodUri2
+    ])
+
+    // (c) Simulate FIFO eviction of goodUri1 from trackMap while ExtendedMetadataCache stays warm:
+    //     re-triggering queue demand re-hydrates goodUri1 via microtask with ZERO extra network fetches!
+    applicationStore.setState((s) => {
+      const nextTrackMap = { ...s.trackMap }
+      delete nextTrackMap[goodUri1]
+      return { trackMap: nextTrackMap }
+    })
+    expect(applicationStore.getState().trackMap[goodUri1]).toBeUndefined()
+    handleSpotifyPlayerState({
+      timestamp: '11000',
+      is_paused: false,
+      position_as_of_timestamp: '100',
+      duration: '180000',
+      playback_id: 'pb-cn-1',
+      track: { uri: cnPlay1, metadata: { requested_uri: cnReq1 } },
+      next_tracks: [{ uri: goodUri1 }]
+    })
+    await vi.waitFor(() => {
+      expect(applicationStore.getState().trackMap[goodUri1]?.name).toBe('Good 1')
+    })
+    expect(mockNetFetch).toHaveBeenCalledTimes(1)
+
+    wsBatch.emit('close')
+    wss.clients.clear()
+    extendedMetadataFetcher.resetSession({ wipeToken: true })
+  })
+
+  it('pre-warms waveform/beats/colors on queued relinked canonicalUri for 0ms single-patch delivery and pre-warms cold-held currentTrackUri in parallel', async () => {
+    await import('./spotify/resolver')
+    const { applicationStore } = await import('./state')
+    const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } =
+      await import('./spotify/api-handlers')
+    const { getWebWidgetWss } = await import('./web-widget')
+    const {
+      extendedMetadataCache,
+      extendedMetadataFetcher,
+      EXT_BEATS,
+      EXT_THREEBAND_WAVEFORMS,
+      EXT_TRACK_V4,
+      EXT_VISUAL_IDENTITY_TRAIT
+    } = await import('./spotify/extended-metadata')
+
+    const wss = getWebWidgetWss()
+
+    const encodeVarint = (v: number): number[] => {
+      const out: number[] = []
+      let n = v >>> 0
+      while (n >= 0x80) {
+        out.push((n & 0x7f) | 0x80)
+        n >>>= 7
+      }
+      out.push(n)
+      return out
+    }
+    const concat = (...arrs: Uint8Array[]): Uint8Array => {
+      const total = arrs.reduce((sum, a) => sum + a.byteLength, 0)
+      const out = new Uint8Array(total)
+      let off = 0
+      for (const a of arrs) {
+        out.set(a, off)
+        off += a.byteLength
+      }
+      return out
+    }
+    const pbBytesField = (field: number, data: Uint8Array): Uint8Array =>
+      concat(
+        new Uint8Array([...encodeVarint((field << 3) | 2), ...encodeVarint(data.length)]),
+        data
+      )
+    const pbVarintField = (field: number, value: number): Uint8Array =>
+      new Uint8Array([...encodeVarint(field << 3), ...encodeVarint(value)])
+    const pbSint32Field = (field: number, value: number): Uint8Array =>
+      pbVarintField(field, ((value << 1) ^ (value >> 31)) >>> 0)
+    const pbFloat32Field = (field: number, value: number): Uint8Array => {
+      const buf = new ArrayBuffer(4)
+      new DataView(buf).setFloat32(0, value, true)
+      return concat(new Uint8Array(encodeVarint((field << 3) | 5)), new Uint8Array(buf))
+    }
+    const pbStringField = (field: number, value: string): Uint8Array =>
+      pbBytesField(field, new TextEncoder().encode(value))
+
+    const makeTrackV4Payload = (
+      gidByte: number,
+      albumByte: number,
+      name: string,
+      albumName: string,
+      canonicalUri: string
+    ) => {
+      const tGid = new Uint8Array(16)
+      tGid[15] = gidByte
+      const aGid = new Uint8Array(16)
+      aGid[15] = albumByte
+      const arGid = new Uint8Array(16)
+      arGid[15] = 2
+      const coverId = new Uint8Array(20).fill(albumByte)
+      const imgMsg = concat(
+        pbBytesField(1, coverId),
+        pbVarintField(2, 2),
+        pbSint32Field(3, 640),
+        pbSint32Field(4, 640)
+      )
+      const albumMsg = concat(
+        pbBytesField(1, aGid),
+        pbStringField(2, albumName),
+        pbBytesField(17, pbBytesField(1, imgMsg))
+      )
+      const artistMsg = concat(pbBytesField(1, arGid), pbStringField(2, 'Notaker'))
+      return concat(
+        pbBytesField(1, tGid),
+        pbStringField(2, name),
+        pbBytesField(3, albumMsg),
+        pbBytesField(4, artistMsg),
+        pbStringField(36, canonicalUri)
+      )
+    }
+
+    const makeWaveformPayload = (val: number) =>
+      concat(
+        pbVarintField(1, 44100),
+        pbVarintField(2, 20),
+        pbVarintField(3, val),
+        pbVarintField(4, val),
+        pbVarintField(5, val)
+      )
+    const makeBeatsPayload = () =>
+      concat(
+        pbVarintField(1, 4),
+        pbBytesField(2, concat(pbFloat32Field(1, 0.5), pbVarintField(3, 1)))
+      )
+    const makeColorsPayload = (r: number, g: number, b: number) =>
+      pbBytesField(
+        7,
+        pbBytesField(4, concat(pbVarintField(1, r), pbVarintField(2, g), pbVarintField(3, b)))
+      )
+
+    const buildResponseForBody = (bodyJson: string): Response => {
+      const req = JSON.parse(bodyJson) as {
+        entityRequest: Array<{ entityUri: string; query: Array<{ extensionKind: number }> }>
+      }
+      const byKind = new Map<number, Uint8Array[]>()
+      const pushItem = (kind: number, uri: string, payload: Uint8Array) => {
+        const header = concat(pbVarintField(1, 200), pbVarintField(4, 600))
+        const entityMsg = pbBytesField(
+          3,
+          concat(
+            pbBytesField(1, header),
+            pbStringField(2, uri),
+            pbBytesField(3, pbBytesField(2, payload))
+          )
+        )
+        const list = byKind.get(kind) ?? []
+        list.push(entityMsg)
+        byKind.set(kind, list)
+      }
+
+      for (const ent of req.entityRequest) {
+        for (const q of ent.query) {
+          if (q.extensionKind === EXT_TRACK_V4) {
+            if (ent.entityUri === qReq) {
+              pushItem(
+                EXT_TRACK_V4,
+                qReq,
+                makeTrackV4Payload(24, 40, 'Abyss', 'Abyss Single', qCanon)
+              )
+            } else if (ent.entityUri === qCanon) {
+              pushItem(
+                EXT_TRACK_V4,
+                qCanon,
+                makeTrackV4Payload(25, 41, 'Abyss', 'We Are Friends, Vol. 6', qCanon)
+              )
+            }
+          } else if (q.extensionKind === EXT_THREEBAND_WAVEFORMS) {
+            pushItem(
+              EXT_THREEBAND_WAVEFORMS,
+              ent.entityUri,
+              makeWaveformPayload(ent.entityUri === qCanon ? 200 : 100)
+            )
+          } else if (q.extensionKind === EXT_BEATS) {
+            pushItem(EXT_BEATS, ent.entityUri, makeBeatsPayload())
+          } else if (q.extensionKind === EXT_VISUAL_IDENTITY_TRAIT) {
+            pushItem(
+              EXT_VISUAL_IDENTITY_TRAIT,
+              ent.entityUri,
+              ent.entityUri === qCanon
+                ? makeColorsPayload(0x11, 0x22, 0x33)
+                : makeColorsPayload(0xaa, 0xbb, 0xcc)
+            )
+          }
+        }
+      }
+      const arrays = Array.from(byKind.entries()).map(([kind, items]) =>
+        pbBytesField(2, concat(pbVarintField(2, kind), ...items))
+      )
+      return new Response(Buffer.from(concat(...arrays)), { status: 200 })
+    }
+
+    // base62: 24 -> 'o', 25 -> 'p'
+    const introUri = 'spotify:track:0000000000000000000008'
+    const qReq = 'spotify:track:000000000000000000000o'
+    const qCanon = 'spotify:track:000000000000000000000p'
+
+    extendedMetadataCache.clearAll()
+    mockNetFetch.mockReset()
+    mockNetFetch.mockImplementation(async (_url: string, init?: RequestInit) =>
+      buildResponseForBody(String(init?.body ?? '{"entityRequest":[]}'))
+    )
+
+    handleSpotifyTrackDataV2([
+      {
+        uri: introUri,
+        name: 'Intro',
+        albumOfTrack: {
+          uri: 'spotify:album:wf-intro',
+          name: 'Intro Alb',
+          coverArt: { sources: [{ width: 640, height: 640, url: 'https://i.scdn.co/image/wf-in' }] }
+        },
+        artists: { items: [{ uri: 'spotify:artist:wf-ar', profile: { name: 'Intro Ar' } }] }
+      },
+      {
+        uri: qReq,
+        name: 'Abyss',
+        albumOfTrack: {
+          uri: 'spotify:album:wf-req-a',
+          name: 'Abyss Single',
+          coverArt: { sources: [{ width: 640, height: 640, url: 'https://i.scdn.co/image/wf-a' }] }
+        },
+        artists: { items: [{ uri: 'spotify:artist:notaker', profile: { name: 'Notaker' } }] }
+      }
+    ])
+
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+    extendedMetadataFetcher.setAccessToken('wf-prewarm-token')
+
+    // Connect a waveform-overlay-style client (`?meta=colors,waveform,beats`, default `current` scope)
+    const wsWaveform = new FakeClientSocket()
+    wss.clients.add(wsWaveform as unknown as WebSocket)
+    wss.emit(
+      'connection',
+      wsWaveform as unknown as WebSocket,
+      { url: '/?meta=colors,waveform,beats' } as http.IncomingMessage
+    )
+
+    handleSpotifyPlayerState({
+      timestamp: '20000',
+      is_paused: false,
+      position_as_of_timestamp: '0',
+      duration: '180000',
+      playback_id: 'pb-wf-intro',
+      track: { uri: introUri },
+      next_tracks: [{ uri: qReq }]
+    })
+
+    // Wait for background pre-warming of qCanon's trackMap + waveform + beats + colors!
+    await vi.waitFor(() => {
+      expect(applicationStore.getState().trackMap[qCanon]).toBeDefined()
+      expect(extendedMetadataCache.getTrackWaveformWire(qCanon, null)).toBeDefined()
+      expect(extendedMetadataCache.getTrackBeatsWire(qCanon)).toBeDefined()
+      expect(extendedMetadataCache.getTrackColors(qCanon)?.accent).toBe('#112233')
+    })
+
+    // Switching to qCanon (relinked from qReq) MUST deliver Release B artwork, colors, waveform,
+    // AND beats atomically in ONE single 0ms WS patch — ZERO flash!
+    wsWaveform.sent.length = 0
+    handleSpotifyPlayerState({
+      timestamp: '21000',
+      is_paused: false,
+      position_as_of_timestamp: '0',
+      duration: '240000',
+      playback_id: 'pb-wf-abyss',
+      track: { uri: qCanon, metadata: { requested_uri: qReq } }
+    })
+
+    expect(wsWaveform.sent).toHaveLength(1)
+    const switchMsg = JSON.parse(wsWaveform.sent[0])
+    expect(switchMsg.command).toBe('patch')
+    expect(switchMsg.value.current.uri).toBe(qCanon)
+    expect(switchMsg.value.current.album.name).toBe('We Are Friends, Vol. 6')
+    expect(switchMsg.value.metaPatch.tracks[qCanon]).toMatchObject({
+      colors: { accent: '#112233' },
+      waveform: { sampleCount: 1 },
+      beats: { count: 1 }
+    })
+
+    // Cold un-queued track hold MUST also start high-priority metadata demand for `currentTrackUri` in parallel!
+    const setDemandSpy = vi.spyOn(extendedMetadataFetcher, 'setDemand')
+    const coldRegionalPlay = 'spotify:track:000000000000000000000q'
+    const coldRegionalReq = 'spotify:track:000000000000000000000r'
+    handleSpotifyPlayerState({
+      timestamp: '22000',
+      is_paused: false,
+      position_as_of_timestamp: '0',
+      duration: '240000',
+      playback_id: 'pb-cold-reg',
+      track: { uri: coldRegionalPlay, metadata: { requested_uri: coldRegionalReq } }
+    })
+    expect(applicationStore.getState().isStateHealthy).toBe(false)
+    const coldDemand = setDemandSpy.mock.calls.at(-1)?.[0]
+    const coldTarget = coldDemand?.tracks.find((t) => t.exposedUri === coldRegionalPlay)
+    expect(coldTarget).toBeDefined()
+    expect(coldTarget?.priority).toBe('high')
+    expect(coldTarget?.fallbackUri).toBe(coldRegionalReq)
+    expect(Array.from(coldTarget?.fields ?? []).sort()).toEqual(['beats', 'colors', 'waveform'])
+
+    wsWaveform.emit('close')
+    wss.clients.clear()
     extendedMetadataFetcher.resetSession({ wipeToken: true })
   })
 })

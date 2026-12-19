@@ -44,7 +44,7 @@ async function main() {
   let lastTrackKey = null
 
   function renderTrack(item, progress, frame) {
-    const key = `${item.uri ?? item.name}|${frame.isPlaying}`
+    const key = `${item.playbackId ?? item.uri ?? item.name}|${frame.isPlaying}`
     if (key !== lastTrackKey) {
       lastTrackKey = key
       const subtitle = getDisplaySubtitle(item)

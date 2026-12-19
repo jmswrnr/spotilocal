@@ -445,7 +445,7 @@ describe('History Updater', () => {
   )
 
   spotiTest(
-    'records relinked V2 tracks under requested_uri before trackMap populates and exports metadata-fallback tracks',
+    'records relinked V2 tracks under playingUri before trackMap populates and enriches via metadata fallback and linked counterpart',
     async () => {
       vi.setSystemTime(new Date(TS_13))
 
@@ -460,7 +460,7 @@ describe('History Updater', () => {
         }
       })
 
-      // 1. Relinked track starts BEFORE V2 GraphQL returns -> should record under requested_uri
+      // 1. Relinked track starts BEFORE V2 GraphQL returns -> records under playingUri
       handleSpotifyPlayerState({
         timestamp: '1719432114603',
         is_paused: false,
@@ -477,7 +477,7 @@ describe('History Updater', () => {
       })
 
       expect(applicationStore.getState().playbackHistory[0]?.trackUri).toBe(
-        'spotify:track:canonical-v2'
+        'spotify:track:regional-alias'
       )
 
       // Even before V2 resolves, fallback metadata writes cleanly to .txt and .csv
@@ -488,7 +488,7 @@ describe('History Updater', () => {
         'utf-8'
       )
 
-      // 2. V2 GraphQL lands later keyed under requested_uri -> enriches and re-exports history
+      // 2. V2 GraphQL lands later keyed under linked requested_uri -> enriches and re-exports history
       vi.clearAllMocks()
       handleSpotifyTrackDataV2([
         {
@@ -593,7 +593,7 @@ describe('History Updater', () => {
       })
 
       expect(applicationStore.getState().playbackHistory[0]?.trackUri).toBe(
-        'spotify:track:6QKfQbFqvUwzOHpwFwCaJ6'
+        'spotify:track:76nVSbl4LfZVALNIJ2sm3q'
       )
 
       // 2. +160ms later: V2 only fetches the playing URI (never requested_uri)
@@ -624,12 +624,14 @@ describe('History Updater', () => {
         .mock.calls.find(([filePath]) => String(filePath).includes('Spotilocal_History.json'))
       expect(jsonCall).toBeDefined()
       const written = JSON.parse(String(jsonCall![1]))
-      expect(written.trackMap['spotify:track:6QKfQbFqvUwzOHpwFwCaJ6']).toMatchObject({
+      expect(written.trackMap['spotify:track:76nVSbl4LfZVALNIJ2sm3q']).toMatchObject({
         uri: 'spotify:track:76nVSbl4LfZVALNIJ2sm3q',
         linkedFromUri: 'spotify:track:6QKfQbFqvUwzOHpwFwCaJ6',
         name: 'Krack'
       })
-      expect(written.trackMap['spotify:track:76nVSbl4LfZVALNIJ2sm3q']).toMatchObject({
+      expect(
+        applicationStore.getState().trackMap['spotify:track:6QKfQbFqvUwzOHpwFwCaJ6']
+      ).toMatchObject({
         uri: 'spotify:track:76nVSbl4LfZVALNIJ2sm3q',
         linkedFromUri: 'spotify:track:6QKfQbFqvUwzOHpwFwCaJ6',
         name: 'Krack'
@@ -675,11 +677,17 @@ describe('History Updater', () => {
         track: { uri: playingUri, metadata: { requested_uri: requestedUri } }
       })
 
-      // 2. Initial 250ms debounced write completes BEFORE V2 playingUri arrives
+      // 2. Initial 250ms debounced write completes BEFORE V2 playingUri arrives:
+      //    linked counterpart fallback (`requestedUri`) ensures TXT/CSV/JSON never drop the play!
       await vi.advanceTimersByTimeAsync(300)
+      expect(fs.writeFile).toHaveBeenCalledWith(
+        expect.stringContaining('Spotilocal_History.txt'),
+        'Krack - Soulwax',
+        'utf-8'
+      )
       vi.clearAllMocks()
 
-      // 3. Slow V2 playingUri arrives at 500ms -> triggers history JSON update with linked track info
+      // 3. Slow V2 playingUri arrives at 500ms -> triggers history JSON update with Release B metadata
       handleSpotifyTrackDataV2([
         {
           uri: playingUri,
@@ -697,7 +705,7 @@ describe('History Updater', () => {
         .mock.calls.find(([filePath]) => String(filePath).includes('Spotilocal_History.json'))
       expect(jsonCall).toBeDefined()
       const written = JSON.parse(String(jsonCall![1]))
-      expect(written.history).toEqual([{ trackUri: requestedUri, timestamp: TS_13 }])
+      expect(written.history).toEqual([{ trackUri: playingUri, timestamp: TS_13 }])
       expect(written.trackMap[requestedUri]).toMatchObject({ uri: requestedUri, name: 'Krack' })
       expect(written.trackMap[playingUri]).toMatchObject({
         uri: playingUri,
@@ -707,6 +715,48 @@ describe('History Updater', () => {
       expect(written.albumMap['spotify:album:5ftdUoPzoh1y5bIroXw68G']).toEqual({
         uri: 'spotify:album:5ftdUoPzoh1y5bIroXw68G',
         name: 'Nite Versions'
+      })
+
+      // Pass 2 N3: a persisted synthetic fallback record under trackMap[playingUri] upgrades
+      // to a real cached linked counterpart when available instead of staying synthetic.
+      const synthPlay = 'spotify:track:synth-play'
+      const synthReq = 'spotify:track:synth-req'
+      handleSpotifyTrackDataV2([
+        {
+          uri: synthReq,
+          name: 'Real Counterpart',
+          albumOfTrack: { uri: 'spotify:album:real-counterpart', name: 'Real Album' },
+          artists: { items: [{ uri: 'spotify:artist:real-ar', profile: { name: 'Real Artist' } }] }
+        }
+      ])
+      handleSpotifyPlayerState({
+        timestamp: '1719432119000',
+        is_paused: false,
+        playback_id: 'pb-synth-upgrade',
+        track: { uri: synthPlay, metadata: { requested_uri: synthReq } }
+      })
+      applicationStore.setState((s) => ({
+        trackMap: {
+          ...s.trackMap,
+          [synthPlay]: {
+            uri: synthPlay,
+            name: 'Synthetic Fallback',
+            albumUri: `${synthPlay}:album`,
+            artistUris: [`${synthPlay}:artist:0`]
+          }
+        }
+      }))
+      vi.clearAllMocks()
+      await vi.advanceTimersByTimeAsync(300)
+      const synthJsonCall = vi
+        .mocked(fs.writeFile)
+        .mock.calls.find(([filePath]) => String(filePath).includes('Spotilocal_History.json'))
+      expect(synthJsonCall).toBeDefined()
+      const synthWritten = JSON.parse(String(synthJsonCall![1]))
+      expect(synthWritten.trackMap[synthPlay]).toMatchObject({
+        uri: synthReq,
+        name: 'Real Counterpart',
+        albumUri: 'spotify:album:real-counterpart'
       })
     }
   )

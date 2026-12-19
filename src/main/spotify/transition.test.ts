@@ -992,41 +992,50 @@ describe('Mix & Crossfade transition lifecycle', () => {
   spotiTest(
     'does not push ghost previous[0] on late relinked track resolution and does not target next_tracks[1] when next_tracks[0] is unresolved',
     async ({ trackData }) => {
-      await import('./index')
-      const { handleSpotifyTrackDataV1, handleSpotifyPlayerState } = await import('./api-handlers')
-      const { applicationStore } = await import('../state')
+      vi.useFakeTimers()
+      try {
+        await import('./index')
+        const { handleSpotifyTrackDataV1, handleSpotifyPlayerState } =
+          await import('./api-handlers')
+        const { applicationStore } = await import('../state')
 
-      // Play relinked track with fallback title BEFORE trackMap[requested_uri] lands
-      handleSpotifyPlayerState({
-        timestamp: '7000000',
-        is_paused: false,
-        position_as_of_timestamp: '5000',
-        duration: '169880',
-        playback_speed: 1,
-        playback_id: 'relink-1',
-        track: {
-          uri: 'spotify:track:playing-id',
-          metadata: {
-            title: '888 Track',
-            requested_uri: 'spotify:track:888',
-            duration: '174880'
-          }
-        },
-        // next_tracks[0] is an unresolved delimiter, next_tracks[1] is track 1337
-        next_tracks: [
-          { uri: 'spotify:delimiter', metadata: {} },
-          { uri: 'spotify:track:1337', metadata: { title: '1337 Track' } }
-        ]
-      })
-      // Unresolved next_tracks[0] must NOT cause upcoming transition to target next_tracks[1]
-      expect(applicationStore.getState().transition).toBeNull()
+        // Play relinked track with fallback title BEFORE trackMap populates -> holds for V2 playing-id
+        handleSpotifyPlayerState({
+          timestamp: '7000000',
+          is_paused: false,
+          position_as_of_timestamp: '5000',
+          duration: '169880',
+          playback_speed: 1,
+          playback_id: 'relink-1',
+          track: {
+            uri: 'spotify:track:playing-id',
+            metadata: {
+              title: '888 Track',
+              requested_uri: 'spotify:track:888',
+              duration: '174880'
+            }
+          },
+          // next_tracks[0] is an unresolved delimiter, next_tracks[1] is track 1337
+          next_tracks: [
+            { uri: 'spotify:delimiter', metadata: {} },
+            { uri: 'spotify:track:1337', metadata: { title: '1337 Track' } }
+          ]
+        })
+        // Unresolved next_tracks[0] must NOT cause upcoming transition to target next_tracks[1]
+        expect(applicationStore.getState().transition).toBeNull()
+        expect(applicationStore.getState().isStateHealthy).toBe(false)
 
-      // Track metadata for requested_uri ('spotify:track:888') arrives late -> current.uri upgrades
-      // from 'spotify:track:playing-id' to 'spotify:track:888' WITHOUT pushing a ghost entry into previous[]
-      handleSpotifyTrackDataV1(trackData)
-      const state = applicationStore.getState()
-      expect(state.current?.uri).toBe('spotify:track:888')
-      expect(state.previous).toHaveLength(0)
+        // If V2 for playing-id never arrives within 2s, falls back cleanly to trackMap[requested_uri]
+        // without pushing a ghost entry into previous[]
+        handleSpotifyTrackDataV1(trackData)
+        await vi.advanceTimersByTimeAsync(2_100)
+        const state = applicationStore.getState()
+        expect(state.isStateHealthy).toBe(true)
+        expect(state.current?.uri).toBe('spotify:track:888')
+        expect(state.previous).toHaveLength(0)
+      } finally {
+        vi.useRealTimers()
+      }
     }
   )
 
@@ -1446,7 +1455,7 @@ describe('Mix & Crossfade transition lifecycle', () => {
   )
 
   spotiTest(
-    'keeps active Mix transition.to constant when a relinked V2 playingUri arrives mid-transition while allowing late canvas',
+    'holds active Mix transition until cold relinked V2 playingUri resolves, publishes Release B atomically, and attaches late canvas',
     async ({ trackData }) => {
       await import('./index')
       const {
@@ -1502,7 +1511,7 @@ describe('Mix & Crossfade transition lifecycle', () => {
       })
       expect(applicationStore.getState().transition?.status).toBe('upcoming')
 
-      // Track B enters Mix overlap -> active transition starts with pinned requestedUri
+      // Track B enters Mix overlap while playingUri is still cold -> held atomically (`isStateHealthy: false`)
       handleSpotifyPlayerState({
         timestamp: '10006000',
         is_paused: false,
@@ -1516,11 +1525,11 @@ describe('Mix & Crossfade transition lifecycle', () => {
         },
         next_tracks: []
       })
-      const activeBefore = applicationStore.getState().transition
-      expect(activeBefore?.status).toBe('active')
-      expect(activeBefore?.to.uri).toBe(requestedUri)
+      expect(applicationStore.getState().isStateHealthy).toBe(false)
+      expect(applicationStore.getState().transition?.status).toBe('upcoming')
+      expect(applicationStore.getState().current?.uri).toBe('spotify:track:1337')
 
-      // +160ms later: V2 returns playingUri with different album/artwork -> transition.to must NOT flip
+      // +120ms later: V2 returns playingUri (Release B) -> transition atomically becomes `active` on Release B!
       handleSpotifyTrackDataV2([
         {
           uri: playingUri,
@@ -1545,8 +1554,10 @@ describe('Mix & Crossfade transition lifecycle', () => {
       ])
 
       const activeAfterV2 = applicationStore.getState().transition
-      expect(activeAfterV2).toBe(activeBefore)
-      expect(activeAfterV2?.to.uri).toBe(requestedUri)
+      expect(applicationStore.getState().isStateHealthy).toBe(true)
+      expect(activeAfterV2?.status).toBe('active')
+      expect(activeAfterV2?.to.uri).toBe(playingUri)
+      expect(applicationStore.getState().current?.uri).toBe(playingUri)
 
       // Late Canvas keyed under playingUri still enriches active transition.to live
       handleSpotifyCanvasData({
@@ -1561,7 +1572,7 @@ describe('Mix & Crossfade transition lifecycle', () => {
       })
       const activeAfterCanvas = applicationStore.getState().transition
       expect(activeAfterCanvas?.status).toBe('active')
-      expect(activeAfterCanvas?.to.uri).toBe(requestedUri)
+      expect(activeAfterCanvas?.to.uri).toBe(playingUri)
       expect(
         activeAfterCanvas?.status === 'active' && activeAfterCanvas.to.type === 'track'
           ? activeAfterCanvas.to.canvas
