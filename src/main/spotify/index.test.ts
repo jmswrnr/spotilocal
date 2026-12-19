@@ -117,4 +117,59 @@ describe('Initializes files', () => {
       })
     ])
   })
+
+  spotiTest(
+    '[S3-M1] sweeps orphaned .Spotilocal*.tmp files on initFiles() without touching non-Spotilocal files',
+    async () => {
+      const readdirSyncMock = vi.fn(() => [
+        '.Spotilocal.txt.1234.1.tmp',
+        '.Spotilocal_History.json.5678.2.tmp',
+        'Spotilocal.txt',
+        '.unrelated.tmp'
+      ])
+      vi.doMock('node:fs', () => ({
+        default: {
+          readFileSync: vi.fn(() => {
+            const error = new Error('ENOENT: no such file or directory') as NodeJS.ErrnoException
+            error.code = 'ENOENT'
+            throw error
+          }),
+          existsSync: vi.fn().mockReturnValue(false)
+        },
+        mkdirSync: vi.fn(),
+        existsSync: vi.fn().mockReturnValue(false),
+        readdirSync: readdirSyncMock
+      }))
+      try {
+        const initFiles = await import('./index').then((module) => module.initFiles)
+        vi.clearAllMocks()
+        initFiles()
+
+        await vi.waitFor(() => {
+          expect(fs.unlink).toHaveBeenCalledWith(
+            path.join('/mocked-output/dir/Output/', '.Spotilocal.txt.1234.1.tmp')
+          )
+          expect(fs.unlink).toHaveBeenCalledWith(
+            path.join('/mocked-output/dir/Output/', '.Spotilocal_History.json.5678.2.tmp')
+          )
+        })
+        expect(fs.unlink).not.toHaveBeenCalledWith(
+          path.join('/mocked-output/dir/Output/', '.unrelated.tmp')
+        )
+      } finally {
+        vi.doMock('node:fs', () => ({
+          default: {
+            readFileSync: vi.fn(() => {
+              const error = new Error('ENOENT: no such file or directory') as NodeJS.ErrnoException
+              error.code = 'ENOENT'
+              throw error
+            }),
+            existsSync: vi.fn().mockReturnValue(false)
+          },
+          mkdirSync: vi.fn(),
+          existsSync: vi.fn().mockReturnValue(false)
+        }))
+      }
+    }
+  )
 })

@@ -203,4 +203,122 @@ describe('fetchImage security & bounds', () => {
     mockSessionFetch.mockResolvedValueOnce(makeStreamResponse([], { status: 302 }))
     await expect(fetchImage('https://i.scdn.co/image/no-loc')).rejects.toThrow(/rejected redirect/i)
   })
+
+  it('[S3-H2] aborts in-flight fetch and cancels stream reader when external AbortSignal aborts', async () => {
+    const preAborted = new AbortController()
+    preAborted.abort()
+    await expect(fetchImage('https://i.scdn.co/image/pre', preAborted.signal)).rejects.toThrow()
+    expect(mockSessionFetch).not.toHaveBeenCalled()
+
+    // Abort mid-stream while reader.read() is pending
+    const cancelSpy = vi.fn(async () => {})
+    const releaseLockSpy = vi.fn()
+    let readCount = 0
+    mockSessionFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'image/png' }),
+      body: {
+        getReader: () => ({
+          read: () => {
+            readCount += 1
+            if (readCount === 1) {
+              return Promise.resolve({ done: false, value: VALID_PNG })
+            }
+            return new Promise(() => {})
+          },
+          cancel: cancelSpy,
+          releaseLock: releaseLockSpy
+        })
+      },
+      arrayBuffer: async () => VALID_PNG.buffer
+    })
+
+    const ac = new AbortController()
+    const promise = fetchImage('https://i.scdn.co/image/slow-stream', ac.signal)
+    await vi.waitFor(() => {
+      expect(readCount).toBe(2)
+    })
+    ac.abort()
+    await expect(promise).rejects.toThrow()
+    expect(cancelSpy).toHaveBeenCalled()
+    expect(releaseLockSpy).toHaveBeenCalled()
+  })
+
+  it('[S3-M6] enforces MAX_IMAGE_BYTES via Symbol.asyncIterator before falling back to arrayBuffer()', async () => {
+    const arrayBufferSpy = vi.fn(async () => {
+      throw new Error('arrayBuffer() should not be called when body is AsyncIterable')
+    })
+    const returnSpy = vi.fn(async () => ({ done: true as const, value: undefined }))
+
+    // Valid PNG delivered via AsyncIterable body without getReader
+    mockSessionFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'image/png' }),
+      body: {
+        [Symbol.asyncIterator]: () => {
+          let sent = false
+          return {
+            next: async () => {
+              if (!sent) {
+                sent = true
+                return { done: false, value: VALID_PNG }
+              }
+              return { done: true, value: undefined }
+            },
+            return: returnSpy
+          }
+        }
+      },
+      arrayBuffer: arrayBufferSpy
+    })
+
+    const bytes = await fetchImage('https://i.scdn.co/image/async-iter-ok')
+    expect(bytes).toEqual(VALID_PNG)
+    expect(arrayBufferSpy).not.toHaveBeenCalled()
+
+    // Oversized AsyncIterable body stops mid-stream and calls iterator.return()
+    const bigChunk = new Uint8Array(4 * 1024 * 1024)
+    mockSessionFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'image/png' }),
+      body: {
+        [Symbol.asyncIterator]: () => {
+          let count = 0
+          return {
+            next: async () => {
+              count += 1
+              if (count <= 3) {
+                return { done: false, value: bigChunk }
+              }
+              return { done: true, value: undefined }
+            },
+            return: returnSpy
+          }
+        }
+      },
+      arrayBuffer: arrayBufferSpy
+    })
+
+    await expect(fetchImage('https://i.scdn.co/image/async-iter-huge')).rejects.toThrow(
+      /byte limit/i
+    )
+    expect(arrayBufferSpy).not.toHaveBeenCalled()
+    expect(returnSpy).toHaveBeenCalled()
+  })
+
+  it('[S3-L2] rejects Spotify image URLs exceeding 2048 characters', async () => {
+    const prefix = 'https://i.scdn.co/image/'
+    const exactLimitUrl = prefix + 'a'.repeat(2048 - prefix.length)
+    const overLimitUrl = prefix + 'a'.repeat(2049 - prefix.length)
+
+    expect(exactLimitUrl.length).toBe(2048)
+    expect(overLimitUrl.length).toBe(2049)
+    expect(isAllowedSpotifyImageUrl(exactLimitUrl)).toBe(true)
+    expect(isAllowedSpotifyImageUrl(overLimitUrl)).toBe(false)
+    await expect(fetchImage(overLimitUrl)).rejects.toThrow(/disallowed URL/i)
+    expect(mockSessionFetch).not.toHaveBeenCalled()
+  })
 })

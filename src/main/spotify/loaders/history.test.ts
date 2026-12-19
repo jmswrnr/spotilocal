@@ -241,5 +241,127 @@ describe('History Loader', () => {
         expect(state.trackMap['spotify:track:bad-link']?.linkedFromUri).toBeUndefined()
       }
     )
+
+    spotiTest(
+      '[S3-M2] rejects oversized (>100 MB) and structurally corrupt JSON, caps history to newest 50,000 entries, and caps .corrupt.*.bak files',
+      async () => {
+        const fsSync = (await import('node:fs')).default
+        await import('../index')
+        const { loadHistoryJson, wasHistoryCorruptOnLoad, MAX_HISTORY_ENTRIES } =
+          await import('./history')
+
+        // 1. Oversized file (> 100 MB) is rejected without calling readFileSync
+        const statSpy = vi.fn(() => ({ size: 100 * 1024 * 1024 + 1 }))
+        const renameSpy = vi.fn()
+        Object.assign(fsSync, { statSync: statSpy, renameSync: renameSpy })
+        try {
+          vi.mocked(fsSync.readFileSync).mockClear()
+          expect(loadHistoryJson()).toBeNull()
+          expect(wasHistoryCorruptOnLoad()).toBe(true)
+          expect(fsSync.readFileSync).not.toHaveBeenCalled()
+          expect(renameSpy).toHaveBeenCalledWith(
+            expect.stringContaining('Spotilocal_History.json'),
+            expect.stringMatching(/Spotilocal_History\.json\.corrupt\.\d+.*\.bak$/)
+          )
+        } finally {
+          Reflect.deleteProperty(fsSync, 'statSync')
+          Reflect.deleteProperty(fsSync, 'renameSync')
+        }
+
+        // 2. Valid JSON with structural corruption (history is not an array / trackMap is invalid)
+        renameSpy.mockClear()
+        Object.assign(fsSync, { renameSync: renameSpy })
+        try {
+          vi.mocked(fsSync.readFileSync).mockImplementationOnce(() =>
+            JSON.stringify({ history: 'not-an-array', trackMap: {} })
+          )
+          expect(loadHistoryJson()).toBeNull()
+          expect(wasHistoryCorruptOnLoad()).toBe(true)
+          expect(renameSpy).toHaveBeenCalledTimes(1)
+
+          vi.mocked(fsSync.readFileSync).mockImplementationOnce(() =>
+            JSON.stringify({ history: [], trackMap: ['not-an-object'] })
+          )
+          expect(loadHistoryJson()).toBeNull()
+          expect(wasHistoryCorruptOnLoad()).toBe(true)
+          expect(renameSpy).toHaveBeenCalledTimes(2)
+        } finally {
+          Reflect.deleteProperty(fsSync, 'renameSync')
+        }
+
+        // 3. Caps history entries to newest MAX_HISTORY_ENTRIES (50,000)
+        const total = MAX_HISTORY_ENTRIES + 25
+        const bigHistory = Array.from({ length: total }, (_, idx) => ({
+          trackUri: `spotify:track:${idx}`,
+          timestamp: 1700000000000 + idx
+        }))
+        vi.mocked(fsSync.readFileSync).mockImplementationOnce(() =>
+          JSON.stringify({
+            trackMap: {},
+            albumMap: {},
+            artistMap: {},
+            history: bigHistory
+          })
+        )
+        const loaded = loadHistoryJson()
+        expect(wasHistoryCorruptOnLoad()).toBe(false)
+        expect(loaded?.history).toHaveLength(MAX_HISTORY_ENTRIES)
+        expect(loaded?.history[0]?.trackUri).toBe('spotify:track:25')
+        expect(loaded?.history[MAX_HISTORY_ENTRIES - 1]?.trackUri).toBe(
+          `spotify:track:${total - 1}`
+        )
+
+        // 4. Prunes older .corrupt.*.bak files beyond cap (3) using numeric (ts, seq) order
+        const unlinkSpy = vi.fn()
+        const readdirSpy = vi.fn(() => [
+          'Spotilocal_History.json.corrupt.1000.bak',
+          'Spotilocal_History.json.corrupt.1000-1.bak',
+          'Spotilocal_History.json.corrupt.1000-2.bak',
+          'Spotilocal_History.json.corrupt.1000-10.bak',
+          'Spotilocal_History.json.corrupt.2000.bak',
+          'unrelated.txt'
+        ])
+        Object.assign(fsSync, {
+          renameSync: vi.fn(),
+          readdirSync: readdirSpy,
+          unlinkSync: unlinkSpy
+        })
+        try {
+          vi.mocked(fsSync.readFileSync).mockImplementationOnce(() => '{corrupt')
+          expect(loadHistoryJson()).toBeNull()
+          expect(unlinkSpy).toHaveBeenCalledTimes(2)
+          expect(unlinkSpy).toHaveBeenCalledWith(
+            expect.stringContaining('Spotilocal_History.json.corrupt.1000.bak')
+          )
+          expect(unlinkSpy).toHaveBeenCalledWith(
+            expect.stringContaining('Spotilocal_History.json.corrupt.1000-1.bak')
+          )
+        } finally {
+          Reflect.deleteProperty(fsSync, 'renameSync')
+          Reflect.deleteProperty(fsSync, 'readdirSync')
+          Reflect.deleteProperty(fsSync, 'unlinkSync')
+        }
+
+        // 5. Same-ms backup collision loop advances until an unused path is found
+        const existingPaths = new Set<string>()
+        const renameCollisionSpy = vi.fn((_src: string, dest: string) => {
+          existingPaths.add(dest)
+        })
+        const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(1700000000123)
+        vi.mocked(fsSync.existsSync).mockImplementation((p) => existingPaths.has(String(p)))
+        Object.assign(fsSync, { renameSync: renameCollisionSpy })
+        try {
+          for (let i = 0; i < 3; i++) {
+            vi.mocked(fsSync.readFileSync).mockImplementationOnce(() => '{corrupt')
+            expect(loadHistoryJson()).toBeNull()
+          }
+          expect(existingPaths.size).toBe(3)
+        } finally {
+          dateNowSpy.mockRestore()
+          vi.mocked(fsSync.existsSync).mockReturnValue(false)
+          Reflect.deleteProperty(fsSync, 'renameSync')
+        }
+      }
+    )
   })
 })

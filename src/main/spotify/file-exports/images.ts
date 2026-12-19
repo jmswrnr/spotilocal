@@ -31,15 +31,35 @@ const imageRequestSeq: Record<SpotilocalImageSize, number> = {
   large: 0
 }
 
+const activeImageControllers: Record<SpotilocalImageSize, AbortController | null> = {
+  small: null,
+  medium: null,
+  large: null
+}
+
+const abortActiveImageRequest = (size: SpotilocalImageSize) => {
+  const controller = activeImageControllers[size]
+  if (controller) {
+    activeImageControllers[size] = null
+    controller.abort()
+  }
+}
+
 const writeTrackImageToDisk = async (
   size: SpotilocalImageSize,
   outputPath: string,
   imageUrl: string
 ) => {
+  abortActiveImageRequest(size)
+  const controller = new AbortController()
+  activeImageControllers[size] = controller
   const seq = ++imageRequestSeq[size]
   savedImageUrls[size] = imageUrl
   try {
-    const imagedata = await fetchImage(imageUrl)
+    const imagedata = await fetchImage(imageUrl, controller.signal)
+    if (activeImageControllers[size] === controller) {
+      activeImageControllers[size] = null
+    }
     if (imageRequestSeq[size] === seq && savedImageUrls[size] === imageUrl) {
       const ok = await atomicWriteFile(outputPath, imagedata)
       if (!ok && imageRequestSeq[size] === seq) {
@@ -47,17 +67,25 @@ const writeTrackImageToDisk = async (
       }
     }
   } catch (error) {
+    if (activeImageControllers[size] === controller) {
+      activeImageControllers[size] = null
+    }
     // Replace any stale previous track artwork with transparent 1px and mark as Failed
     // (distinct from Deleted so cleanupImages still unlinks if Cover Art is later disabled).
     if (imageRequestSeq[size] === seq) {
       savedImageUrls[size] = ImageState.Failed
       await atomicWriteFile(outputPath, transparent1px)
     }
-    logger.error('images', `Failed to download ${size} cover art (${imageUrl})`, error)
+    const wasAborted =
+      controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')
+    if (imageRequestSeq[size] === seq || !wasAborted) {
+      logger.error('images', `Failed to download ${size} cover art (${imageUrl})`, error)
+    }
   }
 }
 
 const writeBlankImageToDisk = async (size: SpotilocalImageSize, outputPath: string) => {
+  abortActiveImageRequest(size)
   const seq = ++imageRequestSeq[size]
   savedImageUrls[size] = ImageState.Transparent
   const ok = await atomicWriteFile(outputPath, transparent1px)
@@ -67,6 +95,7 @@ const writeBlankImageToDisk = async (size: SpotilocalImageSize, outputPath: stri
 }
 
 const deleteImageFromDisk = async (size: SpotilocalImageSize, targetPath: string) => {
+  abortActiveImageRequest(size)
   imageRequestSeq[size] += 1
   savedImageUrls[size] = ImageState.Deleted
   await atomicDeleteFile(targetPath)
@@ -178,14 +207,23 @@ const cleanupImages = async (
   saveMediumImage: boolean,
   saveLargeImage: boolean
 ) => {
-  if (!saveSmallImage && savedImageUrls.small !== ImageState.Deleted) {
-    void deleteImageFromDisk('small', imgOutputSmall)
+  if (!saveSmallImage) {
+    abortActiveImageRequest('small')
+    if (savedImageUrls.small !== ImageState.Deleted) {
+      void deleteImageFromDisk('small', imgOutputSmall)
+    }
   }
-  if (!saveMediumImage && savedImageUrls.medium !== ImageState.Deleted) {
-    void deleteImageFromDisk('medium', imgOutputMedium)
+  if (!saveMediumImage) {
+    abortActiveImageRequest('medium')
+    if (savedImageUrls.medium !== ImageState.Deleted) {
+      void deleteImageFromDisk('medium', imgOutputMedium)
+    }
   }
-  if (!saveLargeImage && savedImageUrls.large !== ImageState.Deleted) {
-    void deleteImageFromDisk('large', imgOutputLarge)
+  if (!saveLargeImage) {
+    abortActiveImageRequest('large')
+    if (savedImageUrls.large !== ImageState.Deleted) {
+      void deleteImageFromDisk('large', imgOutputLarge)
+    }
   }
 }
 

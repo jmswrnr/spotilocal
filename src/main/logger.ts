@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 const MAX_LOG_BYTES = 1024 * 1024 // 1 MB
+const MAX_DETAIL_CHARS = 16 * 1024 // 16 KB
 
 const getLogFilePath = (): string | null => {
   try {
@@ -17,34 +18,74 @@ const getLogFilePath = (): string | null => {
 }
 
 const rotateIfNeeded = (logPath: string) => {
+  let stat: fs.Stats
   try {
-    const stat = fs.statSync(logPath)
-    if (stat.size >= MAX_LOG_BYTES) {
-      const rotatedPath = `${logPath}.1`
-      try {
-        fs.unlinkSync(rotatedPath)
-      } catch {
-        // Rotated log file may not exist yet.
-      }
-      fs.renameSync(logPath, rotatedPath)
-    }
+    stat = fs.statSync(logPath)
   } catch {
     // Log file may not exist yet on first write.
+    return
+  }
+  if (stat.size < MAX_LOG_BYTES) {
+    return
+  }
+  const rotatedPath = `${logPath}.1`
+  try {
+    try {
+      fs.unlinkSync(rotatedPath)
+    } catch {
+      // Rotated log file may not exist yet.
+    }
+    fs.renameSync(logPath, rotatedPath)
+  } catch {
+    // If rotation fails (e.g., spotilocal.log.1 is locked on Windows), prevent unbounded
+    // growth by truncating spotilocal.log once it reaches 2x the rotation threshold.
+    if (stat.size >= MAX_LOG_BYTES * 2) {
+      try {
+        fs.truncateSync(logPath, 0)
+      } catch {
+        // Best-effort only.
+      }
+    }
+  }
+}
+
+const capDetailString = (raw: string): string => {
+  if (raw.length <= MAX_DETAIL_CHARS) {
+    return raw
+  }
+  return `${raw.slice(0, MAX_DETAIL_CHARS)}... [truncated ${raw.length - MAX_DETAIL_CHARS} chars]`
+}
+
+const safeToString = (value: unknown): string => {
+  try {
+    return String(value)
+  } catch {
+    return '[unserializable]'
   }
 }
 
 const formatError = (value: unknown): string => {
+  let formatted: string
   if (value instanceof Error) {
-    return value.stack || `${value.name}: ${value.message}`
+    try {
+      if (typeof value.stack === 'string' && value.stack.length > 0) {
+        formatted = value.stack
+      } else {
+        formatted = `${safeToString(value.name)}: ${safeToString(value.message)}`
+      }
+    } catch {
+      formatted = '[unserializable Error]'
+    }
+  } else if (typeof value === 'string') {
+    formatted = value
+  } else {
+    try {
+      formatted = JSON.stringify(value) ?? safeToString(value)
+    } catch {
+      formatted = safeToString(value)
+    }
   }
-  if (typeof value === 'string') {
-    return value
-  }
-  try {
-    return JSON.stringify(value)
-  } catch {
-    return String(value)
-  }
+  return capDetailString(formatted)
 }
 
 const writeLog = (

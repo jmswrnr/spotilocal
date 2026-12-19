@@ -760,4 +760,308 @@ describe('History Updater', () => {
       })
     }
   )
+
+  spotiTest(
+    '[S3-H3] serializes flushPendingHistoryWrite, drains newly scheduled writes, and retries if a write fails',
+    async ({ trackData, state1337TrackPlaying, state888TrackPlaying }) => {
+      vi.setSystemTime(new Date(TS_13))
+      await import('../index')
+      const { applicationStore } = await import('../../state')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV1 } = await import('../api-handlers')
+      const { flushPendingHistoryWrite } = await import('./history')
+
+      applicationStore.setState({
+        userSettings: { ...DEFAULT_USER_SETTINGS, enableHistory: true }
+      })
+      await vi.advanceTimersByTimeAsync(300)
+      vi.clearAllMocks()
+
+      handleSpotifyTrackDataV1(trackData)
+
+      // 1. Failing write must NOT set lastWrittenHistoryJson prematurely; next flush retries it
+      let failJsonOnce = true
+      vi.mocked(fs.writeFile).mockImplementation(async (filePath) => {
+        if (failJsonOnce && String(filePath).includes('Spotilocal_History.json')) {
+          failJsonOnce = false
+          throw new Error('transient EIO')
+        }
+      })
+
+      handleSpotifyPlayerState({
+        ...state1337TrackPlaying,
+        playback_id: 'pb-retry-1'
+      })
+      await flushPendingHistoryWrite()
+      vi.clearAllMocks()
+
+      // Re-flushing (or another flush after failure cleared lastWrittenHistoryJson) still writes cleanly
+      // Trigger a no-op metadata change or re-schedule via state; wait: since first write failed,
+      // another write of the exact same state must NOT be skipped!
+      applicationStore.setState((s) => ({
+        playbackHistory: [...s.playbackHistory]
+      }))
+      await flushPendingHistoryWrite()
+      expect(
+        vi
+          .mocked(fs.writeFile)
+          .mock.calls.some(([p]) => String(p).includes('Spotilocal_History.json'))
+      ).toBe(true)
+
+      // 2. Concurrent flush while an active write is in-flight serializes writes (no overlap) and drains new writes
+      vi.clearAllMocks()
+      let activeJsonWrites = 0
+      let maxConcurrentJsonWrites = 0
+      let releaseFirstWrite!: () => void
+      let firstWritePaused = false
+
+      vi.mocked(fs.writeFile).mockImplementation(async (filePath) => {
+        if (String(filePath).includes('Spotilocal_History.json')) {
+          activeJsonWrites += 1
+          maxConcurrentJsonWrites = Math.max(maxConcurrentJsonWrites, activeJsonWrites)
+          try {
+            if (!firstWritePaused) {
+              firstWritePaused = true
+              await new Promise<void>((resolve) => {
+                releaseFirstWrite = resolve
+              })
+            }
+          } finally {
+            activeJsonWrites -= 1
+          }
+        }
+      })
+
+      handleSpotifyPlayerState({
+        ...state888TrackPlaying,
+        timestamp: String(Number(state888TrackPlaying.timestamp) + 100),
+        playback_id: 'pb-serial-1'
+      })
+      await vi.advanceTimersByTimeAsync(260)
+      expect(firstWritePaused).toBe(true)
+
+      // While first write is in-flight, another track starts -> arms pendingHistoryTimer
+      handleSpotifyPlayerState({
+        ...state1337TrackPlaying,
+        timestamp: String(Number(state1337TrackPlaying.timestamp) + 200),
+        playback_id: 'pb-serial-2'
+      })
+
+      const flushPromise = flushPendingHistoryWrite()
+      await Promise.resolve()
+      // Second write must NOT start until first write finishes
+      expect(maxConcurrentJsonWrites).toBe(1)
+
+      releaseFirstWrite()
+      await flushPromise
+      expect(maxConcurrentJsonWrites).toBe(1)
+
+      const jsonCalls = vi
+        .mocked(fs.writeFile)
+        .mock.calls.filter(([p]) => String(p).includes('Spotilocal_History.json'))
+      expect(jsonCalls.length).toBeGreaterThanOrEqual(2)
+      const lastWritten = JSON.parse(String(jsonCalls[jsonCalls.length - 1][1]))
+      expect(lastWritten.latestPlaybackId).toBe('pb-serial-2')
+      vi.mocked(fs.writeFile).mockReset()
+    }
+  )
+
+  spotiTest(
+    '[S3-M3] keeps CSV and TXT rows consistent when album metadata is missing and prunes stale fallbackHistoryMetadata',
+    async () => {
+      vi.setSystemTime(new Date(TS_13))
+      await import('../index')
+      const { applicationStore } = await import('../../state')
+      const { handleSpotifyPlayerState } = await import('../api-handlers')
+      const { flushPendingHistoryWrite } = await import('./history')
+
+      applicationStore.setState({
+        userSettings: { ...DEFAULT_USER_SETTINGS, enableHistory: true }
+      })
+      await vi.advanceTimersByTimeAsync(300)
+      vi.clearAllMocks()
+
+      // Track in trackMap has artist but NO album in albumMap
+      applicationStore.setState({
+        trackMap: {
+          'spotify:track:no-album': {
+            uri: 'spotify:track:no-album',
+            name: 'Orphan Album Track',
+            albumUri: 'spotify:album:missing',
+            artistUris: ['spotify:artist:1']
+          }
+        },
+        albumMap: {},
+        artistMap: {
+          'spotify:artist:1': { uri: 'spotify:artist:1', name: 'Solo Artist' }
+        },
+        playbackHistory: [{ trackUri: 'spotify:track:no-album', timestamp: TS_13 }]
+      })
+      await flushPendingHistoryWrite()
+
+      expect(fs.writeFile).toHaveBeenCalledWith(
+        expect.stringContaining('Spotilocal_History.txt'),
+        'Orphan Album Track - Solo Artist',
+        'utf-8'
+      )
+      expect(writeToString).toHaveBeenCalledWith(
+        [['Orphan Album Track', 'Solo Artist', '', dayjs(TS_13).format('YYYY-MM-DD HH:mm:ss')]],
+        { headers: ['Track', 'Artists', 'Album', 'Time'] }
+      )
+
+      // Fallback metadata is pruned once evicted past MAX_HISTORY_ENTRIES
+      handleSpotifyPlayerState({
+        timestamp: '1719432114603',
+        is_paused: false,
+        playback_id: 'pb-fallback-old',
+        track: {
+          uri: 'spotify:track:evicted-fallback',
+          metadata: {
+            title: 'Should Be Pruned',
+            artist_name: 'Temp Artist'
+          }
+        }
+      })
+
+      // Fill playbackHistory with 50_000 other entries so 'spotify:track:evicted-fallback' is evicted
+      const filler = Array.from({ length: 50_000 }, (_, i) => ({
+        trackUri: `spotify:track:filler-${i}`,
+        timestamp: TS_14 + i
+      }))
+      applicationStore.setState({ playbackHistory: filler })
+
+      // Re-add the evicted URI directly to playbackHistory without metadata: fallback must be gone
+      vi.clearAllMocks()
+      applicationStore.setState({
+        playbackHistory: [{ trackUri: 'spotify:track:evicted-fallback', timestamp: TS_15 }]
+      })
+      await flushPendingHistoryWrite()
+      expect(fs.writeFile).toHaveBeenCalledWith(
+        expect.stringContaining('Spotilocal_History.txt'),
+        '',
+        'utf-8'
+      )
+    }
+  )
+
+  spotiTest(
+    '[S3-M4] clearHistory with enableHistory=true suppresses redundant debounced write and serializes after in-flight write',
+    async ({ trackData, state1337TrackPlaying }) => {
+      vi.setSystemTime(new Date(TS_13))
+      await import('../index')
+      const { applicationStore } = await import('../../state')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV1 } = await import('../api-handlers')
+      const { clearHistory } = await import('./history')
+
+      applicationStore.setState({
+        userSettings: { ...DEFAULT_USER_SETTINGS, enableHistory: true }
+      })
+      await vi.advanceTimersByTimeAsync(300)
+
+      handleSpotifyTrackDataV1(trackData)
+      handleSpotifyPlayerState({
+        ...state1337TrackPlaying,
+        playback_id: 'pb-clear-1'
+      })
+
+      // Pause the in-flight debounced write
+      let releaseInFlight!: () => void
+      let inFlightStarted = false
+      vi.mocked(fs.writeFile).mockImplementation(async (filePath) => {
+        if (!inFlightStarted && String(filePath).includes('Spotilocal_History.json')) {
+          inFlightStarted = true
+          await new Promise<void>((resolve) => {
+            releaseInFlight = resolve
+          })
+        }
+      })
+
+      await vi.advanceTimersByTimeAsync(260)
+      expect(inFlightStarted).toBe(true)
+      vi.clearAllMocks()
+
+      // Call clearHistory while in-flight write is still running
+      const clearPromise = clearHistory()
+      await Promise.resolve()
+      // Cleared write must wait for in-flight write to finish (no overlap)
+      expect(
+        vi
+          .mocked(fs.writeFile)
+          .mock.calls.some(([p]) => String(p).includes('Spotilocal_History.json'))
+      ).toBe(false)
+
+      releaseInFlight()
+      await clearPromise
+
+      const jsonCallsAfterClear = vi
+        .mocked(fs.writeFile)
+        .mock.calls.filter(([p]) => String(p).includes('Spotilocal_History.json'))
+      expect(jsonCallsAfterClear).toHaveLength(1)
+      expect(JSON.parse(String(jsonCallsAfterClear[0][1])).history).toEqual([])
+
+      // Advancing past 250ms debounce must NOT trigger a redundant second write
+      vi.clearAllMocks()
+      await vi.advanceTimersByTimeAsync(500)
+      expect(fs.writeFile).not.toHaveBeenCalled()
+      vi.mocked(fs.writeFile).mockReset()
+    }
+  )
+
+  spotiTest(
+    '[S3-M2] backs up intact .txt/.csv immediately at corrupt JSON quarantine time so they survive a restart with no playback',
+    async ({ trackData, state1337TrackPlaying }) => {
+      const nodeFsSync = (await import('node:fs')).default
+      vi.mocked(nodeFsSync.readFileSync).mockImplementationOnce(() => '{corrupt-json')
+      const renameSyncSpy = vi.fn()
+      const copyFileSyncSpy = vi.fn()
+      Object.assign(nodeFsSync, { renameSync: renameSyncSpy, copyFileSync: copyFileSyncSpy })
+
+      try {
+        // Launch 1: corrupt Spotilocal_History.json is quarantined AND intact .txt/.csv are
+        // backed up immediately during loadHistoryJson(), before initializeHistoryFiles() runs.
+        await import('../index')
+        const { applicationStore } = await import('../../state')
+        const { handleSpotifyPlayerState, handleSpotifyTrackDataV1 } =
+          await import('../api-handlers')
+        const { initializeHistoryFiles, flushPendingHistoryWrite } = await import('./history')
+
+        expect(renameSyncSpy).toHaveBeenCalledWith(
+          expect.stringContaining('Spotilocal_History.json'),
+          expect.stringMatching(/Spotilocal_History\.json\.corrupt\.\d+.*\.bak$/)
+        )
+        expect(copyFileSyncSpy).toHaveBeenCalledTimes(2)
+        expect(copyFileSyncSpy).toHaveBeenCalledWith(
+          expect.stringContaining('Spotilocal_History.txt'),
+          expect.stringMatching(/Spotilocal_History\.txt\.corrupt-recovery\.\d+.*\.bak$/)
+        )
+        expect(copyFileSyncSpy).toHaveBeenCalledWith(
+          expect.stringContaining('Spotilocal_History.csv'),
+          expect.stringMatching(/Spotilocal_History\.csv\.corrupt-recovery\.\d+.*\.bak$/)
+        )
+
+        // Launch 1 initializeHistoryFiles() skips overwriting live .txt/.csv while corrupt flag is set
+        applicationStore.setState({
+          userSettings: { ...DEFAULT_USER_SETTINGS, enableHistory: true }
+        })
+        vi.mocked(fs.writeFile).mockClear()
+        initializeHistoryFiles()
+        await flushPendingHistoryWrite()
+        expect(fs.writeFile).not.toHaveBeenCalled()
+
+        // Even if the user quits Launch 1 without playing a song and Launch 2 sees ENOENT on
+        // the quarantined JSON (initializing empty files), the intact .txt/.csv backups already exist.
+        // Playing a track on Launch 1 also does not duplicate recovery backups.
+        copyFileSyncSpy.mockClear()
+        handleSpotifyTrackDataV1(trackData)
+        handleSpotifyPlayerState({
+          ...state1337TrackPlaying,
+          playback_id: 'pb-corrupt-backup-1'
+        })
+        await flushPendingHistoryWrite()
+        expect(copyFileSyncSpy).not.toHaveBeenCalled()
+      } finally {
+        Reflect.deleteProperty(nodeFsSync, 'renameSync')
+        Reflect.deleteProperty(nodeFsSync, 'copyFileSync')
+      }
+    }
+  )
 })

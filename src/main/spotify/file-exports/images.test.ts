@@ -385,4 +385,95 @@ describe('Cover Art Sizes', async () => {
       )
     }
   )
+
+  spotiTest(
+    '[S3-H2] aborts in-flight fetchImage signals on rapid skip, cover-art disable, and logout, and suppresses stale abort logger.error',
+    async ({ trackData, state1337TrackPlaying, state888TrackPlaying }) => {
+      const fetchMod = await import('../fetch-image')
+      const loggerMod = await import('../../logger')
+      await import('../index')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV1 } = await import('../api-handlers')
+      const { resetPlaybackState } = await import('../resolver')
+      const { applicationStore } = await import('../../state')
+
+      const loggerErrorSpy = vi.spyOn(loggerMod.logger, 'error').mockImplementation(() => {})
+
+      applicationStore.setState({
+        userSettings: {
+          ...DEFAULT_USER_SETTINGS,
+          emptyFilesWhenPaused: false,
+          saveSmallImage: false,
+          saveMediumImage: true,
+          saveLargeImage: false
+        }
+      })
+
+      const signals: Array<AbortSignal | undefined> = []
+      const rejectors: Array<(err: Error) => void> = []
+      const resolvers: Array<(data: Uint8Array) => void> = []
+
+      vi.spyOn(fetchMod, 'fetchImage').mockImplementation(
+        (_url, signal) =>
+          new Promise<Uint8Array>((resolve, reject) => {
+            signals.push(signal)
+            resolvers.push(resolve)
+            rejectors.push(reject)
+            signal?.addEventListener(
+              'abort',
+              () => reject(new DOMException('Aborted', 'AbortError')),
+              { once: true }
+            )
+          })
+      )
+
+      handleSpotifyTrackDataV1(trackData)
+
+      // 1. Rapid skip from track 1337 to track 888 aborts track 1337's signal & suppresses logger.error
+      handleSpotifyPlayerState(state1337TrackPlaying)
+      expect(signals).toHaveLength(1)
+      expect(signals[0]?.aborted).toBe(false)
+
+      handleSpotifyPlayerState({
+        ...state888TrackPlaying,
+        timestamp: String(Number(state1337TrackPlaying.timestamp) + 50)
+      })
+      expect(signals).toHaveLength(2)
+      expect(signals[0]?.aborted).toBe(true)
+      expect(signals[1]?.aborted).toBe(false)
+
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(loggerErrorSpy).not.toHaveBeenCalled()
+
+      // 2. Disabling cover art aborts track 888's in-flight fetchImage signal
+      applicationStore.setState((s) => ({
+        userSettings: { ...s.userSettings, saveMediumImage: false }
+      }))
+      expect(signals[1]?.aborted).toBe(true)
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(loggerErrorSpy).not.toHaveBeenCalled()
+
+      // 3. Re-enable cover art (starts fetch for current track 888), skip to track 1337, then logout (resetPlaybackState)
+      applicationStore.setState((s) => ({
+        userSettings: { ...s.userSettings, saveMediumImage: true }
+      }))
+      expect(signals).toHaveLength(3)
+      handleSpotifyPlayerState({
+        ...state1337TrackPlaying,
+        timestamp: String(Number(state1337TrackPlaying.timestamp) + 100)
+      })
+      expect(signals).toHaveLength(4)
+      expect(signals[2]?.aborted).toBe(true)
+      expect(signals[3]?.aborted).toBe(false)
+
+      resetPlaybackState()
+      expect(signals[3]?.aborted).toBe(true)
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(loggerErrorSpy).not.toHaveBeenCalled()
+
+      loggerErrorSpy.mockRestore()
+    }
+  )
 })

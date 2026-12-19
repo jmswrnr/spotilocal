@@ -41,7 +41,7 @@ export const isSafeHttpsUrl = (value: unknown): value is string => {
 }
 
 export const isAllowedSpotifyImageUrl = (value: unknown): value is string => {
-  if (typeof value !== 'string' || !value) {
+  if (typeof value !== 'string' || !value || value.length > 2048) {
     return false
   }
   let parsed: URL

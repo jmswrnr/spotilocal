@@ -54,35 +54,23 @@ const hasValidImageMagicBytes = (bytes: Uint8Array): boolean => {
   return false
 }
 
-const readBoundedBody = async (response: Response, maxBytes: number): Promise<Uint8Array> => {
-  if (!response.body || typeof response.body.getReader !== 'function') {
-    const bytes = new Uint8Array(await response.arrayBuffer())
-    if (bytes.byteLength > maxBytes) {
-      throw new Error(`Image exceeds ${maxBytes} byte limit (${bytes.byteLength} bytes)`)
-    }
-    return bytes
-  }
+const toAbortError = (reason?: unknown): Error =>
+  reason instanceof Error ? reason : new DOMException('The operation was aborted.', 'AbortError')
 
-  const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
-  let totalBytes = 0
-  try {
-    for (let result = await reader.read(); !result.done; result = await reader.read()) {
-      const value = result.value
-      if (!value || value.byteLength === 0) {
-        continue
-      }
-      totalBytes += value.byteLength
-      if (totalBytes > maxBytes) {
-        await reader.cancel().catch(() => {})
-        throw new Error(`Image exceeds ${maxBytes} byte limit (${totalBytes} bytes)`)
-      }
-      chunks.push(value)
-    }
-  } finally {
-    reader.releaseLock()
+const normalizeChunk = (chunk: unknown): Uint8Array => {
+  if (chunk instanceof Uint8Array) {
+    return chunk
   }
+  if (ArrayBuffer.isView(chunk)) {
+    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+  }
+  if (chunk instanceof ArrayBuffer) {
+    return new Uint8Array(chunk)
+  }
+  throw new Error('Unexpected stream chunk type while reading image body')
+}
 
+const combineChunks = (chunks: Uint8Array[], totalBytes: number): Uint8Array => {
   const combined = new Uint8Array(totalBytes)
   let offset = 0
   for (const chunk of chunks) {
@@ -90,6 +78,122 @@ const readBoundedBody = async (response: Response, maxBytes: number): Promise<Ui
     offset += chunk.byteLength
   }
   return combined
+}
+
+const raceWithAbort = <T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  onAbort?: () => void
+): Promise<T> => {
+  if (!signal) {
+    return promise
+  }
+  if (signal.aborted) {
+    onAbort?.()
+    return Promise.reject(toAbortError(signal.reason))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const handleAbort = () => {
+      onAbort?.()
+      reject(toAbortError(signal.reason))
+    }
+    signal.addEventListener('abort', handleAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', handleAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', handleAbort)
+        reject(err)
+      }
+    )
+  })
+}
+
+const readBoundedBody = async (
+  response: Response,
+  maxBytes: number,
+  signal?: AbortSignal
+): Promise<Uint8Array> => {
+  const body = response.body as
+    | (ReadableStream<Uint8Array> & { [Symbol.asyncIterator]?: () => AsyncIterator<unknown> })
+    | null
+    | undefined
+
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader()
+    const chunks: Uint8Array[] = []
+    let totalBytes = 0
+    const cancelReader = () => {
+      void reader.cancel().catch(() => {})
+    }
+    try {
+      for (
+        let result = await raceWithAbort(reader.read(), signal, cancelReader);
+        !result.done;
+        result = await raceWithAbort(reader.read(), signal, cancelReader)
+      ) {
+        const value = result.value
+        if (!value || value.byteLength === 0) {
+          continue
+        }
+        totalBytes += value.byteLength
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new Error(`Image exceeds ${maxBytes} byte limit (${totalBytes} bytes)`)
+        }
+        chunks.push(value)
+      }
+    } finally {
+      reader.releaseLock()
+    }
+    return combineChunks(chunks, totalBytes)
+  }
+
+  if (body && typeof body[Symbol.asyncIterator] === 'function') {
+    const iterator = body[Symbol.asyncIterator]()
+    const chunks: Uint8Array[] = []
+    let totalBytes = 0
+    let done = false
+    const closeIterator = () => {
+      if (typeof iterator.return === 'function') {
+        void Promise.resolve(iterator.return()).catch(() => {})
+      }
+    }
+    try {
+      for (
+        let step = await raceWithAbort(iterator.next(), signal, closeIterator);
+        !step.done;
+        step = await raceWithAbort(iterator.next(), signal, closeIterator)
+      ) {
+        const chunk = normalizeChunk(step.value)
+        if (chunk.byteLength === 0) {
+          continue
+        }
+        totalBytes += chunk.byteLength
+        if (totalBytes > maxBytes) {
+          throw new Error(`Image exceeds ${maxBytes} byte limit (${totalBytes} bytes)`)
+        }
+        chunks.push(chunk)
+      }
+      done = true
+    } finally {
+      if (!done) {
+        closeIterator()
+      }
+    }
+    return combineChunks(chunks, totalBytes)
+  }
+
+  const buffer = await raceWithAbort(response.arrayBuffer(), signal, () => {
+    void cancelResponseBody(response)
+  })
+  const bytes = new Uint8Array(buffer)
+  if (bytes.byteLength > maxBytes) {
+    throw new Error(`Image exceeds ${maxBytes} byte limit (${bytes.byteLength} bytes)`)
+  }
+  return bytes
 }
 
 const cancelResponseBody = async (response: Response | undefined): Promise<void> => {
@@ -103,13 +207,21 @@ const cancelResponseBody = async (response: Response | undefined): Promise<void>
  * Fetch cover artwork directly in the main process using the Spotify Electron
  * session (shares Chromium's network stack without sending Spotify cookies).
  */
-export const fetchImage = async (url: string): Promise<Uint8Array> => {
+export const fetchImage = async (url: string, signal?: AbortSignal): Promise<Uint8Array> => {
+  if (signal?.aborted) {
+    throw toAbortError(signal.reason)
+  }
+
   let currentUrl = url
   if (!isAllowedSpotifyImageUrl(currentUrl)) {
     throw new Error(`Refusing to fetch image from disallowed URL: ${currentUrl}`)
   }
 
   const controller = new AbortController()
+  const onExternalAbort = () => {
+    controller.abort(signal?.reason)
+  }
+  signal?.addEventListener('abort', onExternalAbort, { once: true })
   const timer = setTimeout(() => controller.abort(), FETCH_IMAGE_TIMEOUT_MS)
   try {
     const spotifySession = session.fromPartition(SPOTIFY_PARTITION)
@@ -159,12 +271,13 @@ export const fetchImage = async (url: string): Promise<Uint8Array> => {
       throw new Error(`Image exceeds ${MAX_IMAGE_BYTES} byte limit (${contentLength} bytes)`)
     }
 
-    const bytes = await readBoundedBody(response, MAX_IMAGE_BYTES)
+    const bytes = await readBoundedBody(response, MAX_IMAGE_BYTES, controller.signal)
     if (!hasValidImageMagicBytes(bytes)) {
       throw new Error(`Refusing invalid image payload (unrecognized magic bytes) for ${currentUrl}`)
     }
     return bytes
   } finally {
     clearTimeout(timer)
+    signal?.removeEventListener('abort', onExternalAbort)
   }
 }

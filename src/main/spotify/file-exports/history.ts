@@ -4,7 +4,7 @@ import { Album, ApplicationState, Artist, Track } from '@shared/types/state'
 import { produce } from 'immer'
 import { writeToString } from '@fast-csv/format'
 import { historyCsvOutput, historyJsonOutput, historyTxtOutput } from '../../constants'
-import { HistoryJson, wasHistoryCorruptOnLoad } from '../loaders/history'
+import { HistoryJson, MAX_HISTORY_ENTRIES, wasHistoryCorruptOnLoad } from '../loaders/history'
 import dayjs from 'dayjs'
 import { EOL } from 'node:os'
 import { formatArtists, formatName } from '@shared/utils'
@@ -15,7 +15,6 @@ import { getLinkedTrackUris, getPlayingTrackUris, getRequestedTrackUris } from '
 import { isAdItem, resetPreviousTracker } from '../resolver'
 
 const HISTORY_WRITE_DEBOUNCE_MS = 250
-const MAX_HISTORY_ENTRIES = 50_000
 const CSV_FORMULA_PREFIX_RE = /^[=+\-@\t\r\n]/
 
 type FallbackHistoryMetadata = {
@@ -24,11 +23,20 @@ type FallbackHistoryMetadata = {
   artists: Artist[]
 }
 
+type HistorySlice = {
+  trackMap: ApplicationState['trackMap']
+  albumMap: ApplicationState['albumMap']
+  artistMap: ApplicationState['artistMap']
+  history: ApplicationState['playbackHistory']
+  latestPlaybackId?: string
+}
+
 let pendingHistoryTimer: ReturnType<typeof setTimeout> | null = null
 let activeHistoryWrite: Promise<void> | null = null
 let lastWrittenHistoryJson: string | undefined
 let historyGeneration = 0
 let historyWriteSeq = 0
+let isClearingHistory = false
 let cachedHistoryRef: ApplicationState['playbackHistory'] | null = null
 let cachedHistoryTrackUris: Set<string> = new Set()
 const fallbackHistoryMetadata = new Map<string, FallbackHistoryMetadata>()
@@ -195,6 +203,8 @@ const buildScopedHistoryPayload = (slice: {
     }
   }
 
+  pruneFallbackHistoryMetadata(slice.history)
+
   return {
     trackMap,
     albumMap,
@@ -211,16 +221,7 @@ const cancelPendingHistoryWrite = () => {
   }
 }
 
-const writeHistoryFiles = async (
-  slice: {
-    trackMap: ApplicationState['trackMap']
-    albumMap: ApplicationState['albumMap']
-    artistMap: ApplicationState['artistMap']
-    history: ApplicationState['playbackHistory']
-    latestPlaybackId?: string
-  },
-  generation: number
-) => {
+const writeHistoryFiles = async (slice: HistorySlice, generation: number) => {
   const writeSeq = ++historyWriteSeq
   try {
     const scoped = buildScopedHistoryPayload(slice)
@@ -228,7 +229,6 @@ const writeHistoryFiles = async (
     if (serializedJson === lastWrittenHistoryJson) {
       return
     }
-    lastWrittenHistoryJson = serializedJson
 
     const jsonWrite = atomicWriteFile(historyJsonOutput, serializedJson)
 
@@ -253,11 +253,11 @@ const writeHistoryFiles = async (
             const album = track && ownGet(scoped.albumMap, track.albumUri)
             const artists = track?.artistUris.map((uri) => ownGet(scoped.artistMap, uri))
 
-            if (track && album && artists) {
+            if (track && artists) {
               return [
                 sanitizeCsvCell(track.name),
                 sanitizeCsvCell(formatArtists(artists)),
-                sanitizeCsvCell(album.name),
+                sanitizeCsvCell(album?.name ?? ''),
                 dayjs(entry.timestamp).format('YYYY-MM-DD HH:mm:ss')
               ]
             }
@@ -280,12 +280,12 @@ const writeHistoryFiles = async (
     })()
 
     const results = await Promise.all([jsonWrite, txtWrite, csvWrite])
-    if (
-      results.some((ok) => !ok) &&
-      generation === historyGeneration &&
-      lastWrittenHistoryJson === serializedJson
-    ) {
-      lastWrittenHistoryJson = undefined
+    if (generation === historyGeneration && writeSeq === historyWriteSeq) {
+      if (results.every(Boolean)) {
+        lastWrittenHistoryJson = serializedJson
+      } else {
+        lastWrittenHistoryJson = undefined
+      }
     }
     if (
       generation === historyGeneration &&
@@ -297,7 +297,7 @@ const writeHistoryFiles = async (
       applicationStore.setState({ hasHistoryFiles: true })
     }
   } catch (error) {
-    if (generation === historyGeneration) {
+    if (generation === historyGeneration && writeSeq === historyWriteSeq) {
       lastWrittenHistoryJson = undefined
     }
     logger.error('history', 'Failed to write history files', error)
@@ -314,16 +314,25 @@ const getHistorySlice = (state: ApplicationState) => ({
 })
 
 const startHistoryWrite = (
-  slice: {
-    trackMap: ApplicationState['trackMap']
-    albumMap: ApplicationState['albumMap']
-    artistMap: ApplicationState['artistMap']
-    history: ApplicationState['playbackHistory']
-    latestPlaybackId?: string
-  },
-  generation: number
+  slice: HistorySlice,
+  generation: number,
+  options?: { useLatestSlice?: boolean }
 ): Promise<void> => {
-  const promise = writeHistoryFiles(slice, generation).finally(() => {
+  const previous = activeHistoryWrite
+  const promise = (async () => {
+    if (previous) {
+      await previous.catch(() => {})
+    }
+    if (generation !== historyGeneration) {
+      return
+    }
+    const latestState = applicationStore.getState()
+    if (options?.useLatestSlice && !latestState.userSettings?.enableHistory) {
+      return
+    }
+    const targetSlice = options?.useLatestSlice ? getHistorySlice(latestState) : slice
+    await writeHistoryFiles(targetSlice, generation)
+  })().finally(() => {
     if (activeHistoryWrite === promise) {
       activeHistoryWrite = null
     }
@@ -333,6 +342,9 @@ const startHistoryWrite = (
 }
 
 const scheduleHistoryWrite = () => {
+  if (isClearingHistory) {
+    return
+  }
   cancelPendingHistoryWrite()
   const gen = historyGeneration
   pendingHistoryTimer = setTimeout(() => {
@@ -341,24 +353,23 @@ const scheduleHistoryWrite = () => {
     if (gen !== historyGeneration || !state.userSettings?.enableHistory) {
       return
     }
-    void startHistoryWrite(getHistorySlice(state), gen)
+    void startHistoryWrite(getHistorySlice(state), gen, { useLatestSlice: true })
   }, HISTORY_WRITE_DEBOUNCE_MS)
   pendingHistoryTimer.unref?.()
 }
 
 export const flushPendingHistoryWrite = async (): Promise<void> => {
-  if (pendingHistoryTimer !== null) {
-    const gen = historyGeneration
-    cancelPendingHistoryWrite()
-    const state = applicationStore.getState()
-    if (gen !== historyGeneration || !state.userSettings?.enableHistory) {
-      return
+  while (pendingHistoryTimer !== null || activeHistoryWrite !== null) {
+    if (pendingHistoryTimer !== null) {
+      const gen = historyGeneration
+      cancelPendingHistoryWrite()
+      const state = applicationStore.getState()
+      if (gen === historyGeneration && state.userSettings?.enableHistory) {
+        await startHistoryWrite(getHistorySlice(state), gen, { useLatestSlice: true })
+      }
+    } else if (activeHistoryWrite !== null) {
+      await activeHistoryWrite
     }
-    await startHistoryWrite(getHistorySlice(state), gen)
-    return
-  }
-  if (activeHistoryWrite !== null) {
-    await activeHistoryWrite
   }
 }
 
@@ -383,11 +394,17 @@ export const clearHistory = async () => {
   // so clearing history mid-song does not immediately re-record the current song.
   const currentPlaybackId = applicationStore.getState().currentPlaybackId
   resetPreviousTracker()
-  applicationStore.setState({
-    playbackHistory: [],
-    previous: [],
-    latestStoredPlaybackId: currentPlaybackId
-  })
+  isClearingHistory = true
+  try {
+    applicationStore.setState({
+      playbackHistory: [],
+      previous: [],
+      latestStoredPlaybackId: currentPlaybackId
+    })
+  } finally {
+    isClearingHistory = false
+  }
+  cancelPendingHistoryWrite()
 
   if (!applicationStore.getState().userSettings.enableHistory) {
     await Promise.allSettled([
@@ -413,6 +430,22 @@ const getUniqueHistoryTrackUris = (history: ApplicationState['playbackHistory'])
   cachedHistoryRef = history
   cachedHistoryTrackUris = next
   return next
+}
+
+const pruneFallbackHistoryMetadata = (
+  history: ApplicationState['playbackHistory'],
+  trackMap?: ApplicationState['trackMap']
+) => {
+  if (fallbackHistoryMetadata.size === 0) {
+    return
+  }
+  const activeUris = getUniqueHistoryTrackUris(history)
+  for (const trackUri of fallbackHistoryMetadata.keys()) {
+    const resolved = trackMap ? ownGet(trackMap, trackUri) : undefined
+    if (!activeUris.has(trackUri) || (resolved && !isSyntheticTrack(resolved))) {
+      fallbackHistoryMetadata.delete(trackUri)
+    }
+  }
 }
 
 const didTrackMetadataChange = (
@@ -477,6 +510,9 @@ const didReferencedHistoryMetadataChange = (
 applicationStore.subscribe(
   (state) => getHistorySlice(state),
   (slice, prevSlice) => {
+    if (slice.history !== prevSlice.history) {
+      pruneFallbackHistoryMetadata(slice.history, slice.trackMap)
+    }
     if (slice.enableHistory) {
       if (
         prevSlice.enableHistory &&

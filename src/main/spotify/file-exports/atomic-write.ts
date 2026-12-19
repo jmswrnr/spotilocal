@@ -7,10 +7,25 @@ const RETRY_DELAYS_MS = [25, 50, 100, 150, 200, 250, 250]
 
 let tempCounter = 0
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+const sleep = (ms: number) =>
+  new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
 
-// Serialize writes and deletes per target path so rapid updates/toggles never race out of order.
-const writeQueues = new Map<string, Promise<unknown>>()
+type PendingPathOp = {
+  task: () => Promise<boolean>
+  resolve: (ok: boolean) => void
+}
+
+type PathQueueSlot = {
+  active: Promise<void>
+  pending?: PendingPathOp
+}
+
+// Serialize writes and deletes per target path with latest-wins coalescing so rapid updates
+// never race out of order or retain stale intermediate buffers/writes.
+const writeQueues = new Map<string, PathQueueSlot>()
 
 const runWithRetry = async (operation: () => Promise<void>): Promise<void> => {
   let lastError: unknown
@@ -31,16 +46,48 @@ const runWithRetry = async (operation: () => Promise<void>): Promise<void> => {
 }
 
 const enqueuePathOp = (targetPath: string, task: () => Promise<boolean>): Promise<boolean> => {
-  const prev = writeQueues.get(targetPath) ?? Promise.resolve()
-  const next = prev.catch(() => {}).then(task)
-
-  writeQueues.set(targetPath, next)
-  next.finally(() => {
-    if (writeQueues.get(targetPath) === next) {
-      writeQueues.delete(targetPath)
+  const existing = writeQueues.get(targetPath)
+  if (existing) {
+    if (existing.pending) {
+      // Supersede the unstarted pending operation cleanly so callers like savedTrackKey
+      // do not treat a coalesced intermediate write as a disk failure.
+      existing.pending.resolve(true)
     }
+    return new Promise<boolean>((resolve) => {
+      existing.pending = { task, resolve }
+    })
+  }
+
+  return new Promise<boolean>((resolve) => {
+    const slot: PathQueueSlot = {
+      active: Promise.resolve()
+    }
+    const drain = async () => {
+      try {
+        const firstOk = await task().catch(() => false)
+        resolve(firstOk)
+        while (slot.pending) {
+          const next = slot.pending
+          slot.pending = undefined
+          const nextOk = await next.task().catch(() => false)
+          next.resolve(nextOk)
+        }
+      } finally {
+        if (writeQueues.get(targetPath) === slot) {
+          writeQueues.delete(targetPath)
+        }
+      }
+    }
+    slot.active = drain()
+    writeQueues.set(targetPath, slot)
   })
-  return next
+}
+
+export async function flushAtomicWrites(): Promise<void> {
+  while (writeQueues.size > 0) {
+    const inFlight = Array.from(writeQueues.values(), (slot) => slot.active)
+    await Promise.allSettled(inFlight)
+  }
 }
 
 const writeTempFile = async (
