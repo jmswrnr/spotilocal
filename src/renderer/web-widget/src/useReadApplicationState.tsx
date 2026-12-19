@@ -5,16 +5,21 @@ import {
 } from '@spotilocal/client'
 import { create } from 'zustand'
 
-const urlParams = new URLSearchParams(window.location.search)
-const rawPort =
-  urlParams.get('__wsport') ||
-  window.location.port ||
-  (window.location.protocol === 'https:' ? '443' : '80')
-const parsedPort = Number(rawPort)
-const port =
-  Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
+export const resolveWebWidgetPort = (
+  location: Pick<Location, 'search' | 'port' | 'protocol'>
+): number => {
+  const urlParams = new URLSearchParams(location.search)
+  const rawPort =
+    urlParams.get('__wsport') ||
+    location.port ||
+    (location.protocol === 'https:' ? '443' : location.protocol === 'http:' ? '80' : '')
+  const parsedPort = Number(rawPort)
+  return Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
     ? parsedPort
     : SPOTILOCAL_DEFAULT_PORT
+}
+
+const port = resolveWebWidgetPort(window.location)
 
 export const useRemoteApplicationStore = create<SpotilocalState | null>(() => null)
 
@@ -37,6 +42,12 @@ client.connect()
 
 window.addEventListener('pagehide', () => {
   client.disconnect()
+})
+
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) {
+    client.connect()
+  }
 })
 
 if (import.meta.hot) {

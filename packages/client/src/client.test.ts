@@ -2778,4 +2778,508 @@ describe('v3 client features, metadata decoding, and helpers', () => {
     expect([...fallback.peaks]).toEqual([...dsMax.peaks])
     expect([...fallback.lows]).toEqual([...dsMax.lows])
   })
+
+  it('applies bounded reconnect jitter, resets attempt only on valid state, and recovers wedged sockets via connectTimeoutMs', () => {
+    vi.useFakeTimers()
+    const randomSpy = vi.spyOn(Math, 'random')
+    try {
+      const sockets: Array<{
+        readyState: number
+        closed: boolean
+        emit: (type: string, arg?: unknown) => void
+      }> = []
+      class FakeWS implements SpotilocalWebSocketLike {
+        readyState = 0
+        closed = false
+        private listeners = new Map<string, FakeWsListener[]>()
+        constructor(public url: string) {
+          sockets.push(this)
+        }
+        close() {
+          this.closed = true
+          this.readyState = 3
+        }
+        addEventListener(type: string, fn: FakeWsListener) {
+          const list = this.listeners.get(type) ?? []
+          list.push(fn)
+          this.listeners.set(type, list)
+        }
+        emit(type: string, arg?: unknown) {
+          if (type === 'open') this.readyState = 1
+          if (type === 'close') this.readyState = 3
+          for (const fn of this.listeners.get(type) ?? []) {
+            ;(fn as (event?: unknown) => void)(arg)
+          }
+        }
+      }
+
+      const errors: SpotilocalClientError[] = []
+      const statuses: string[] = []
+      const client = createSpotilocalClient({
+        WebSocket: FakeWS as SpotilocalWebSocketConstructor,
+        reconnect: true,
+        reconnectMinDelayMs: 500,
+        reconnectMaxDelayMs: 2000,
+        connectTimeoutMs: 250,
+        onError: (e) => errors.push(e),
+        onStatusChange: (s) => statuses.push(s)
+      })
+
+      // 1. Socket opens WITHOUT emitting 'state' -> 'open' must NOT reset attempt = 0, and
+      //    connectTimeoutMs must close the wedged socket and schedule jittered backoff.
+      randomSpy.mockReturnValue(0) // minimum equal-jitter bound: 0.5 * baseDelay
+      client.connect()
+      expect(sockets).toHaveLength(1)
+      sockets[0].emit('open')
+      expect(client.getStatus()).toBe('connected')
+
+      // Advance past connectTimeoutMs (250ms) without sending 'state'
+      vi.advanceTimersByTime(250)
+      expect(sockets[0].closed).toBe(true)
+      expect(client.getStatus()).toBe('disconnected')
+      expect(errors.at(-1)?.code).toBe('socket_error')
+
+      // Attempt 0: baseDelay = 500ms, random = 0 -> fires at 250ms (not before!)
+      vi.advanceTimersByTime(249)
+      expect(sockets).toHaveLength(1)
+      vi.advanceTimersByTime(1)
+      expect(sockets).toHaveLength(2)
+
+      // 2. Socket #2 stays stuck in CONNECTING (no 'open' or 'close'): connectTimeoutMs triggers
+      //    attempt 1 backoff (baseDelay = 1000ms). With random = 0.9999 -> fires at 1000ms.
+      randomSpy.mockReturnValue(0.9999)
+      vi.advanceTimersByTime(250)
+      expect(sockets[1].closed).toBe(true)
+      expect(sockets).toHaveLength(2)
+      vi.advanceTimersByTime(999)
+      expect(sockets).toHaveLength(2)
+      vi.advanceTimersByTime(1)
+      expect(sockets).toHaveLength(3)
+
+      // 3. Socket #3 opens and closes BEFORE 'state' -> attempt still NOT reset (baseDelay = 2000ms)
+      sockets[2].emit('open')
+      sockets[2].emit('close')
+      vi.advanceTimersByTime(1999)
+      expect(sockets).toHaveLength(3)
+      vi.advanceTimersByTime(1)
+      expect(sockets).toHaveLength(4)
+
+      // 4. Socket #4 opens AND receives valid 'state': clears connect timer and resets attempt = 0!
+      sockets[3].emit('open')
+      sockets[3].emit('message', {
+        data: JSON.stringify({ command: 'state', value: makeTrackState() })
+      })
+      // Advancing well past connectTimeoutMs does NOT close healthy socket #4
+      vi.advanceTimersByTime(1000)
+      expect(sockets[3].closed).toBe(false)
+      expect(client.getStatus()).toBe('connected')
+
+      // Closing after valid 'state' uses attempt = 0 again (baseDelay = 500ms, not 2000ms)
+      randomSpy.mockReturnValue(0)
+      sockets[3].emit('close')
+      vi.advanceTimersByTime(250)
+      expect(sockets).toHaveLength(5)
+
+      // 5. disconnect() before connectTimeoutMs clears the connect timer cleanly
+      const errCountBeforeDisconnect = errors.length
+      client.disconnect()
+      vi.advanceTimersByTime(5000)
+      expect(sockets).toHaveLength(5)
+      expect(errors).toHaveLength(errCountBeforeDisconnect)
+    } finally {
+      randomSpy.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('guards missing fromTiming/toTiming in getPlaybackFrame and validates baseline SpotilocalState fields in parseSpotilocalMessage and fetchSpotilocalState', async () => {
+    const base = makeTrackState()
+    const trackA = base.current as SpotilocalCurrentPlayable
+    const trackB: SpotilocalCurrentPlayable = {
+      ...trackA,
+      uri: 'spotify:track:missing-timing-b',
+      name: 'Track B'
+    }
+
+    const partialTransitionState = makeTrackState({
+      isPlaying: true,
+      lastUpdatedAt: 1_000,
+      current: trackB,
+      transition: {
+        status: 'active',
+        kind: 'crossfade',
+        elapsedMs: 1_000,
+        durationMs: 5_000,
+        handoffMs: 2_500,
+        from: trackA,
+        to: trackB,
+        fromTiming: undefined as unknown as SpotilocalState['transition'] extends infer T
+          ? T extends { fromTiming: infer F }
+            ? F
+            : never
+          : never,
+        toTiming: null as unknown as SpotilocalState['transition'] extends infer T
+          ? T extends { toTiming: infer F }
+            ? F
+            : never
+          : never,
+        curves: null,
+        effects: null
+      }
+    })
+
+    const frame = getPlaybackFrame(partialTransitionState, { switchAt: 0.5, now: 2_000 })
+    expect(frame.transition).not.toBeNull()
+    expect(frame.transition!.fromPositionMs).toBe(1_000)
+    expect(frame.transition!.fromDurationMs).toBe(0)
+    expect(frame.transition!.fromProgress).toBe(0)
+    expect(frame.transition!.toPositionMs).toBe(1_000)
+    expect(frame.transition!.toDurationMs).toBe(0)
+    expect(frame.transition!.toProgress).toBe(0)
+    expect(frame.positionMs).toBe(1_000)
+
+    const pausedFrame = getPlaybackFrame(
+      { ...partialTransitionState, isPlaying: false },
+      { switchAt: 0.5, now: 2_000 }
+    )
+    expect(pausedFrame.transition!.fromPositionMs).toBe(0)
+    expect(pausedFrame.transition!.toPositionMs).toBe(0)
+
+    // parseSpotilocalMessage rejects incomplete schemaVersion=3 state payloads
+    const incompletePayloads = [
+      { schemaVersion: SPOTILOCAL_SCHEMA_VERSION },
+      { schemaVersion: SPOTILOCAL_SCHEMA_VERSION, isPlaying: 'yes', queue: [], previous: [] },
+      { schemaVersion: SPOTILOCAL_SCHEMA_VERSION, isPlaying: true, queue: 'bad', previous: [] },
+      { schemaVersion: SPOTILOCAL_SCHEMA_VERSION, isPlaying: true, queue: [], previous: null }
+    ]
+
+    for (const payload of incompletePayloads) {
+      const parsed = parseSpotilocalMessage(JSON.stringify({ command: 'state', value: payload }))
+      expect(parsed.ok).toBe(false)
+      if (!parsed.ok) {
+        expect(parsed.reason).toBe('invalid_message')
+      }
+
+      const badStateFetch = vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => payload
+      })) as unknown as typeof globalThis.fetch
+      await expect(fetchSpotilocalState({ fetch: badStateFetch })).rejects.toMatchObject({
+        name: 'SpotilocalClientError',
+        code: 'invalid_message'
+      })
+    }
+  })
+
+  it('guards malformed state/transition/lyrics in getCanvasUrl, getDisplaySubtitle, getLyricLineAt, getPlaybackFrame, and openSocket error re-entrancy', () => {
+    // 1. C2-M1: getCanvasUrl, getDisplaySubtitle, and getLyricLineAt on malformed partial inputs
+    const malformedState = {
+      schemaVersion: SPOTILOCAL_SCHEMA_VERSION,
+      isPlaying: true,
+      current: null,
+      transition: {
+        status: 'active',
+        kind: 'mix',
+        from: null,
+        to: undefined
+      },
+      queue: [
+        null,
+        { type: 'track', uri: 'spotify:track:q-ok', canvas: 'https://canvaz.scdn.co/q.mp4' }
+      ],
+      previous: undefined
+    } as unknown as SpotilocalState
+
+    expect(getCanvasUrl(malformedState, 'spotify:track:missing')).toBeNull()
+    expect(getCanvasUrl(malformedState, 'spotify:track:q-ok')).toBe('https://canvaz.scdn.co/q.mp4')
+    expect(
+      getCanvasUrl(
+        { ...malformedState, queue: null as unknown as SpotilocalState['queue'] },
+        'spotify:track:q-ok'
+      )
+    ).toBeNull()
+
+    expect(
+      getDisplaySubtitle({
+        type: 'track',
+        artists: undefined
+      } as unknown as SpotilocalCurrent)
+    ).toBe('')
+    expect(
+      getDisplaySubtitle({
+        type: 'track',
+        artists: [null, { name: 'Valid Artist' }, undefined]
+      } as unknown as SpotilocalCurrent)
+    ).toBe('Valid Artist')
+    expect(getDisplaySubtitle({ type: 'other' } as unknown as SpotilocalCurrent)).toBe('')
+
+    expect(
+      getLyricLineAt(
+        {
+          syncType: 'line',
+          language: 'en',
+          isRtl: false,
+          provider: null,
+          isCapped: false,
+          lines: undefined as unknown as []
+        },
+        1_000
+      )
+    ).toBeNull()
+    expect(
+      getLyricLineAt(
+        {
+          syncType: 'line',
+          language: 'en',
+          isRtl: false,
+          provider: null,
+          isCapped: false,
+          lines: [
+            null as unknown as { startTimeMs: number | null; words: string },
+            { startTimeMs: 500, words: 'Line' },
+            null as unknown as { startTimeMs: number | null; words: string }
+          ]
+        },
+        1_000
+      )
+    ).toEqual({
+      index: 1,
+      line: { startTimeMs: 500, words: 'Line' },
+      nextLine: null,
+      progress: null
+    })
+
+    // 2. C2-M2: getPlaybackFrame normalizes missing current to null and rejects active transitions missing from/to
+    const missingCurrentFrame = getPlaybackFrame(
+      {
+        ...makeTrackState(),
+        current: undefined as unknown as SpotilocalCurrent | null,
+        transition: {
+          status: 'active',
+          kind: 'crossfade',
+          elapsedMs: 500,
+          durationMs: 5_000,
+          handoffMs: 2_500,
+          from: undefined as unknown as SpotilocalCurrentPlayable,
+          to: makeTrackState().current as SpotilocalCurrentPlayable,
+          fromTiming: { positionMs: 0, durationMs: 1_000, playbackSpeed: 1 },
+          toTiming: { positionMs: 0, durationMs: 1_000, playbackSpeed: 1 },
+          curves: null,
+          effects: null
+        }
+      },
+      { switchAt: 0.5, now: 1_000_000 }
+    )
+    expect(missingCurrentFrame.item).toBeNull()
+    expect(missingCurrentFrame.transition).toBeNull()
+
+    // 3. C2-M3: openSocket catch block preserves 'connecting' when onError synchronously calls client.connect()
+    vi.useFakeTimers()
+    try {
+      let ctorCount = 0
+      const sockets: SpotilocalWebSocketLike[] = []
+      class FlakyOnceWS implements SpotilocalWebSocketLike {
+        readyState = 0
+        constructor() {
+          ctorCount += 1
+          if (ctorCount === 1) {
+            throw new Error('sync WS constructor failure')
+          }
+          sockets.push(this)
+        }
+        close() {
+          this.readyState = 3
+        }
+        addEventListener() {
+          // Intentionally unused for connecting-state verification
+        }
+      }
+
+      const statuses: string[] = []
+      const client = createSpotilocalClient({
+        WebSocket: FlakyOnceWS as unknown as SpotilocalWebSocketConstructor,
+        reconnect: true,
+        reconnectMinDelayMs: 100,
+        connectTimeoutMs: 0,
+        onStatusChange: (s) => statuses.push(s),
+        onError: () => {
+          if (ctorCount === 1) {
+            client.connect()
+          }
+        }
+      })
+
+      client.connect()
+      expect(ctorCount).toBe(2)
+      expect(sockets).toHaveLength(1)
+      expect(client.getStatus()).toBe('connecting')
+      expect(statuses).toEqual(['connecting', 'disconnected', 'connecting'])
+
+      // No duplicate reconnect timer should fire and create a 3rd WS attempt
+      vi.advanceTimersByTime(1_000)
+      expect(ctorCount).toBe(2)
+
+      client.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('[S4-L3] sets ws.binaryType = "arraybuffer" and tolerates read-only binaryType', () => {
+    const created: Array<{ binaryType?: string }> = []
+    class RecordingWS implements SpotilocalWebSocketLike {
+      readyState = 0
+      binaryType = 'blob'
+      constructor() {
+        created.push(this)
+      }
+      close() {
+        this.readyState = 3
+      }
+      addEventListener() {
+        // Intentionally unused
+      }
+    }
+
+    const client = createSpotilocalClient({
+      WebSocket: RecordingWS as unknown as SpotilocalWebSocketConstructor,
+      reconnect: false,
+      connectTimeoutMs: 0
+    })
+    client.connect()
+    expect(created).toHaveLength(1)
+    expect(created[0].binaryType).toBe('arraybuffer')
+    client.disconnect()
+
+    // Read-only binaryType getter must not fail socket construction
+    class ReadOnlyBinaryTypeWS implements SpotilocalWebSocketLike {
+      readyState = 0
+      get binaryType() {
+        return 'blob'
+      }
+      close() {
+        this.readyState = 3
+      }
+      addEventListener() {
+        // Intentionally unused
+      }
+    }
+    const errors: SpotilocalClientError[] = []
+    const client2 = createSpotilocalClient({
+      WebSocket: ReadOnlyBinaryTypeWS as unknown as SpotilocalWebSocketConstructor,
+      reconnect: false,
+      connectTimeoutMs: 0,
+      onError: (err) => errors.push(err)
+    })
+    client2.connect()
+    expect(client2.getStatus()).toBe('connecting')
+    expect(errors).toEqual([])
+    client2.disconnect()
+  })
+
+  it('[M4] clears connectTimeoutMs on incompatible_version before emitting onError so no timeout reconnect loop occurs', () => {
+    vi.useFakeTimers()
+    try {
+      const makeTrackedWsClass = () => {
+        const created: Array<{
+          readyState: number
+          closed: boolean
+          emit: (type: string, arg?: unknown) => void
+        }> = []
+        class TrackedFakeWS implements SpotilocalWebSocketLike {
+          readyState = 0
+          closed = false
+          private listeners = new Map<string, FakeWsListener[]>()
+          constructor(public url: string) {
+            created.push(this)
+          }
+          close() {
+            this.closed = true
+            this.readyState = 3
+          }
+          addEventListener(type: string, fn: FakeWsListener) {
+            const list = this.listeners.get(type) ?? []
+            list.push(fn)
+            this.listeners.set(type, list)
+          }
+          emit(type: string, arg?: unknown) {
+            if (type === 'open') this.readyState = 1
+            if (type === 'close') this.readyState = 3
+            for (const fn of this.listeners.get(type) ?? []) {
+              ;(fn as (event?: unknown) => void)(arg)
+            }
+          }
+        }
+        return { TrackedFakeWS, created }
+      }
+
+      const { TrackedFakeWS, created: sockets } = makeTrackedWsClass()
+      const errors: SpotilocalClientError[] = []
+      const client = createSpotilocalClient({
+        WebSocket: TrackedFakeWS as SpotilocalWebSocketConstructor,
+        reconnect: true,
+        connectTimeoutMs: 500,
+        reconnectMinDelayMs: 200,
+        onError: (err) => errors.push(err)
+      })
+
+      client.connect()
+      expect(sockets).toHaveLength(1)
+      sockets[0].emit('open')
+      sockets[0].emit('message', {
+        data: JSON.stringify({
+          command: 'state',
+          value: { schemaVersion: 2, isPlaying: false, queue: [], previous: [] }
+        })
+      })
+
+      expect(errors).toHaveLength(1)
+      expect(errors[0].code).toBe('incompatible_version')
+
+      // Advancing well past connectTimeoutMs must NOT close socket, emit timeout socket_error, or reconnect
+      vi.advanceTimersByTime(5_000)
+      expect(sockets[0].closed).toBe(false)
+      expect(sockets).toHaveLength(1)
+      expect(errors).toHaveLength(1)
+      client.disconnect()
+
+      // Re-entrant disconnect() + connect() inside onError keeps the NEW socket's connect timer armed
+      const { TrackedFakeWS: ReentrantWS, created: reentrantSockets } = makeTrackedWsClass()
+      const reentrantErrors: SpotilocalClientError[] = []
+      let retried = false
+      const client2 = createSpotilocalClient({
+        WebSocket: ReentrantWS as SpotilocalWebSocketConstructor,
+        reconnect: false,
+        connectTimeoutMs: 500,
+        onError: (err) => {
+          reentrantErrors.push(err)
+          if (err.code === 'incompatible_version' && !retried) {
+            retried = true
+            client2.disconnect()
+            client2.connect()
+          }
+        }
+      })
+
+      client2.connect()
+      expect(reentrantSockets).toHaveLength(1)
+      reentrantSockets[0].emit('open')
+      reentrantSockets[0].emit('message', {
+        data: JSON.stringify({
+          command: 'state',
+          value: { schemaVersion: 2, isPlaying: false, queue: [], previous: [] }
+        })
+      })
+      expect(reentrantSockets).toHaveLength(2)
+
+      // The second socket never receives state -> its own connectTimeoutMs MUST still fire
+      vi.advanceTimersByTime(500)
+      expect(reentrantSockets[1].closed).toBe(true)
+      expect(reentrantErrors.map((e) => e.code)).toEqual(['incompatible_version', 'socket_error'])
+      client2.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

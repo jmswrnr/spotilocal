@@ -40,6 +40,7 @@ export class SpotilocalClientError extends Error {
 
 export interface SpotilocalWebSocketLike {
   readyState: number
+  binaryType?: string
   close(code?: number, reason?: string): void
   addEventListener(type: 'open', listener: () => void): void
   addEventListener(type: 'close', listener: () => void): void
@@ -85,6 +86,11 @@ export interface SpotilocalClientOptions extends SpotilocalStateQueryOptions {
   reconnectMinDelayMs?: number
   /** Maximum reconnect delay in ms (default `15000`). */
   reconnectMaxDelayMs?: number
+  /**
+   * Maximum time in ms to wait for a socket to open and receive its initial `'state'` snapshot
+   * before closing and reconnecting (default `10000`; pass `0` to disable).
+   */
+  connectTimeoutMs?: number
   /** Optional immediate state listener. */
   onState?: (state: SpotilocalState) => void
   /** Optional immediate connection status listener. */
@@ -371,6 +377,14 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
     options.reconnectMaxDelayMs >= minDelay
       ? options.reconnectMaxDelayMs
       : Math.max(minDelay, 15000)
+  const connectTimeoutMs =
+    options.connectTimeoutMs === 0
+      ? 0
+      : typeof options.connectTimeoutMs === 'number' &&
+          Number.isFinite(options.connectTimeoutMs) &&
+          options.connectTimeoutMs > 0
+        ? options.connectTimeoutMs
+        : 10_000
 
   const stateListeners = new Set<(state: SpotilocalState) => void>()
   const statusListeners = new Set<(status: SpotilocalConnectionStatus) => void>()
@@ -386,6 +400,7 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
   let status: SpotilocalConnectionStatus = 'disconnected'
   let socket: SpotilocalWebSocketLike | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  let connectTimer: ReturnType<typeof setTimeout> | null = null
   let attempt = 0
   let shouldStayConnected = false
 
@@ -427,17 +442,54 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
     }
   }
 
+  const clearConnectTimer = () => {
+    if (connectTimer !== null) {
+      clearTimeout(connectTimer)
+      connectTimer = null
+    }
+  }
+
   const scheduleReconnect = () => {
     if (!reconnect || !shouldStayConnected || socket !== null) {
       return
     }
     clearReconnectTimer()
-    const delay = Math.min(maxDelay, minDelay * Math.pow(2, attempt))
+    const baseDelay = Math.min(maxDelay, minDelay * Math.pow(2, attempt))
+    const delay = Math.max(1, Math.round(baseDelay * (0.5 + 0.5 * Math.random())))
     attempt += 1
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null
       openSocket()
     }, delay)
+  }
+
+  const startConnectTimer = (ws: SpotilocalWebSocketLike) => {
+    if (connectTimeoutMs <= 0) {
+      return
+    }
+    clearConnectTimer()
+    connectTimer = setTimeout(() => {
+      connectTimer = null
+      if (socket !== ws || !shouldStayConnected || hasLiveSnapshot) {
+        return
+      }
+      socket = null
+      hasLiveSnapshot = false
+      pauseFrameLoops()
+      try {
+        ws.close()
+      } catch {
+        // Ignore errors from closing an unresponsive socket.
+      }
+      setStatus('disconnected')
+      emitError(
+        new SpotilocalClientError(
+          'socket_error',
+          `WebSocket connection timed out after ${connectTimeoutMs}ms on ${url}`
+        )
+      )
+      scheduleReconnect()
+    }, connectTimeoutMs)
   }
 
   const openSocket = () => {
@@ -466,19 +518,26 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
     let ws: SpotilocalWebSocketLike
     try {
       ws = new WS(url)
+      try {
+        ws.binaryType = 'arraybuffer'
+      } catch {
+        // Ignore read-only or unsupported binaryType on custom WebSocket implementations.
+      }
     } catch (cause) {
-      emitError(new SpotilocalClientError('socket_error', `Failed to connect to ${url}`, cause))
       setStatus('disconnected')
-      scheduleReconnect()
+      emitError(new SpotilocalClientError('socket_error', `Failed to connect to ${url}`, cause))
+      if (shouldStayConnected && socket === null) {
+        scheduleReconnect()
+      }
       return
     }
 
     socket = ws
     hasLiveSnapshot = false
+    startConnectTimer(ws)
 
     ws.addEventListener('open', () => {
       if (socket !== ws) return
-      attempt = 0
       setStatus('connected')
     })
 
@@ -486,6 +545,9 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
       if (socket !== ws) return
       const result = parseSpotilocalMessage(decodeMessageData(event.data))
       if (!result.ok) {
+        if (result.reason === 'incompatible_version') {
+          clearConnectTimer()
+        }
         emitError(
           new SpotilocalClientError(
             result.reason === 'incompatible_version' ? 'incompatible_version' : 'invalid_message',
@@ -507,6 +569,10 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
         )
         return
       }
+      if (result.message.command === 'state') {
+        clearConnectTimer()
+        attempt = 0
+      }
       hasLiveSnapshot = true
       currentState = nextState
       emitState(currentState)
@@ -519,6 +585,7 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
 
     ws.addEventListener('close', () => {
       if (socket !== ws) return
+      clearConnectTimer()
       socket = null
       hasLiveSnapshot = false
       pauseFrameLoops()
@@ -539,6 +606,7 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
   const disconnect = () => {
     shouldStayConnected = false
     hasLiveSnapshot = false
+    clearConnectTimer()
     clearReconnectTimer()
     attempt = 0
     pauseFrameLoops()
@@ -705,6 +773,16 @@ export const fetchSpotilocalState = async (
     throw new SpotilocalClientError(
       'incompatible_version',
       `Spotilocal returned incompatible schemaVersion (expected ${SPOTILOCAL_SCHEMA_VERSION})`
+    )
+  }
+  if (
+    typeof json.isPlaying !== 'boolean' ||
+    !Array.isArray(json.queue) ||
+    !Array.isArray(json.previous)
+  ) {
+    throw new SpotilocalClientError(
+      'invalid_message',
+      'Spotilocal /api/state returned an incomplete state payload'
     )
   }
   const decoded =

@@ -41,7 +41,8 @@ vi.mock('@electron-toolkit/utils', () => ({
 const invokeExpress = (
   app: ReturnType<typeof import('./web-widget').getWebWidgetApp>,
   reqPath: string,
-  headers: Record<string, string> = { host: '127.0.0.1:24872' }
+  headers: Record<string, string> = { host: '127.0.0.1:24872' },
+  method = 'GET'
 ): Promise<{
   status: number
   headers: Record<string, string | string[] | undefined>
@@ -49,7 +50,7 @@ const invokeExpress = (
 }> =>
   new Promise((resolve) => {
     const req = Object.assign(new EventEmitter(), {
-      method: 'GET',
+      method,
       url: reqPath,
       headers,
       connection: {},
@@ -898,7 +899,7 @@ describe('web-widget HTTP & WebSocket server', () => {
       isPlaying: true,
       current: makeTrack(0),
       queue: [1, 2, 3, 4, 5, 6].map((i) => ({ ...makeTrack(i), transitionIn: null })),
-      userSettings: { ...s.userSettings, allowExtraMetadata: true }
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
     }))
 
     // /health reflects capabilities.extraMetadata dynamically
@@ -1057,7 +1058,7 @@ describe('web-widget HTTP & WebSocket server', () => {
         ...makeTrack(idx + 1),
         transitionIn: null
       })),
-      userSettings: { ...s.userSettings, allowExtraMetadata: true }
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
     }))
 
     // Connect an unbinned client asking for waveform:queue + colors:queue across 10 queued tracks.
@@ -2105,7 +2106,7 @@ describe('web-widget HTTP & WebSocket server', () => {
 
     // Re-enable allowExtraMetadata; passive-only `?meta=lyrics` must NOT trigger active fetch
     applicationStore.setState((s) => ({
-      userSettings: { ...s.userSettings, allowExtraMetadata: true }
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
     }))
     const lyricsOnlyRes = JSON.parse((await invokeExpress(app, '/api/state?meta=lyrics')).body)
     expect(lyricsOnlyRes.meta.tracks).toEqual({})
@@ -3348,5 +3349,701 @@ describe('web-widget HTTP & WebSocket server', () => {
     wsWaveform.emit('close')
     wss.clients.clear()
     extendedMetadataFetcher.resetSession({ wipeToken: true })
+  })
+
+  it('recreates heartbeatInterval across closeWebWidget/initWebWidget cycles and waits cleanly on closing/erroring servers without listener leaks', async () => {
+    // 1. S4-H1: heartbeatInterval starts inside initWebWidget(), stops on closeWebWidget(), and restarts on re-init
+    vi.useFakeTimers()
+    try {
+      const { applicationStore } = await import('./state')
+      const { initWebWidget, closeWebWidget, getWebWidgetWss } = await import('./web-widget')
+      const wss = getWebWidgetWss()
+
+      applicationStore.setState((s) => ({
+        userSettings: { ...s.userSettings, enableWebWidget: false }
+      }))
+
+      const zombie = new FakeClientSocket()
+      wss.clients.add(zombie as unknown as WebSocket)
+      wss.emit('connection', zombie as unknown as WebSocket, { url: '/' } as http.IncomingMessage)
+
+      // Before initWebWidget(), no heartbeat timer runs
+      await vi.advanceTimersByTimeAsync(65_000)
+      expect(zombie.ping).not.toHaveBeenCalled()
+      expect(zombie.terminated).toBe(false)
+
+      // When Local Server starts disabled, initWebWidget() must NOT start an idle heartbeat timer
+      const srv = (await import('./web-widget')).getWebWidgetServer()
+      initWebWidget()
+      await vi.advanceTimersByTimeAsync(65_000)
+      expect(zombie.ping).not.toHaveBeenCalled()
+      expect(zombie.terminated).toBe(false)
+
+      // Heartbeat starts when the server begins listening, stops on closeWebWidget(), and restarts on listening again
+      srv.emit('listening')
+      await closeWebWidget()
+      initWebWidget()
+      srv.emit('listening')
+
+      // First 30s tick pings; second 30s tick without pong terminates zombie socket
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(zombie.ping).toHaveBeenCalledTimes(1)
+      expect(zombie.terminated).toBe(false)
+
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(zombie.terminated).toBe(true)
+
+      await closeWebWidget()
+      // After closeWebWidget(), heartbeat timer is cleared again
+      const alive = new FakeClientSocket()
+      wss.clients.add(alive as unknown as WebSocket)
+      wss.emit('connection', alive as unknown as WebSocket, { url: '/' } as http.IncomingMessage)
+      await vi.advanceTimersByTimeAsync(65_000)
+      expect(alive.ping).not.toHaveBeenCalled()
+
+      wss.clients.clear()
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // 2. S4-H2: closeWebWidget() while server is already closing (isClosingServer === true, server.listening === false)
+    //    must wait for 'close' and must NOT call server.close() a second time.
+    vi.resetModules()
+    const port = await getFreePort()
+    const { applicationStore: store2 } = await import('./state')
+    const {
+      initWebWidget: init2,
+      closeWebWidget: close2,
+      getWebWidgetServer: getServer2
+    } = await import('./web-widget')
+    const srv2 = getServer2()
+
+    store2.setState((s) => ({
+      userSettings: { ...s.userSettings, enableWebWidget: true, webWidgetPort: port }
+    }))
+    init2()
+    await vi.waitFor(() => {
+      expect(srv2.listening).toBe(true)
+    })
+
+    const closeSpy = vi.spyOn(srv2, 'close')
+    let serverClosed = false
+    srv2.once('close', () => {
+      serverClosed = true
+    })
+
+    // Toggling enableWebWidget false calls terminateAllClientsAndClose() synchronously, setting server.listening=false & isClosingServer=true
+    store2.setState((s) => ({
+      userSettings: { ...s.userSettings, enableWebWidget: false }
+    }))
+    expect(srv2.listening).toBe(false)
+    expect(serverClosed).toBe(false)
+    expect(closeSpy).toHaveBeenCalledTimes(1)
+
+    // Calling closeWebWidget() before 'close' fires must wait for 'close' and NOT invoke server.close() again
+    await close2()
+    expect(serverClosed).toBe(true)
+    expect(closeSpy).toHaveBeenCalledTimes(1)
+    closeSpy.mockRestore()
+
+    // 3. S4-M5: closeWebWidget() while isStartingServer === true when listen() fails with EADDRINUSE
+    //    must resolve cleanly AND remove its temporary 'close' listener (no listener leak).
+    vi.resetModules()
+    const blockedPort = await getFreePort()
+    const blocker = http.createServer()
+    await new Promise<void>((resolve) => blocker.listen(blockedPort, '127.0.0.1', () => resolve()))
+    try {
+      const { applicationStore: store3 } = await import('./state')
+      const {
+        initWebWidget: init3,
+        closeWebWidget: close3,
+        getWebWidgetServer: getServer3
+      } = await import('./web-widget')
+      const srv3 = getServer3()
+      const baseCloseListeners = srv3.listenerCount('close')
+      const baseErrorListeners = srv3.listenerCount('error')
+
+      store3.setState((s) => ({
+        userSettings: { ...s.userSettings, enableWebWidget: true, webWidgetPort: blockedPort }
+      }))
+      init3()
+      // Immediately close while server.listen() is still in flight
+      await close3()
+
+      expect(srv3.listenerCount('close')).toBe(baseCloseListeners)
+      expect(srv3.listenerCount('error')).toBe(baseErrorListeners)
+    } finally {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()))
+    }
+  })
+
+  it('preserves accessToken and passive caches across enableWebWidget OFF->ON and skips demand/pinning while disabled', async () => {
+    const { applicationStore } = await import('./state')
+    const { getWebWidgetWss } = await import('./web-widget')
+    const {
+      extendedMetadataCache,
+      extendedMetadataFetcher,
+      EXT_AUDIO_ATTRIBUTES_V2,
+      EXT_VISUAL_IDENTITY_TRAIT
+    } = await import('./spotify/extended-metadata')
+
+    const wss = getWebWidgetWss()
+    const setDemandSpy = vi.spyOn(extendedMetadataFetcher, 'setDemand')
+    const onAuthReadySpy = vi.spyOn(extendedMetadataFetcher, 'onAuthReady')
+
+    const encodeVarint = (v: number): number[] => {
+      const out: number[] = []
+      let n = v >>> 0
+      while (n >= 0x80) {
+        out.push((n & 0x7f) | 0x80)
+        n >>>= 7
+      }
+      out.push(n)
+      return out
+    }
+    const concat = (...arrs: Uint8Array[]): Uint8Array => {
+      const total = arrs.reduce((sum, a) => sum + a.byteLength, 0)
+      const out = new Uint8Array(total)
+      let off = 0
+      for (const a of arrs) {
+        out.set(a, off)
+        off += a.byteLength
+      }
+      return out
+    }
+    const pbBytesField = (field: number, data: Uint8Array): Uint8Array =>
+      concat(
+        new Uint8Array([...encodeVarint((field << 3) | 2), ...encodeVarint(data.length)]),
+        data
+      )
+    const pbVarintField = (field: number, value: number): Uint8Array =>
+      new Uint8Array([...encodeVarint(field << 3), ...encodeVarint(value)])
+    const pbFloat64Field = (field: number, value: number): Uint8Array => {
+      const buf = new ArrayBuffer(8)
+      new DataView(buf).setFloat64(0, value, true)
+      return concat(new Uint8Array(encodeVarint((field << 3) | 1)), new Uint8Array(buf))
+    }
+    const makeAudioProtoResponse = (entityUri: string, bpm: number): Response => {
+      const header = concat(pbVarintField(1, 200), pbVarintField(4, 600))
+      const entityData = concat(
+        pbBytesField(1, header),
+        pbBytesField(2, new TextEncoder().encode(entityUri)),
+        pbBytesField(3, pbBytesField(2, pbFloat64Field(1, bpm)))
+      )
+      return new Response(
+        Buffer.from(
+          pbBytesField(
+            2,
+            concat(pbVarintField(2, EXT_AUDIO_ATTRIBUTES_V2), pbBytesField(3, entityData))
+          )
+        ),
+        { status: 200 }
+      )
+    }
+
+    const track1 = {
+      type: 'track' as const,
+      uri: 'spotify:track:toggle1',
+      name: 'Toggle Track 1',
+      durationMs: 180_000,
+      uid: 'uid-t1',
+      source: 'context' as const,
+      playbackId: 'pb-t1',
+      isLocal: false,
+      isExplicit: false,
+      canvas: null,
+      images: null,
+      album: { uri: 'spotify:album:tAlb1', name: 'Toggle Album 1', images: null },
+      artists: [{ uri: 'spotify:artist:tArt1', name: 'Toggle Artist 1' }]
+    }
+    const track2 = {
+      ...track1,
+      uri: 'spotify:track:toggle2',
+      name: 'Toggle Track 2',
+      uid: 'uid-t2',
+      playbackId: 'pb-t2'
+    }
+
+    // S4-M1: While enableWebWidget is false, state updates and WS connections must NOT call setDemand or pin URIs
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, enableWebWidget: false, allowExtraMetadata: false }
+    }))
+    setDemandSpy.mockClear()
+    const wsClient = new FakeClientSocket()
+    wss.clients.add(wsClient as unknown as WebSocket)
+    wss.emit(
+      'connection',
+      wsClient as unknown as WebSocket,
+      { url: '/?meta=colors,audio,lyrics' } as http.IncomingMessage
+    )
+    applicationStore.setState({
+      isLoggedIn: true,
+      isStateHealthy: true,
+      isPlaying: true,
+      current: track1
+    })
+    expect(setDemandSpy).not.toHaveBeenCalled()
+
+    // Seed passive colors + passive lyrics, token, and enableWebWidget + allowExtraMetadata
+    const passiveColors = {
+      accent: '#1db954',
+      minContrast: null,
+      highContrast: null,
+      higherContrast: null
+    }
+    extendedMetadataCache.setLightKind(
+      track1.uri,
+      EXT_VISUAL_IDENTITY_TRAIT,
+      {
+        square: null,
+        widescreen: null,
+        wideBanner: null,
+        curatedColors: passiveColors,
+        colors: passiveColors,
+        images: null
+      },
+      { etag: 'p-tog', cacheTtlInSeconds: 600, source: 'passive' }
+    )
+    extendedMetadataCache.setPassiveLyrics(track1.uri, {
+      syncType: 'line',
+      language: 'en',
+      isRtl: false,
+      provider: 'Musixmatch',
+      isCapped: false,
+      lines: [{ startTimeMs: 1000, words: 'Still here' }]
+    })
+
+    mockNetFetch.mockReset()
+    mockNetFetch.mockResolvedValueOnce(makeAudioProtoResponse(track1.uri, 124))
+    extendedMetadataFetcher.setAccessToken('preserve-me-token')
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+
+    await vi.waitFor(() => {
+      expect(extendedMetadataCache.getTrackAudio(track1.uri)?.bpm).toBeCloseTo(124)
+    })
+
+    // S2-H2 / S4-H3: Toggle enableWebWidget OFF -> preserves accessToken & passive caches, clears active entries & demand once
+    setDemandSpy.mockClear()
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, enableWebWidget: false }
+    }))
+
+    expect(extendedMetadataFetcher.hasAccessToken()).toBe(true)
+    expect(extendedMetadataCache.getTrackColors(track1.uri)?.accent).toBe('#1db954')
+    expect(extendedMetadataCache.getTrackLyrics(track1.uri)?.lines[0]?.words).toBe('Still here')
+    expect(extendedMetadataCache.getTrackAudio(track1.uri)).toBeUndefined()
+    expect(setDemandSpy).toHaveBeenCalledTimes(1)
+    expect(setDemandSpy.mock.calls[0][0].tracks).toEqual([])
+    expect(setDemandSpy.mock.calls[0][0].pinnedUris).toEqual([])
+
+    // Track/queue updates while disabled must short-circuit without calling setDemand again
+    setDemandSpy.mockClear()
+    applicationStore.setState({
+      current: track2,
+      queueNextTracks: [{ uri: 'spotify:track:0000000000000000000022' }]
+    })
+    expect(setDemandSpy).not.toHaveBeenCalled()
+
+    // Toggle enableWebWidget back ON -> recomputeMetaDemand() + onAuthReady() immediately recover active ?meta=
+    mockNetFetch.mockReset()
+    mockNetFetch.mockResolvedValueOnce(makeAudioProtoResponse(track2.uri, 132))
+    onAuthReadySpy.mockClear()
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, enableWebWidget: true }
+    }))
+    expect(onAuthReadySpy).toHaveBeenCalledTimes(1)
+    await vi.waitFor(() => {
+      expect(extendedMetadataCache.getTrackAudio(track2.uri)?.bpm).toBeCloseTo(132)
+    })
+
+    wsClient.emit('close')
+    wss.clients.clear()
+    extendedMetadataFetcher.resetSession({ wipeToken: true })
+  })
+
+  it('cleans up broken WS clients on synchronous send() failure, enforces payload-aware backpressure, guards prototype keys in projectWireMeta, and handles CORS OPTIONS preflight', async () => {
+    const { applicationStore } = await import('./state')
+    const {
+      getWebWidgetApp,
+      getWebWidgetWss,
+      projectWireMeta,
+      diffWireMeta,
+      parseStateQueryOptions
+    } = await import('./web-widget')
+    const { extendedMetadataCache, extendedMetadataFetcher, EXT_AUDIO_ATTRIBUTES_V2 } =
+      await import('./spotify/extended-metadata')
+
+    const app = getWebWidgetApp()
+    const wss = getWebWidgetWss()
+    const setDemandSpy = vi.spyOn(extendedMetadataFetcher, 'setDemand')
+
+    const track = {
+      type: 'track' as const,
+      uri: 'spotify:track:wsErr1',
+      name: 'WS Error Track',
+      durationMs: 180_000,
+      uid: 'uid-we1',
+      source: 'context' as const,
+      playbackId: 'pb-we1',
+      isLocal: false,
+      isExplicit: false,
+      canvas: null,
+      images: null,
+      album: { uri: 'spotify:album:weAlb', name: 'WE Album', images: null },
+      artists: [{ uri: 'spotify:artist:weArt', name: 'WE Artist' }]
+    }
+
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      isStateHealthy: true,
+      isPlaying: true,
+      positionMs: 100,
+      current: track,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+
+    // 1. S4-H4: Synchronous send() failures across all 3 paths terminate client and clear ?meta= demand
+    // Path A: wss.on('connection') initial send failure
+    const failOnConnect = new FakeClientSocket()
+    failOnConnect.send.mockImplementation(() => {
+      throw new Error('broken on connect')
+    })
+    setDemandSpy.mockClear()
+    wss.clients.add(failOnConnect as unknown as WebSocket)
+    wss.emit(
+      'connection',
+      failOnConnect as unknown as WebSocket,
+      { url: '/?meta=audio' } as http.IncomingMessage
+    )
+    expect(failOnConnect.terminated).toBe(true)
+    expect(setDemandSpy.mock.calls.at(-1)?.[0].tracks).toEqual([])
+    wss.clients.delete(failOnConnect as unknown as WebSocket)
+
+    // Path B: broadcastMetaUpdate() send failure
+    const failOnMeta = new FakeClientSocket()
+    wss.clients.add(failOnMeta as unknown as WebSocket)
+    wss.emit(
+      'connection',
+      failOnMeta as unknown as WebSocket,
+      { url: '/?meta=audio' } as http.IncomingMessage
+    )
+    expect(setDemandSpy.mock.calls.at(-1)?.[0].tracks.some((t) => t.fields.has('audio'))).toBe(true)
+
+    failOnMeta.send.mockImplementationOnce(() => {
+      throw new Error('broken on meta broadcast')
+    })
+    setDemandSpy.mockClear()
+    extendedMetadataCache.setLightKind(
+      track.uri,
+      EXT_AUDIO_ATTRIBUTES_V2,
+      { bpm: 125, key: 'A', mode: 'minor', keyLabel: 'A Minor', camelot: '8A', camelotColor: null },
+      { etag: 'a-we', cacheTtlInSeconds: 600, source: 'active' }
+    )
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(failOnMeta.terminated).toBe(true)
+    expect(setDemandSpy.mock.calls.at(-1)?.[0].tracks).toEqual([])
+    wss.clients.delete(failOnMeta as unknown as WebSocket)
+
+    // Path C: broadcastStateUpdate() send failure
+    const failOnState = new FakeClientSocket()
+    wss.clients.add(failOnState as unknown as WebSocket)
+    wss.emit(
+      'connection',
+      failOnState as unknown as WebSocket,
+      { url: '/?meta=audio' } as http.IncomingMessage
+    )
+    expect(setDemandSpy.mock.calls.at(-1)?.[0].tracks.some((t) => t.fields.has('audio'))).toBe(true)
+
+    failOnState.send.mockImplementationOnce(() => {
+      throw new Error('broken on state broadcast')
+    })
+    setDemandSpy.mockClear()
+    applicationStore.setState({ positionMs: 555 })
+    expect(failOnState.terminated).toBe(true)
+    expect(setDemandSpy.mock.calls.at(-1)?.[0].tracks).toEqual([])
+    wss.clients.delete(failOnState as unknown as WebSocket)
+
+    // 2. S4-M2: Payload-aware backpressure check (bufferedAmount just under 1 MiB, exceeded once payload size is added)
+    //    must terminate without calling send() and drop demand immediately (even without 'close' event).
+    const nearCapOnState = new FakeClientSocket()
+    nearCapOnState.bufferedAmount = 1_048_570 // 6 bytes below 1 MiB cap; patch payload is > 6 bytes
+    wss.clients.add(nearCapOnState as unknown as WebSocket)
+    wss.emit(
+      'connection',
+      nearCapOnState as unknown as WebSocket,
+      { url: '/?meta=audio' } as http.IncomingMessage
+    )
+    nearCapOnState.send.mockClear()
+    setDemandSpy.mockClear()
+    applicationStore.setState({ positionMs: 777 })
+    expect(nearCapOnState.send).not.toHaveBeenCalled()
+    expect(nearCapOnState.terminated).toBe(true)
+    expect(setDemandSpy.mock.calls.at(-1)?.[0].tracks).toEqual([])
+    wss.clients.delete(nearCapOnState as unknown as WebSocket)
+
+    const nearCapOnMeta = new FakeClientSocket()
+    nearCapOnMeta.bufferedAmount = 1_048_570
+    wss.clients.add(nearCapOnMeta as unknown as WebSocket)
+    wss.emit(
+      'connection',
+      nearCapOnMeta as unknown as WebSocket,
+      { url: '/?meta=audio' } as http.IncomingMessage
+    )
+    nearCapOnMeta.send.mockClear()
+    setDemandSpy.mockClear()
+    extendedMetadataCache.setLightKind(
+      track.uri,
+      EXT_AUDIO_ATTRIBUTES_V2,
+      { bpm: 129, key: 'C', mode: 'major', keyLabel: 'C Major', camelot: '8B', camelotColor: null },
+      { etag: 'a-we-2', cacheTtlInSeconds: 600, source: 'active' }
+    )
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(nearCapOnMeta.send).not.toHaveBeenCalled()
+    expect(nearCapOnMeta.terminated).toBe(true)
+    expect(setDemandSpy.mock.calls.at(-1)?.[0].tracks).toEqual([])
+    wss.clients.delete(nearCapOnMeta as unknown as WebSocket)
+
+    // 3. S2-H1: Prototype mutation guard in projectWireMeta (and diffWireMeta)
+    const opts = parseStateQueryOptions(new URLSearchParams('meta=audio,album,artist,context'))
+    for (const badKey of ['__proto__', 'constructor', 'prototype'] as const) {
+      extendedMetadataCache.setLightKind(
+        badKey,
+        EXT_AUDIO_ATTRIBUTES_V2,
+        { bpm: 99, key: null, mode: null, keyLabel: null, camelot: null, camelotColor: null },
+        { etag: 'bad', cacheTtlInSeconds: 600, source: 'active' }
+      )
+      const poisonedState = {
+        ...applicationStore.getState(),
+        schemaVersion: 3 as const,
+        context: { type: 'playlist' as const, uri: badKey, name: 'Bad', isAutoplay: false },
+        current: {
+          ...track,
+          uri: badKey,
+          album: { uri: badKey, name: 'Bad Alb', images: null },
+          artists: [{ uri: badKey, name: 'Bad Art' }]
+        },
+        queue: [],
+        previous: []
+      }
+      const projected = projectWireMeta(poisonedState, opts)
+      expect(projected).toBeDefined()
+      expect(Object.hasOwn(projected!.tracks, badKey)).toBe(false)
+      expect(Object.hasOwn(projected!.albums, badKey)).toBe(false)
+      expect(Object.hasOwn(projected!.artists, badKey)).toBe(false)
+      expect(Object.hasOwn(projected!.contexts, badKey)).toBe(false)
+      expect(({} as Record<string, unknown>).bpm).toBeUndefined()
+      expect(
+        diffWireMeta(
+          { tracks: {}, albums: {}, artists: {}, contexts: {} },
+          {
+            tracks: Object.defineProperty({}, badKey, {
+              value: {
+                audio: {
+                  bpm: 99,
+                  key: null,
+                  mode: null,
+                  keyLabel: null,
+                  camelot: null,
+                  camelotColor: null
+                }
+              },
+              enumerable: true
+            }),
+            albums: {},
+            artists: {},
+            contexts: {}
+          }
+        )
+      ).toBeNull()
+    }
+
+    // 4. S4-M4: CORS OPTIONS preflight requests to /health and /api/state
+    for (const endpoint of ['/health', '/api/state']) {
+      const allowedPreflight = await invokeExpress(
+        app,
+        endpoint,
+        {
+          host: '127.0.0.1:24872',
+          origin: 'http://localhost:3000',
+          'access-control-request-headers': 'content-type, x-custom'
+        },
+        'OPTIONS'
+      )
+      expect(allowedPreflight.status).toBe(204)
+      expect(allowedPreflight.headers['access-control-allow-origin']).toBe('http://localhost:3000')
+      expect(allowedPreflight.headers['access-control-allow-methods']).toBe('GET, OPTIONS')
+      expect(allowedPreflight.headers['access-control-allow-headers']).toBe(
+        'content-type, x-custom'
+      )
+      expect(String(allowedPreflight.headers['vary'])).toContain('Origin')
+
+      const filePreflight = await invokeExpress(
+        app,
+        endpoint,
+        {
+          host: '127.0.0.1:24872',
+          origin: 'null'
+        },
+        'OPTIONS'
+      )
+      expect(filePreflight.status).toBe(204)
+      expect(filePreflight.headers['access-control-allow-origin']).toBe('null')
+      expect(filePreflight.headers['access-control-allow-methods']).toBe('GET, OPTIONS')
+
+      const evilPreflight = await invokeExpress(
+        app,
+        endpoint,
+        {
+          host: '127.0.0.1:24872',
+          origin: 'https://evil.example',
+          'access-control-request-headers': 'authorization'
+        },
+        'OPTIONS'
+      )
+      expect(evilPreflight.status).toBe(204)
+      expect(evilPreflight.headers['access-control-allow-origin']).toBeUndefined()
+      expect(evilPreflight.headers['access-control-allow-headers']).toBeUndefined()
+      expect(evilPreflight.headers['vary']).toBe('Origin')
+
+      // L3.4: leading/embedded control chars (\x0b, \x00, \x7f) must not cause ERR_INVALID_CHAR 500
+      const leadingVtPreflight = await invokeExpress(
+        app,
+        endpoint,
+        {
+          host: '127.0.0.1:24872',
+          origin: ' http://localhost:5173 ',
+          'access-control-request-headers': '\x0bcontent-type'
+        },
+        'OPTIONS'
+      )
+      expect(leadingVtPreflight.status).toBe(204)
+      expect(leadingVtPreflight.headers['access-control-allow-origin']).toBe(
+        'http://localhost:5173'
+      )
+      expect(leadingVtPreflight.headers['access-control-allow-headers']).toBe('content-type')
+
+      const nullCharPreflight = await invokeExpress(
+        app,
+        endpoint,
+        {
+          host: '127.0.0.1:24872',
+          origin: 'http://localhost:5173',
+          'access-control-request-headers': 'content-type,\x00bad'
+        },
+        'OPTIONS'
+      )
+      expect(nullCharPreflight.status).toBe(204)
+      expect(nullCharPreflight.headers['access-control-allow-headers']).toBeUndefined()
+    }
+
+    wss.clients.clear()
+    extendedMetadataFetcher.resetSession({ wipeToken: true })
+  })
+
+  it('recovers cleanly to a new free port when webWidgetPort changes while an in-flight listen() on a busy port fails', async () => {
+    const busyPort = await getFreePort()
+    const freePort = await getFreePort()
+    const blocker = http.createServer()
+    await new Promise<void>((resolve) => blocker.listen(busyPort, '127.0.0.1', () => resolve()))
+
+    try {
+      const { applicationStore } = await import('./state')
+      const { initWebWidget, getWebWidgetServer } = await import('./web-widget')
+      const srv = getWebWidgetServer()
+
+      applicationStore.setState((s) => ({
+        userSettings: { ...s.userSettings, enableWebWidget: true, webWidgetPort: busyPort }
+      }))
+      initWebWidget()
+
+      // Change port to freePort while server.listen(busyPort) is still in flight
+      applicationStore.setState((s) => ({
+        userSettings: { ...s.userSettings, webWidgetPort: freePort }
+      }))
+
+      await vi.waitFor(() => {
+        expect(srv.listening).toBe(true)
+      })
+      expect(applicationStore.getState().webWidgetPortError).toBe(false)
+      expect((srv.address() as AddressInfo).port).toBe(freePort)
+    } finally {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()))
+    }
+  })
+
+  it('[S4-L2] rejects malformed ?meta= tokens with trailing colon segments', async () => {
+    const { parseStateQueryOptions } = await import('./web-widget')
+
+    expect(
+      parseStateQueryOptions(new URLSearchParams('meta=colors:current:extra,audio:')).meta
+    ).toBeNull()
+
+    expect(
+      parseStateQueryOptions(
+        new URLSearchParams('meta=colors:current:extra,beats:next,vocals:,artist')
+      ).meta
+    ).toEqual({
+      beats: 'next',
+      artist: 'current'
+    })
+  })
+
+  it('[S4-L4] builds dev renderer redirect URL using bound port and raw query parameters', async () => {
+    const { buildDevRendererRedirectUrl } = await import('./web-widget')
+
+    const redirected = buildDevRendererRedirectUrl(
+      'http://localhost:5173',
+      '/web-widget/',
+      '/web-widget/?theme=dark&tag=a&tag=b&__wsport=9999',
+      25123
+    )
+    const parsed = new URL(redirected)
+    expect(parsed.origin).toBe('http://localhost:5173')
+    expect(parsed.pathname).toBe('/web-widget/')
+    expect(parsed.searchParams.get('theme')).toBe('dark')
+    expect(parsed.searchParams.getAll('tag')).toEqual(['a', 'b'])
+    expect(parsed.searchParams.get('__wsport')).toBe('25123')
+  })
+
+  it('[L1] does not set stale webWidgetPortError when Local Server is disabled while listen() fails', async () => {
+    const busyPort = await getFreePort()
+    const blocker = http.createServer()
+    await new Promise<void>((resolve) => blocker.listen(busyPort, '127.0.0.1', () => resolve()))
+
+    try {
+      const { applicationStore } = await import('./state')
+      const { initWebWidget, getWebWidgetServer } = await import('./web-widget')
+      const srv = getWebWidgetServer()
+
+      let sawError = false
+      const onErr = () => {
+        sawError = true
+      }
+      srv.on('error', onErr)
+      try {
+        applicationStore.setState((s) => ({
+          userSettings: { ...s.userSettings, enableWebWidget: true, webWidgetPort: busyPort }
+        }))
+        initWebWidget()
+
+        // Disable Local Server while listen(busyPort) is still in flight
+        applicationStore.setState((s) => ({
+          userSettings: { ...s.userSettings, enableWebWidget: false }
+        }))
+
+        await vi.waitFor(() => {
+          expect(sawError).toBe(true)
+        })
+        expect(applicationStore.getState().webWidgetPortError).toBe(false)
+      } finally {
+        srv.off('error', onErr)
+      }
+    } finally {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()))
+    }
   })
 })

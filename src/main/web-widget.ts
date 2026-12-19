@@ -32,7 +32,7 @@ import {
   getRequestedTrackUris,
   handleSpotifyTrackDataV1
 } from './spotify/api-handlers'
-import { isSyntheticTrack } from './spotify/image-url'
+import { isSafeSpotifyKey, isSyntheticTrack } from './spotify/image-url'
 import {
   canonicalizeContextUriForFetch,
   extendedMetadataCache,
@@ -198,11 +198,15 @@ const parseMetaQuery = (
   for (const part of trimmed.split(',')) {
     const token = part.trim()
     if (!token) continue
-    const [rawField, rawScope] = token.split(':')
-    const scope: SpotilocalMetaScope = rawScope && isMetaScope(rawScope) ? rawScope : 'current'
-    if (rawScope && !isMetaScope(rawScope)) {
+    const parts = token.split(':')
+    if (parts.length > 2) {
       continue
     }
+    const [rawField, rawScope] = parts
+    if (rawScope !== undefined && !isMetaScope(rawScope)) {
+      continue
+    }
+    const scope: SpotilocalMetaScope = rawScope && isMetaScope(rawScope) ? rawScope : 'current'
     if (rawField === 'all' || rawField === 'true') {
       for (const field of ALL_META_FIELDS) {
         parsed[field] = maxMetaScope(parsed[field], scope)
@@ -818,6 +822,7 @@ export const projectWireMeta = (
 
   const nextTracks: Record<string, WireTrackMeta> = {}
   for (const [uri, fields] of fieldsByTrackUri) {
+    if (!isSafeSpotifyKey(uri)) continue
     const item = itemByUri.get(uri)
     if (!item) continue
     if (item.type === 'track' && item.isLocal) continue
@@ -956,6 +961,7 @@ export const projectWireMeta = (
 
   const nextAlbums: Record<string, SpotilocalAlbumMeta | null> = {}
   for (const albumUri of albumUris) {
+    if (!isSafeSpotifyKey(albumUri)) continue
     const val = extendedMetadataCache.getAlbumMeta(albumUri)
     if (val !== undefined) {
       nextAlbums[albumUri] = val
@@ -964,6 +970,7 @@ export const projectWireMeta = (
 
   const nextArtists: Record<string, SpotilocalArtistMeta | null> = {}
   for (const artistUri of artistUris) {
+    if (!isSafeSpotifyKey(artistUri)) continue
     const val = extendedMetadataCache.getArtistMeta(artistUri)
     if (val !== undefined) {
       nextArtists[artistUri] = val
@@ -971,7 +978,7 @@ export const projectWireMeta = (
   }
 
   const nextContexts: Record<string, SpotilocalContextMeta | null> = {}
-  if (metaOpts.context && state.context) {
+  if (metaOpts.context && state.context && isSafeSpotifyKey(state.context.uri)) {
     const spec = canonicalizeContextUriForFetch(state.context.uri, state.context.type)
     if (spec) {
       const val = extendedMetadataCache.getContextMeta(spec.fetchUri, spec.isPlaylist)
@@ -1018,12 +1025,14 @@ const diffBucket = <T>(
   let removed: string[] | undefined
 
   for (const key of Object.keys(prev)) {
+    if (!isSafeSpotifyKey(key)) continue
     if (!Object.hasOwn(next, key)) {
       if (!removed) removed = []
       removed.push(key)
     }
   }
   for (const [key, val] of Object.entries(next)) {
+    if (!isSafeSpotifyKey(key)) continue
     if (!Object.hasOwn(prev, key) || !Object.is(prev[key], val)) {
       if (!set) set = {}
       set[key] = val
@@ -1044,6 +1053,7 @@ export const diffWireMeta = (prev: WireMeta, next: WireMeta): WireMetaPatch | nu
     let tracksRemove: Record<string, true | Array<keyof SpotilocalTrackMeta>> | undefined
 
     for (const uri of Object.keys(prev.tracks)) {
+      if (!isSafeSpotifyKey(uri)) continue
       if (!Object.hasOwn(next.tracks, uri)) {
         if (!tracksRemove) tracksRemove = {}
         tracksRemove[uri] = true
@@ -1065,6 +1075,7 @@ export const diffWireMeta = (prev: WireMeta, next: WireMeta): WireMetaPatch | nu
     }
 
     for (const [uri, nextEntry] of Object.entries(next.tracks)) {
+      if (!isSafeSpotifyKey(uri)) continue
       const prevEntry = Object.hasOwn(prev.tracks, uri) ? prev.tracks[uri] : undefined
       if (prevEntry === nextEntry) continue
       let fieldPatch: Partial<WireTrackMeta> | undefined
@@ -1240,13 +1251,36 @@ const wss = new WebSocketServer({
   }
 })
 
+const CORS_HEADER_NAME_LIST_RE =
+  /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+(?:[\t ]*,[\t ]*[!#$%&'*+\-.^_`|~0-9A-Za-z]+)*$/
+
 const applyLocalCorsHeaders = (req: express.Request, res: express.Response) => {
   res.setHeader('Vary', 'Origin')
-  const origin = req.headers.origin
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : ''
   if (origin && isAllowedWebSocketOrigin(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin)
   }
 }
+
+app.options(['/health', '/api/state'], (req, res) => {
+  applyLocalCorsHeaders(req, res)
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS')
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : ''
+  const rawRequestedHeaders = req.headers['access-control-request-headers']
+  const trimmedHeaders = typeof rawRequestedHeaders === 'string' ? rawRequestedHeaders.trim() : ''
+  if (
+    origin &&
+    isAllowedWebSocketOrigin(origin) &&
+    trimmedHeaders &&
+    CORS_HEADER_NAME_LIST_RE.test(trimmedHeaders)
+  ) {
+    res.setHeader('Access-Control-Allow-Headers', trimmedHeaders)
+    res.setHeader('Vary', 'Origin, Access-Control-Request-Headers')
+  }
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('Cache-Control', 'no-store')
+  res.sendStatus(204)
+})
 
 app.get('/health', (req, res) => {
   applyLocalCorsHeaders(req, res)
@@ -1482,19 +1516,23 @@ app.use((req, res, next) => {
   next()
 })
 
-if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
+export const buildDevRendererRedirectUrl = (
+  rendererUrl: string,
+  reqPath: string,
+  rawUrl: string | undefined,
+  port: number
+): string => {
+  const params = parseUrlSearchParams(rawUrl)
+  params.set('__wsport', String(port))
+  return `${rendererUrl}${reqPath}?${params.toString()}`
+}
+
+const devRendererUrl = process.env['ELECTRON_RENDERER_URL']
+if (is.dev && devRendererUrl) {
   app.use((req, res) => {
-    const newQuery = {
-      ...req.query,
-      __wsport: String(applicationStore.getState().userSettings.webWidgetPort)
-    }
-    res.redirect(
-      307,
-      process.env['ELECTRON_RENDERER_URL'] +
-        req.path +
-        '?' +
-        new URLSearchParams(newQuery).toString()
-    )
+    const boundPort = (server.address() as AddressInfo | null)?.port
+    const port = boundPort || applicationStore.getState().userSettings.webWidgetPort
+    res.redirect(307, buildDevRendererRedirectUrl(devRendererUrl, req.path, req.url, port))
   })
 } else {
   app.use(express.static(join(__dirname, '../renderer')))
@@ -1502,15 +1540,35 @@ if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
 
 let isAllocatingPort = false
 let isStartingServer = false
+let activeListenPort: number | null = null
 let isClosingServer = false
 let unsubscribeWidgetSettings: (() => void) | null = null
 
 server.on('error', (err: NodeJS.ErrnoException) => {
+  const failedPort = activeListenPort
   isStartingServer = false
-  if (err.code === 'EADDRINUSE' || err.code === 'EACCES') {
+  activeListenPort = null
+  const latest = applicationStore.getState()
+  const portChangedWhileStarting =
+    failedPort !== null &&
+    latest.userSettings.enableWebWidget &&
+    latest.userSettings.webWidgetPort !== failedPort
+  logger.error('web-widget', 'HTTP/WS server error', err)
+  if (portChangedWhileStarting) {
+    if (latest.webWidgetPortError) {
+      applicationStore.setState({ webWidgetPortError: false })
+    } else if (isInitialized) {
+      void resolveCurrentState(latest)
+    }
+    return
+  }
+  if (
+    isInitialized &&
+    latest.userSettings.enableWebWidget &&
+    (err.code === 'EADDRINUSE' || err.code === 'EACCES')
+  ) {
     applicationStore.setState({ webWidgetPortError: true })
   }
-  logger.error('web-widget', 'HTTP/WS server error', err)
 })
 
 wss.on('error', (err) => {
@@ -1580,9 +1638,27 @@ const hasDirectLiveTrackArtwork = (appState: ApplicationState, uri: string): boo
   )
 }
 
+const EMPTY_DEMAND: MetadataDemand = {
+  tracks: [],
+  albums: [],
+  artists: [],
+  context: null,
+  pinnedUris: [],
+  priorityTrackV4Uris: [],
+  queuePreresolveUris: []
+}
+let hasNonEmptyDemand = false
+
 const recomputeMetaDemand = () => {
   const state = lastHealthyState
   const appState = applicationStore.getState()
+  if (!appState.userSettings.enableWebWidget) {
+    if (hasNonEmptyDemand) {
+      hasNonEmptyDemand = false
+      extendedMetadataFetcher.setDemand(EMPTY_DEMAND)
+    }
+    return
+  }
   const trackTargets = new Map<
     string,
     {
@@ -1918,12 +1994,21 @@ const recomputeMetaDemand = () => {
     priorityTrackV4Uris,
     queuePreresolveUris
   }
+  hasNonEmptyDemand =
+    demand.tracks.length > 0 ||
+    demand.albums.length > 0 ||
+    demand.artists.length > 0 ||
+    demand.context !== null ||
+    demand.pinnedUris.length > 0 ||
+    (demand.priorityTrackV4Uris?.length ?? 0) > 0 ||
+    (demand.queuePreresolveUris?.length ?? 0) > 0
   extendedMetadataFetcher.setDemand(demand)
 }
 
 const terminateAllClientsAndClose = () => {
   for (const client of wss.clients) {
     initializedClients.delete(client)
+    clientSubscriptions.delete(client)
     client.terminate()
   }
   recomputeMetaDemand()
@@ -1931,8 +2016,48 @@ const terminateAllClientsAndClose = () => {
   server.closeAllConnections()
 }
 
+let heartbeatInterval: ReturnType<typeof setInterval> | null = null
+
+const startHeartbeatInterval = () => {
+  if (heartbeatInterval !== null) {
+    return
+  }
+  heartbeatInterval = setInterval(() => {
+    let terminatedAny = false
+    for (const client of wss.clients) {
+      if (aliveSockets.get(client) === false) {
+        initializedClients.delete(client)
+        clientSubscriptions.delete(client)
+        client.terminate()
+        terminatedAny = true
+        continue
+      }
+      aliveSockets.set(client, false)
+      if (client.readyState === WebSocket.OPEN) {
+        try {
+          client.ping()
+        } catch {
+          // Socket may already be closing; heartbeat terminates dead clients next tick.
+        }
+      }
+    }
+    if (terminatedAny) {
+      recomputeMetaDemand()
+    }
+  }, WS_PING_INTERVAL_MS)
+  heartbeatInterval.unref?.()
+}
+
+const stopHeartbeatInterval = () => {
+  if (heartbeatInterval !== null) {
+    clearInterval(heartbeatInterval)
+    heartbeatInterval = null
+  }
+}
+
 server.on('listening', () => {
   isStartingServer = false
+  activeListenPort = null
   logger.info('web-widget', 'Listening', server.address())
   applicationStore.setState({ webWidgetPortError: false })
   if (!isInitialized) {
@@ -1942,42 +2067,21 @@ server.on('listening', () => {
     }
     return
   }
+  startHeartbeatInterval()
   // Reconcile if Local Server was disabled or port changed while listen() was in flight.
   void resolveCurrentState(applicationStore.getState())
 })
 
 server.on('close', () => {
   isStartingServer = false
+  activeListenPort = null
   isClosingServer = false
+  stopHeartbeatInterval()
   logger.info('web-widget', 'Closed')
   if (isInitialized) {
     void resolveCurrentState(applicationStore.getState())
   }
 })
-
-const heartbeatInterval = setInterval(() => {
-  let terminatedAny = false
-  for (const client of wss.clients) {
-    if (aliveSockets.get(client) === false) {
-      initializedClients.delete(client)
-      client.terminate()
-      terminatedAny = true
-      continue
-    }
-    aliveSockets.set(client, false)
-    if (client.readyState === WebSocket.OPEN) {
-      try {
-        client.ping()
-      } catch {
-        // Socket may already be closing; heartbeat terminates dead clients next tick.
-      }
-    }
-  }
-  if (terminatedAny) {
-    recomputeMetaDemand()
-  }
-}, WS_PING_INTERVAL_MS)
-heartbeatInterval.unref?.()
 
 wss.on('connection', (ws, req) => {
   aliveSockets.set(ws, true)
@@ -1995,6 +2099,7 @@ wss.on('connection', (ws, req) => {
   })
   ws.on('close', () => {
     initializedClients.delete(ws)
+    clientSubscriptions.delete(ws)
     recomputeMetaDemand()
   })
 
@@ -2016,6 +2121,8 @@ wss.on('connection', (ws, req) => {
       initializedClients.add(ws)
     } catch (error) {
       initializedClients.delete(ws)
+      clientSubscriptions.delete(ws)
+      ws.terminate()
       logger.warn('web-widget', 'Failed initial WS state send', error)
     }
   }
@@ -2046,9 +2153,11 @@ const broadcastMetaUpdate = () => {
     if (!subscription || !subscription.options.meta) {
       continue
     }
-    if (client.bufferedAmount > getMaxBufferedBytes(subscription)) {
+    const maxBufferedBytes = getMaxBufferedBytes(subscription)
+    if (client.bufferedAmount > maxBufferedBytes) {
       logger.warn('web-widget', 'Terminating slow WebSocket consumer exceeding backpressure limit')
       initializedClients.delete(client)
+      clientSubscriptions.delete(client)
       client.terminate()
       terminatedAny = true
       continue
@@ -2082,14 +2191,15 @@ const broadcastMetaUpdate = () => {
     }
 
     try {
+      let payload: string | null = null
       if (subscription.disablePatches || !prevMeta) {
         if (prevMeta && !diffWireMeta(prevMeta, nextMeta)) {
           subscription.lastMetaSnapshot = nextMeta
           continue
         }
         const fullKey = subscription.options.projectionKey
-        let payload = fullPayloadByKey.get(fullKey)
-        if (payload === undefined) {
+        payload = fullPayloadByKey.get(fullKey) ?? null
+        if (payload === null) {
           const projected = projectUserState(
             lastHealthyState,
             subscription.options,
@@ -2101,33 +2211,47 @@ const broadcastMetaUpdate = () => {
           })
           fullPayloadByKey.set(fullKey, payload)
         }
-        client.send(payload)
       } else {
         let byPrev = patchPayloadByKeyAndPrev.get(mKey)
         if (!byPrev) {
           byPrev = new WeakMap()
           patchPayloadByKeyAndPrev.set(mKey, byPrev)
         }
-        let payload = byPrev.get(prevMeta)
-        if (payload === undefined) {
+        let cachedPayload = byPrev.get(prevMeta)
+        if (cachedPayload === undefined) {
           const metaPatch = diffWireMeta(prevMeta, nextMeta)
-          payload = metaPatch
+          cachedPayload = metaPatch
             ? JSON.stringify({
                 command: 'patch',
                 value: { metaPatch }
               })
             : null
-          byPrev.set(prevMeta, payload)
+          byPrev.set(prevMeta, cachedPayload)
         }
-        if (payload === null) {
+        if (cachedPayload === null) {
           subscription.lastMetaSnapshot = nextMeta
           continue
         }
-        client.send(payload)
+        payload = cachedPayload
       }
+      if (client.bufferedAmount + Buffer.byteLength(payload) > maxBufferedBytes) {
+        logger.warn(
+          'web-widget',
+          'Terminating slow WebSocket consumer exceeding backpressure limit'
+        )
+        initializedClients.delete(client)
+        clientSubscriptions.delete(client)
+        client.terminate()
+        terminatedAny = true
+        continue
+      }
+      client.send(payload)
       subscription.lastMetaSnapshot = nextMeta
     } catch (error) {
       initializedClients.delete(client)
+      clientSubscriptions.delete(client)
+      client.terminate()
+      terminatedAny = true
       logger.warn('web-widget', 'Failed WS meta broadcast', error)
     }
   }
@@ -2271,9 +2395,11 @@ const broadcastStateUpdate = (nextState: UserExposedState) => {
       disablePatches: false,
       options: DEFAULT_SUBSCRIPTION_OPTIONS
     }
-    if (client.bufferedAmount > getMaxBufferedBytes(subscription)) {
+    const maxBufferedBytes = getMaxBufferedBytes(subscription)
+    if (client.bufferedAmount > maxBufferedBytes) {
       logger.warn('web-widget', 'Terminating slow WebSocket consumer exceeding backpressure limit')
       initializedClients.delete(client)
+      clientSubscriptions.delete(client)
       client.terminate()
       terminatedAny = true
       continue
@@ -2301,20 +2427,22 @@ const broadcastStateUpdate = (nextState: UserExposedState) => {
       initializedClients.has(client) && Boolean(subscription.lastProjected)
 
     try {
+      let payload: string | null = null
+      let markInitialized = false
       if (!isInitializedClient || subscription.disablePatches) {
-        let payload = fullPayloadByKey.get(pKey)
-        if (payload === undefined) {
+        let cachedFull = fullPayloadByKey.get(pKey)
+        if (cachedFull === undefined) {
           const value: WireStateWithMeta = nextMeta
             ? { ...nextProjected, meta: nextMeta }
             : nextProjected
-          payload = JSON.stringify({
+          cachedFull = JSON.stringify({
             command: 'state',
             value
           })
-          fullPayloadByKey.set(pKey, payload)
+          fullPayloadByKey.set(pKey, cachedFull)
         }
-        client.send(payload)
-        initializedClients.add(client)
+        payload = cachedFull
+        markInitialized = true
       } else {
         const prevProjected = subscription.lastProjected!
         const prevMeta = subscription.lastMetaSnapshot
@@ -2329,12 +2457,12 @@ const broadcastStateUpdate = (nextState: UserExposedState) => {
           byProj.set(prevProjected, byMeta)
         }
 
-        let payload = byMeta.get(prevMeta)
-        if (payload === undefined) {
+        let cachedPatch = byMeta.get(prevMeta)
+        if (cachedPatch === undefined) {
           const statePatch = diffUserState(prevProjected, nextProjected)
           const metaPatch = prevMeta && nextMeta ? diffWireMeta(prevMeta, nextMeta) : null
           if (!statePatch && !metaPatch && !(nextMeta && !prevMeta)) {
-            payload = null
+            cachedPatch = null
           } else {
             const combined: Record<string, unknown> = statePatch ? { ...statePatch } : {}
             if (nextMeta && !prevMeta) {
@@ -2342,25 +2470,43 @@ const broadcastStateUpdate = (nextState: UserExposedState) => {
             } else if (metaPatch) {
               combined.metaPatch = metaPatch
             }
-            payload = JSON.stringify({
+            cachedPatch = JSON.stringify({
               command: 'patch',
               value: combined
             })
           }
-          byMeta.set(prevMeta, payload)
+          byMeta.set(prevMeta, cachedPatch)
         }
 
-        if (payload === null) {
+        if (cachedPatch === null) {
           subscription.lastProjected = nextProjected
           subscription.lastMetaSnapshot = nextMeta
           continue
         }
-        client.send(payload)
+        payload = cachedPatch
+      }
+      if (client.bufferedAmount + Buffer.byteLength(payload) > maxBufferedBytes) {
+        logger.warn(
+          'web-widget',
+          'Terminating slow WebSocket consumer exceeding backpressure limit'
+        )
+        initializedClients.delete(client)
+        clientSubscriptions.delete(client)
+        client.terminate()
+        terminatedAny = true
+        continue
+      }
+      client.send(payload)
+      if (markInitialized) {
+        initializedClients.add(client)
       }
       subscription.lastProjected = nextProjected
       subscription.lastMetaSnapshot = nextMeta
     } catch (error) {
       initializedClients.delete(client)
+      clientSubscriptions.delete(client)
+      client.terminate()
+      terminatedAny = true
       logger.warn('web-widget', 'Failed WS broadcast', error)
     }
   }
@@ -2398,9 +2544,11 @@ applicationStore.subscribe(
   (enableWebWidget) => {
     if (!enableWebWidget) {
       pendingTrackV4Rehydrations.clear()
-      extendedMetadataFetcher.resetSession({ wipeToken: true })
+      extendedMetadataFetcher.onAllowExtraMetadataChanged(false)
+      recomputeMetaDemand()
     } else {
       recomputeMetaDemand()
+      extendedMetadataFetcher.onAuthReady()
     }
   }
 )
@@ -2435,6 +2583,7 @@ applicationStore.subscribe(
       extendedMetadataFetcher.onAuthReady()
     } else if (isLoggedIn === false) {
       pendingTrackV4Rehydrations.clear()
+      hasNonEmptyDemand = false
       extendedMetadataFetcher.resetSession({ wipeToken: true })
     }
   }
@@ -2500,7 +2649,7 @@ const resolveCurrentState = async (
       }
     } catch (error) {
       isAllocatingPort = false
-      if (!isInitialized) {
+      if (!isInitialized || !applicationStore.getState().userSettings.enableWebWidget) {
         return
       }
       logger.error('web-widget', 'Failed to allocate web widget port', error)
@@ -2516,10 +2665,12 @@ const resolveCurrentState = async (
 
   if (!applicationStore.getState().webWidgetPortError) {
     isStartingServer = true
+    activeListenPort = webWidgetPort
     try {
       server.listen(webWidgetPort, BIND_HOST)
     } catch (error) {
       isStartingServer = false
+      activeListenPort = null
       logger.error('web-widget', `Failed to listen on port ${webWidgetPort}`, error)
       applicationStore.setState({ webWidgetPortError: true })
     }
@@ -2565,20 +2716,51 @@ export const closeWebWidget = (): Promise<void> => {
     unsubscribeWidgetSettings()
     unsubscribeWidgetSettings = null
   }
-  clearInterval(heartbeatInterval)
+  stopHeartbeatInterval()
+  if (isClosingServer || isStartingServer) {
+    const listenForError = isStartingServer
+    return new Promise((resolve) => {
+      let settled = false
+      const cleanup = () => {
+        server.off('close', onDone)
+        if (listenForError) {
+          server.off('error', onDone)
+        }
+      }
+      const onDone = () => {
+        if (settled) {
+          return
+        }
+        settled = true
+        cleanup()
+        resolve()
+      }
+      server.once('close', onDone)
+      if (listenForError) {
+        server.once('error', onDone)
+      }
+    })
+  }
   if (!server.listening) {
-    if (isStartingServer) {
-      return new Promise((resolve) => {
-        const done = () => resolve()
-        server.once('close', done)
-        server.once('error', done)
-      })
-    }
     return Promise.resolve()
   }
   return new Promise((resolve) => {
     isClosingServer = true
-    server.once('close', () => resolve())
+    let settled = false
+    const cleanup = () => {
+      server.off('close', onDone)
+      server.off('error', onDone)
+    }
+    const onDone = () => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup()
+      resolve()
+    }
+    server.once('close', onDone)
+    server.once('error', onDone)
     terminateAllClientsAndClose()
   })
 }

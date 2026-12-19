@@ -72,12 +72,22 @@ const isSpotilocalImages = (value: unknown): value is SpotilocalImages => {
 }
 
 const formatArtists = (
-  artists: readonly (
-    Pick<SpotilocalArtist | SpotilocalAuthor, 'name'> | string | null | undefined
-  )[]
+  artists:
+    | readonly (Pick<SpotilocalArtist | SpotilocalAuthor, 'name'> | string | null | undefined)[]
+    | null
+    | undefined
 ): string => {
+  if (!Array.isArray(artists)) {
+    return ''
+  }
   return artists
-    .map((artist) => (typeof artist === 'string' ? artist : artist?.name))
+    .map((artist) =>
+      typeof artist === 'string'
+        ? artist
+        : isRecord(artist) && typeof artist.name === 'string'
+          ? artist.name
+          : ''
+    )
     .filter((name): name is string => Boolean(name))
     .join(', ')
 }
@@ -553,22 +563,25 @@ export interface SpotilocalPlaybackFrameOptions {
 
 const normalizeDeckTiming = (
   state: Pick<SpotilocalState, 'isPlaying' | 'lastUpdatedAt'>,
-  timing: { positionMs: number; durationMs: number; playbackSpeed: number },
+  timing: unknown,
   now: number
 ): { positionMs: number; durationMs: number; progress: number; playbackSpeed: number } => {
-  const durationMs =
-    Number.isFinite(timing.durationMs) && timing.durationMs > 0 ? timing.durationMs : 0
+  const record = isRecord(timing) ? timing : null
+  const rawDuration = record && typeof record.durationMs === 'number' ? record.durationMs : 0
+  const durationMs = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 0
   const rawSpeed =
-    typeof timing.playbackSpeed === 'number' &&
-    Number.isFinite(timing.playbackSpeed) &&
-    timing.playbackSpeed >= 0
-      ? timing.playbackSpeed
+    record &&
+    typeof record.playbackSpeed === 'number' &&
+    Number.isFinite(record.playbackSpeed) &&
+    record.playbackSpeed >= 0
+      ? record.playbackSpeed
       : 1
   const playbackSpeed = state.isPlaying ? rawSpeed : 0
+  const rawPosition = record && typeof record.positionMs === 'number' ? record.positionMs : 0
   const positionMs = getPositionMs(
     {
       isPlaying: state.isPlaying,
-      positionMs: timing.positionMs,
+      positionMs: rawPosition,
       durationMs,
       playbackSpeed,
       lastUpdatedAt: state.lastUpdatedAt
@@ -611,7 +624,7 @@ export function getPlaybackFrame(
       ? Math.min(1, Math.max(0, rawSwitchAt))
       : 0
 
-  let item = state.current
+  let item = state.current ?? null
   let positionMs = getPositionMs(state, now)
   let durationMs = Number.isFinite(state.durationMs) && state.durationMs > 0 ? state.durationMs : 0
   let progress = durationMs > 0 ? Math.min(1, Math.max(0, positionMs / durationMs)) : 0
@@ -628,6 +641,8 @@ export function getPlaybackFrame(
   if (
     active &&
     active.status === 'active' &&
+    isRecord(active.from) &&
+    isRecord(active.to) &&
     Number.isFinite(active.durationMs) &&
     active.durationMs > 0
   ) {
@@ -957,12 +972,12 @@ export const getArtworkUrl = (
 export const getDisplaySubtitle = (
   item: SpotilocalCurrent | SpotilocalPlayableItem | null | undefined
 ): string => {
-  if (!item) {
+  if (!item || !isRecord(item)) {
     return ''
   }
   switch (item.type) {
     case 'track':
-      return formatArtists(item.artists)
+      return formatArtists(item.artists ?? [])
     case 'episode':
       return item.show?.name || item.show?.publisher || ''
     case 'chapter':
@@ -970,6 +985,8 @@ export const getDisplaySubtitle = (
     case 'unknown':
       return item.subtitle ?? ''
     case 'ad':
+      return ''
+    default:
       return ''
   }
 }
@@ -1297,28 +1314,32 @@ export const getCanvasUrl = (
     }
     if (state.transition) {
       if (
-        state.transition.from.type === 'track' &&
+        state.transition.from?.type === 'track' &&
         state.transition.from.uri === item &&
         state.transition.from.canvas
       ) {
         return state.transition.from.canvas
       }
       if (
-        state.transition.to.type === 'track' &&
+        state.transition.to?.type === 'track' &&
         state.transition.to.uri === item &&
         state.transition.to.canvas
       ) {
         return state.transition.to.canvas
       }
     }
-    for (const qItem of state.queue) {
-      if (qItem.type === 'track' && qItem.uri === item && qItem.canvas) {
-        return qItem.canvas
+    if (Array.isArray(state.queue)) {
+      for (const qItem of state.queue) {
+        if (qItem?.type === 'track' && qItem.uri === item && qItem.canvas) {
+          return qItem.canvas
+        }
       }
     }
-    for (const pItem of state.previous) {
-      if (pItem.type === 'track' && pItem.uri === item && pItem.canvas) {
-        return pItem.canvas
+    if (Array.isArray(state.previous)) {
+      for (const pItem of state.previous) {
+        if (pItem?.type === 'track' && pItem.uri === item && pItem.canvas) {
+          return pItem.canvas
+        }
       }
     }
   }
@@ -1822,6 +1843,7 @@ export const getLyricLineAt = (
     !lyrics ||
     lyrics.syncType !== 'line' ||
     lyrics.isCapped ||
+    !Array.isArray(lyrics.lines) ||
     lyrics.lines.length === 0 ||
     !Number.isFinite(positionMs)
   ) {
@@ -1830,8 +1852,10 @@ export const getLyricLineAt = (
 
   let matchedIndex = -1
   for (let i = 0; i < lyrics.lines.length; i++) {
-    const start = lyrics.lines[i].startTimeMs
-    if (start !== null && Number.isFinite(start)) {
+    const entry = lyrics.lines[i]
+    if (!isRecord(entry)) continue
+    const start = entry.startTimeMs
+    if (typeof start === 'number' && Number.isFinite(start)) {
       if (start <= positionMs) {
         matchedIndex = i
       } else {
@@ -1845,12 +1869,15 @@ export const getLyricLineAt = (
   }
 
   const line = lyrics.lines[matchedIndex]
-  const nextLine = matchedIndex + 1 < lyrics.lines.length ? lyrics.lines[matchedIndex + 1] : null
+  const rawNext = matchedIndex + 1 < lyrics.lines.length ? lyrics.lines[matchedIndex + 1] : null
+  const nextLine = isRecord(rawNext) ? rawNext : null
   let progress: number | null = null
   if (
-    line.startTimeMs !== null &&
+    typeof line.startTimeMs === 'number' &&
+    Number.isFinite(line.startTimeMs) &&
     nextLine &&
-    nextLine.startTimeMs !== null &&
+    typeof nextLine.startTimeMs === 'number' &&
+    Number.isFinite(nextLine.startTimeMs) &&
     nextLine.startTimeMs > line.startTimeMs
   ) {
     progress = Math.min(
@@ -1914,6 +1941,17 @@ export const parseSpotilocalMessage = (raw: string | unknown): ParseSpotilocalMe
         ok: false,
         reason: 'incompatible_version',
         message: `Spotilocal ${detected} detected; expected schemaVersion ${SPOTILOCAL_SCHEMA_VERSION}. Please update Spotilocal.`
+      }
+    }
+    if (
+      typeof value.isPlaying !== 'boolean' ||
+      !Array.isArray(value.queue) ||
+      !Array.isArray(value.previous)
+    ) {
+      return {
+        ok: false,
+        reason: 'invalid_message',
+        message: 'State message is missing required SpotilocalState fields'
       }
     }
     const decodedValue =
