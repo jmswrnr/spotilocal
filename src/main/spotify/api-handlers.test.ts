@@ -884,4 +884,316 @@ describe('player_state source ordering and proto3 edge cases', () => {
       expect(applicationStore.getState().trackMap[reqB]?.linkedFromUri).toBe(reqB)
     }
   )
+
+  spotiTest(
+    '[S2-H1] sanitizes player_state track.metadata, context_uri, context_metadata, and next_tracks against TypeError and __proto__ mutation',
+    async () => {
+      await import('./index')
+      const { handleSpotifyPlayerState } = await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      const maliciousTrackMeta = JSON.parse(
+        '{"__proto__":{"polluted":true},"constructor":"bad","prototype":"bad","title":"Safe Title","artist_names":123,"artist_name":{"nested":true},"media_type":42,"content_type":["chapter"]}'
+      )
+      const maliciousContextMeta = JSON.parse(
+        '{"__proto__":{"ctxPolluted":true},"context_description":"Safe Context","autoplay.is_autoplay":true}'
+      )
+      const maliciousQueueMeta = JSON.parse(
+        '{"__proto__":{"qPolluted":true},"title":"Safe Queue Track","artist_names":999,"content_type":{"bad":1}}'
+      )
+
+      // 1. Unsafe context_uri ('__proto__', 'constructor', 'prototype') is rejected
+      for (const badContextUri of ['__proto__', 'constructor', 'prototype']) {
+        expect(() =>
+          handleSpotifyPlayerState({
+            timestamp: '1000',
+            is_paused: false,
+            position_as_of_timestamp: '0',
+            duration: '120000',
+            playback_id: `pb-bad-ctx-${badContextUri}`,
+            context_uri: badContextUri,
+            context_metadata: maliciousContextMeta,
+            track: {
+              uri: 'spotify:track:safe-1',
+              metadata: maliciousTrackMeta
+            },
+            next_tracks: [
+              null,
+              42,
+              { uri: '__proto__', metadata: { title: 'Poison' } },
+              { uri: 'constructor', metadata: { title: 'Poison 2' } },
+              { uri: 12345, metadata: { title: 'Bad Type URI' } },
+              {
+                uri: 'spotify:track:safe-q1',
+                uid: 99,
+                provider: { bad: true },
+                removed: [123, 'reason'],
+                metadata: maliciousQueueMeta
+              },
+              {
+                uri: 'spotify:track:safe-q2',
+                uid: 'uid-q2',
+                provider: 'queue',
+                metadata: maliciousQueueMeta
+              }
+            ]
+          })
+        ).not.toThrow()
+
+        expect(applicationStore.getState().context).toBeNull()
+      }
+
+      // 2. Verify zero prototype pollution on Object.prototype or stored records
+      expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+      expect(({} as Record<string, unknown>).ctxPolluted).toBeUndefined()
+      expect(({} as Record<string, unknown>).qPolluted).toBeUndefined()
+
+      const state = applicationStore.getState()
+      expect(state.currentTrackMetadata).toEqual({ title: 'Safe Title' })
+      expect(Object.hasOwn(state.currentTrackMetadata!, '__proto__')).toBe(false)
+      expect(Object.hasOwn(state.currentTrackMetadata!, 'constructor')).toBe(false)
+      expect(Object.hasOwn(state.currentTrackMetadata!, 'prototype')).toBe(false)
+
+      // 3. next_tracks only retains safe entries with sanitized string fields/metadata
+      expect(state.queueNextTracks).toEqual([
+        {
+          uri: 'spotify:track:safe-q1',
+          removed: ['reason'],
+          metadata: { title: 'Safe Queue Track' }
+        },
+        {
+          uri: 'spotify:track:safe-q2',
+          uid: 'uid-q2',
+          provider: 'queue',
+          metadata: { title: 'Safe Queue Track' }
+        }
+      ])
+
+      // 4. Resolved current and queue omit non-string artist/media fields without crashing
+      expect(state.current).toMatchObject({
+        type: 'track',
+        uri: 'spotify:track:safe-1',
+        name: 'Safe Title',
+        artists: []
+      })
+      // safe-q1 has removed: ['reason'] so it is skipped as non-audible; safe-q2 resolves cleanly
+      expect(state.queue).toHaveLength(1)
+      expect(state.queue[0]).toMatchObject({
+        type: 'track',
+        uri: 'spotify:track:safe-q2',
+        name: 'Safe Queue Track',
+        artists: []
+      })
+
+      // 5. Valid context_uri still parses sanitized context_metadata safely
+      handleSpotifyPlayerState({
+        timestamp: '2000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '120000',
+        playback_id: 'pb-good-ctx',
+        context_uri: 'spotify:playlist:safe123',
+        context_metadata: maliciousContextMeta,
+        track: { uri: 'spotify:track:safe-1', metadata: { title: 'Safe Title' } }
+      })
+      expect(applicationStore.getState().context).toEqual({
+        type: 'playlist',
+        uri: 'spotify:playlist:safe123',
+        name: 'Safe Context',
+        isAutoplay: false
+      })
+    }
+  )
+
+  spotiTest(
+    '[S2-M2] bounds imageUriUrlMap, canvasMap, and trackDurationMap by active playback only (not 50k playbackHistory) and avoids repeated O(N) prune scans',
+    async () => {
+      await import('./index')
+      const {
+        getTrackDurationMs,
+        handleSpotifyCanvasData,
+        handleSpotifyPlayerState,
+        handleSpotifyTrackDataV1,
+        recordTrackDuration
+      } = await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      const HISTORY_COUNT = 5_000
+      const historyEntries = Array.from({ length: HISTORY_COUNT }, (_, i) => ({
+        trackUri: `spotify:track:hist-${i}`,
+        timestamp: 1_000 + i
+      }))
+
+      applicationStore.setState({
+        currentTrackUri: 'spotify:track:active-now',
+        playbackHistory: historyEntries,
+        queueNextTracks: [{ uri: 'spotify:track:active-queue', metadata: {} }]
+      })
+
+      // Seed active tracks + 4,500 history tracks with tracks, albums, artists, images, canvases, and durations
+      const activeTracks = [
+        {
+          uri: 'spotify:track:active-now',
+          name: 'Active Now',
+          duration_ms: 210_000,
+          album: {
+            uri: 'spotify:album:active-now',
+            name: 'Active Album',
+            images: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/activenow' }]
+          },
+          artists: [{ uri: 'spotify:artist:active-now', name: 'Active Artist' }]
+        },
+        {
+          uri: 'spotify:track:active-queue',
+          name: 'Active Queue',
+          duration_ms: 220_000,
+          album: {
+            uri: 'spotify:album:active-queue',
+            name: 'Queue Album',
+            images: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/activequeue' }]
+          },
+          artists: [{ uri: 'spotify:artist:active-queue', name: 'Queue Artist' }]
+        }
+      ]
+      const historyTracks = Array.from({ length: HISTORY_COUNT }, (_, i) => ({
+        uri: `spotify:track:hist-${i}`,
+        name: `Hist ${i}`,
+        duration_ms: 180_000 + i,
+        album: {
+          uri: `spotify:album:hist-${i}`,
+          name: `Hist Album ${i}`,
+          images: [{ width: 300, height: 300, url: `https://i.scdn.co/image/hist${i}` }]
+        },
+        artists: [{ uri: `spotify:artist:hist-${i}`, name: `Hist Artist ${i}` }]
+      }))
+
+      // Insert in two batches so imageUriUrlMap crosses 2,250 and triggers pruning
+      handleSpotifyTrackDataV1([...activeTracks, ...historyTracks.slice(0, 2_500)])
+      handleSpotifyTrackDataV1(historyTracks.slice(2_500))
+
+      // Populate canvases for active + 1,500 history tracks (crosses MAX_CANVAS_CACHE + 250 = 1,250)
+      handleSpotifyCanvasData({
+        uri: 'spotify:track:active-now',
+        canvas: {
+          fileId: 'f-active',
+          type: 'VIDEO_LOOPING',
+          uri: 'spotify:canvas:active',
+          url: 'https://canvaz.scdn.co/active.mp4'
+        }
+      })
+      for (let i = 0; i < 1_500; i++) {
+        handleSpotifyCanvasData({
+          uri: `spotify:track:hist-${i}`,
+          canvas: {
+            fileId: `f-${i}`,
+            type: 'VIDEO_LOOPING',
+            uri: `spotify:canvas:${i}`,
+            url: `https://canvaz.scdn.co/h${i}.mp4`
+          }
+        })
+      }
+
+      // Also push extra unpinned durations past MAX_DURATION_CACHE (4,000) + 250
+      for (let i = 0; i < 500; i++) {
+        recordTrackDuration(`spotify:track:extra-dur-${i}`, 150_000 + i)
+      }
+
+      const state = applicationStore.getState()
+      // 1. History-pinned maps preserve all 5,000 history entries
+      expect(Object.keys(state.trackMap).length).toBeGreaterThanOrEqual(HISTORY_COUNT)
+      expect(Object.keys(state.albumMap).length).toBeGreaterThanOrEqual(HISTORY_COUNT)
+      expect(Object.keys(state.artistMap).length).toBeGreaterThanOrEqual(HISTORY_COUNT)
+
+      // 2. Non-history caches remain strictly bounded despite 5,000 playbackHistory entries!
+      expect(Object.keys(state.imageUriUrlMap).length).toBeLessThanOrEqual(2_250)
+      expect(Object.keys(state.canvasMap).length).toBeLessThanOrEqual(1_250)
+
+      // 3. Active playback entries stay pinned in imageUriUrlMap, canvasMap, and trackDurationMap
+      expect(state.imageUriUrlMap['spotify:album:active-now']).toBeDefined()
+      expect(state.imageUriUrlMap['spotify:album:active-queue']).toBeDefined()
+      expect(state.canvasMap['spotify:track:active-now']?.url).toBe(
+        'https://canvaz.scdn.co/active.mp4'
+      )
+      expect(getTrackDurationMs('spotify:track:active-now')).toBe(210_000)
+      expect(getTrackDurationMs('spotify:track:active-queue')).toBe(220_000)
+
+      // 4. Early history entries were evicted from non-history caches (not pinned by playbackHistory)
+      expect(state.imageUriUrlMap['spotify:album:hist-0']).toBeUndefined()
+      expect(state.canvasMap['spotify:track:hist-0']).toBeUndefined()
+      expect(getTrackDurationMs('spotify:track:hist-0')).toBeNull()
+
+      // 5. Subsequent single-track updates with 5,000 history entries do not re-pin or grow imageUriUrlMap
+      for (let i = 0; i < 300; i++) {
+        handleSpotifyPlayerState({
+          timestamp: String(10_000 + i),
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '210000',
+          playback_id: 'pb-active',
+          track: {
+            uri: 'spotify:track:active-now',
+            metadata: { duration: '210000' }
+          }
+        })
+      }
+      expect(Object.keys(applicationStore.getState().imageUriUrlMap).length).toBeLessThanOrEqual(
+        2_250
+      )
+    }
+  )
+
+  spotiTest(
+    '[C1-L1] safely ignores null-prototype/non-primitive numeric fields ({ toString: null, valueOf: null }) in player_state and cluster without TypeError',
+    async () => {
+      await import('./index')
+      const { handleSpotifyClusterData, handleSpotifyPlayerState } = await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      const nonPrimitive = JSON.parse('{"toString":null,"valueOf":null}')
+
+      expect(() =>
+        handleSpotifyPlayerState(
+          {
+            timestamp: nonPrimitive,
+            duration: nonPrimitive,
+            position_as_of_timestamp: nonPrimitive,
+            is_playing: true,
+            is_paused: false,
+            playback_id: 'pb-c1-l1',
+            track: {
+              uri: 'spotify:track:c1-l1',
+              metadata: { title: 'Safe After Null Primitive' }
+            }
+          },
+          {
+            timestamp: nonPrimitive,
+            server_timestamp_ms: nonPrimitive,
+            not_playing_since_timestamp: nonPrimitive,
+            active_device_id: 'dev-1',
+            devices: { 'dev-1': { name: 'Mac', device_type: 'COMPUTER' } }
+          },
+          'ws'
+        )
+      ).not.toThrow()
+
+      expect(() =>
+        handleSpotifyClusterData(
+          {
+            timestamp: nonPrimitive,
+            server_timestamp_ms: nonPrimitive,
+            not_playing_since_timestamp: nonPrimitive,
+            active_device_id: 'dev-1',
+            devices: { 'dev-1': { name: 'Mac', device_type: 'COMPUTER' } }
+          },
+          'ws'
+        )
+      ).not.toThrow()
+
+      const state = applicationStore.getState()
+      expect(state.currentTrackUri).toBe('spotify:track:c1-l1')
+      expect(state.rawDurationMs).toBe(0)
+      expect(state.rawPositionMs).toBe(0)
+      expect(state.device?.name).toBe('Mac')
+    }
+  )
 })

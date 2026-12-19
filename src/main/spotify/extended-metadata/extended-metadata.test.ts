@@ -2198,4 +2198,671 @@ describe('ExtendedMetadataFetcher', () => {
       cache.getTrackCatalogWithFallback(trackInfoOnlyUri, [trackInfoFallbackUri])?.canonicalUri
     ).toBe(batchU1)
   })
+
+  it('[S1-H3] does not wedge authBackoffUntil or errorBackoffUntil timers when Date.now() jumps backward while keeping Date.now() delta compatibility', async () => {
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+    const cache = new ExtendedMetadataCache()
+    const fetcher = new ExtendedMetadataFetcher(cache)
+    fetcher.setAccessToken('token-clock-1')
+
+    // 1. 429 Retry-After: 5s followed by a 1-hour backward wall-clock jump
+    mockNetFetch
+      .mockResolvedValueOnce(
+        makeBinaryResponse(new Uint8Array(0), { status: 429, headers: { 'retry-after': '5' } })
+      )
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_AUDIO_ATTRIBUTES_V2,
+              entityUri: 'spotify:track:clock429',
+              statusCode: 200,
+              value: pbFloat64(1, 128)
+            }
+          ])
+        )
+      )
+
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: 'spotify:track:clock429',
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: ['spotify:track:clock429']
+    })
+
+    await vi.advanceTimersByTimeAsync(30)
+    expect(mockNetFetch).toHaveBeenCalledTimes(1)
+    expect(fetcher.canActivelyFetchNow()).toBe(false)
+    // Compatibility: passing Date.now()-based future timestamps still works accurately
+    expect(fetcher.canActivelyFetchNow(Date.now() + 2_000)).toBe(false)
+    expect(fetcher.canActivelyFetchNow(Date.now() + 5_500)).toBe(true)
+
+    // Jump wall clock backward by 1 hour!
+    vi.setSystemTime(Date.now() - 3_600_000)
+    expect(fetcher.canActivelyFetchNow()).toBe(false)
+
+    // Advancing 5.1s (NOT 1 hour) fires the Retry-After timer and completes the fetch
+    await vi.advanceTimersByTimeAsync(5_100)
+    expect(mockNetFetch).toHaveBeenCalledTimes(2)
+    expect(fetcher.canActivelyFetchNow()).toBe(true)
+    expect(cache.getTrackAudio('spotify:track:clock429')?.bpm).toBeCloseTo(128)
+
+    // 2. 401 auth backoff (30s) followed by a 1-hour backward wall-clock jump
+    mockNetFetch
+      .mockResolvedValueOnce(makeBinaryResponse(new Uint8Array(0), { status: 401 }))
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_AUDIO_ATTRIBUTES_V2,
+              entityUri: 'spotify:track:clock401',
+              statusCode: 200,
+              value: pbFloat64(1, 134)
+            }
+          ])
+        )
+      )
+
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: 'spotify:track:clock401',
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: ['spotify:track:clock401']
+    })
+
+    await vi.advanceTimersByTimeAsync(30)
+    expect(mockNetFetch).toHaveBeenCalledTimes(3)
+    expect(fetcher.canActivelyFetchNow()).toBe(false)
+
+    vi.setSystemTime(Date.now() - 3_600_000)
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(fetcher.canActivelyFetchNow()).toBe(false)
+    expect(mockNetFetch).toHaveBeenCalledTimes(3)
+
+    // At 30s monotonic elapsed, authBackoffUntil expires cleanly without being wedged
+    await vi.advanceTimersByTimeAsync(15_100)
+    expect(fetcher.canActivelyFetchNow()).toBe(true)
+
+    fetcher.onAuthReady()
+    await vi.advanceTimersByTimeAsync(30)
+    expect(mockNetFetch).toHaveBeenCalledTimes(4)
+    expect(cache.getTrackAudio('spotify:track:clock401')?.bpm).toBeCloseTo(134)
+  })
+
+  it('[S2-M1] prevents a concurrent 200 OK batch from clobbering 429 Retry-After or transient error backoff', async () => {
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+    const cache = new ExtendedMetadataCache()
+    const fetcher = new ExtendedMetadataFetcher(cache)
+    fetcher.setAccessToken('token-concurrent-backoff')
+
+    let resolveOkBatch!: (res: Response) => void
+    let resolve429Batch!: (res: Response) => void
+    mockNetFetch
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveOkBatch = resolve
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolve429Batch = resolve
+          })
+      )
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_AUDIO_ATTRIBUTES_V2,
+              entityUri: 'spotify:track:concAfter',
+              statusCode: 200,
+              value: pbFloat64(1, 122)
+            }
+          ])
+        )
+      )
+
+    const d1 = {
+      tracks: [
+        {
+          exposedUri: 'spotify:track:concOk',
+          itemType: 'track' as const,
+          isLocal: false,
+          fields: new Set(['audio'] as const),
+          priority: 'high' as const
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: []
+    }
+    const d2 = {
+      tracks: [
+        {
+          exposedUri: 'spotify:track:conc429',
+          itemType: 'track' as const,
+          isLocal: false,
+          fields: new Set(['audio'] as const),
+          priority: 'high' as const
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: []
+    }
+
+    const p1 = fetcher.fetchOneShotDemand(d1)
+    const p2 = fetcher.fetchOneShotDemand(d2)
+    expect(mockNetFetch).toHaveBeenCalledTimes(2)
+
+    // Batch 2 gets 429 Retry-After: 10 first
+    resolve429Batch(
+      makeBinaryResponse(new Uint8Array(0), { status: 429, headers: { 'retry-after': '10' } })
+    )
+    await p2
+    expect(fetcher.canActivelyFetchNow()).toBe(false)
+
+    // Concurrent Batch 1 settles with 200 OK -> MUST NOT clobber Batch 2's 10s backoff!
+    resolveOkBatch(
+      makeBinaryResponse(
+        buildBatchedResponse([
+          {
+            kind: EXT_AUDIO_ATTRIBUTES_V2,
+            entityUri: 'spotify:track:concOk',
+            statusCode: 200,
+            value: pbFloat64(1, 118)
+          }
+        ])
+      )
+    )
+    await p1
+    expect(cache.getTrackAudio('spotify:track:concOk')?.bpm).toBeCloseTo(118)
+    expect(fetcher.canActivelyFetchNow()).toBe(false)
+
+    // New demand during the 10s Retry-After window must NOT fire immediately
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: 'spotify:track:concAfter',
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: []
+    })
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(mockNetFetch).toHaveBeenCalledTimes(2)
+    expect(fetcher.canActivelyFetchNow()).toBe(false)
+
+    // After the full 10s window elapses, backoff clears and the queued demand runs
+    await vi.advanceTimersByTimeAsync(5_100)
+    expect(mockNetFetch).toHaveBeenCalledTimes(3)
+    expect(cache.getTrackAudio('spotify:track:concAfter')?.bpm).toBeCloseTo(122)
+
+    // Same protection for transient 500 error backoff
+    fetcher.setDemand({ tracks: [], albums: [], artists: [], context: null, pinnedUris: [] })
+    mockNetFetch.mockClear()
+    let resolveOk2!: (res: Response) => void
+    let resolve500!: (res: Response) => void
+    mockNetFetch
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveOk2 = resolve
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolve500 = resolve
+          })
+      )
+    const p3 = fetcher.fetchOneShotDemand({
+      ...d1,
+      tracks: [{ ...d1.tracks[0], exposedUri: 'spotify:track:concOk2' }]
+    })
+    const p4 = fetcher.fetchOneShotDemand({
+      ...d2,
+      tracks: [{ ...d2.tracks[0], exposedUri: 'spotify:track:conc500' }]
+    })
+    resolve500(makeBinaryResponse(new Uint8Array(0), { status: 500 }))
+    await p4
+    expect(fetcher.canActivelyFetchNow()).toBe(false)
+    resolveOk2(
+      makeBinaryResponse(
+        buildBatchedResponse([
+          {
+            kind: EXT_AUDIO_ATTRIBUTES_V2,
+            entityUri: 'spotify:track:concOk2',
+            statusCode: 200,
+            value: pbFloat64(1, 120)
+          }
+        ])
+      )
+    )
+    await p3
+    expect(fetcher.canActivelyFetchNow()).toBe(false)
+  })
+
+  it('[M1] concurrent 500 or shorter 429 never shortens an active longer 429 Retry-After backoff', async () => {
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+    const cache = new ExtendedMetadataCache()
+    const fetcher = new ExtendedMetadataFetcher(cache)
+    fetcher.setAccessToken('token-m1')
+
+    let resolveLong429!: (res: Response) => void
+    let resolve500!: (res: Response) => void
+    let resolveShort429!: (res: Response) => void
+
+    mockNetFetch
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveLong429 = resolve
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolve500 = resolve
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveShort429 = resolve
+          })
+      )
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_AUDIO_ATTRIBUTES_V2,
+              entityUri: 'spotify:track:afterLong429',
+              statusCode: 200,
+              value: pbFloat64(1, 128)
+            }
+          ])
+        )
+      )
+
+    const makeDemand = (uri: string) => ({
+      tracks: [
+        {
+          exposedUri: uri,
+          itemType: 'track' as const,
+          isLocal: false,
+          fields: new Set<'audio'>(['audio']),
+          priority: 'high' as const
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: []
+    })
+
+    const pLong = fetcher.fetchOneShotDemand(makeDemand('spotify:track:long429'))
+    const p500 = fetcher.fetchOneShotDemand(makeDemand('spotify:track:err500'))
+    const pShort = fetcher.fetchOneShotDemand(makeDemand('spotify:track:short429'))
+    expect(mockNetFetch).toHaveBeenCalledTimes(3)
+
+    // 60s rate limit arrives first
+    resolveLong429(
+      makeBinaryResponse(new Uint8Array(0), { status: 429, headers: { 'retry-after': '60' } })
+    )
+    await pLong
+    expect(fetcher.canActivelyFetchNow()).toBe(false)
+
+    // Concurrent 500 (2s backoff) and shorter 429 (2s backoff) settle next -> MUST NOT shorten 60s window
+    resolve500(makeBinaryResponse(new Uint8Array(0), { status: 500 }))
+    await p500
+    resolveShort429(
+      makeBinaryResponse(new Uint8Array(0), { status: 429, headers: { 'retry-after': '2' } })
+    )
+    await pShort
+
+    fetcher.setDemand(makeDemand('spotify:track:afterLong429'))
+
+    // Still backed off well past 2s / 5s / 55s
+    await vi.advanceTimersByTimeAsync(55_000)
+    expect(mockNetFetch).toHaveBeenCalledTimes(3)
+    expect(fetcher.canActivelyFetchNow()).toBe(false)
+
+    // After the full 60s window elapses, queued demand executes
+    await vi.advanceTimersByTimeAsync(5_100)
+    expect(mockNetFetch).toHaveBeenCalledTimes(4)
+    expect(cache.getTrackAudio('spotify:track:afterLong429')?.bpm).toBeCloseTo(128)
+  })
+
+  it('[S2-M3] refreshes expiresAt/etag when active 404 hits expired passive 179 visual identity so fetcher backs off', async () => {
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+    const cache = new ExtendedMetadataCache()
+    const fetcher = new ExtendedMetadataFetcher(cache)
+    fetcher.setAccessToken('token-passive-179')
+
+    const trackUri = 'spotify:track:passive179Exp'
+    const passiveBytes = buildBatchedResponse([
+      {
+        kind: EXT_VISUAL_IDENTITY_TRAIT,
+        entityUri: trackUri,
+        statusCode: 200,
+        etag: 'passive-etag-1',
+        ttl: 60,
+        value: pbMessage(
+          7,
+          pbBytes(4, concatBytes(pbVarint(1, 0x11), pbVarint(2, 0x22), pbVarint(3, 0x33)))
+        )
+      }
+    ])
+    fetcher.handlePassiveExtendedMetadata(passiveBytes)
+    expect(cache.getTrackColors(trackUri)?.accent).toBe('#112233')
+    expect(cache.getKindFreshness(trackUri, EXT_VISUAL_IDENTITY_TRAIT).isFresh).toBe(true)
+
+    // Advance past passive 60s TTL -> entry is now stale
+    await vi.advanceTimersByTimeAsync(61_000)
+    expect(cache.getKindFreshness(trackUri, EXT_VISUAL_IDENTITY_TRAIT).isFresh).toBe(false)
+
+    // Active fetch returns 404 for 179 (with ttl: 300, etag: 'neg-etag-2')
+    mockNetFetch
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_VISUAL_IDENTITY_TRAIT,
+              entityUri: trackUri,
+              statusCode: 404,
+              etag: 'neg-etag-2',
+              ttl: 300
+            }
+          ])
+        )
+      )
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_VISUAL_IDENTITY_TRAIT,
+              entityUri: trackUri,
+              statusCode: 404,
+              etag: 'neg-etag-3',
+              ttl: 300
+            }
+          ])
+        )
+      )
+
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: trackUri,
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['colors']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: [trackUri]
+    })
+
+    await vi.advanceTimersByTimeAsync(500)
+    // Must only fetch ONCE (no immediate retry loop!), preserve passive colors, and refresh expiry/etag!
+    expect(mockNetFetch).toHaveBeenCalledTimes(1)
+    expect(cache.getTrackColors(trackUri)?.accent).toBe('#112233')
+    expect(cache.getKindFreshness(trackUri, EXT_VISUAL_IDENTITY_TRAIT)).toEqual({
+      isFresh: true,
+      etag: 'neg-etag-2',
+      hasEntry: true
+    })
+
+    // Re-setting demand within the 300s negative TTL window makes zero additional requests
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: trackUri,
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['colors']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: [trackUri]
+    })
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(mockNetFetch).toHaveBeenCalledTimes(1)
+
+    // Once the 300s negative TTL expires, active refetch resumes cleanly
+    await vi.advanceTimersByTimeAsync(305_000)
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: trackUri,
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['colors']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: [trackUri]
+    })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(mockNetFetch).toHaveBeenCalledTimes(2)
+    expect(cache.getTrackColors(trackUri)?.accent).toBe('#112233')
+  })
+
+  it('[S2-L1] guards protobuf audio decoders against subnormal sampleRate, Float32 beat overflow, and NaN bin counts', () => {
+    // 1. Subnormal sampleRate in decodeVocalActivity would produce non-safe huge window/duration
+    const subnormalVocals = concatBytes(
+      pbFloat32(1, 1e-40),
+      pbVarint(4, 512),
+      pbBytes(5, new Uint8Array([10, 50, 80]))
+    )
+    expect(decodeVocalActivity(subnormalVocals)).toBeNull()
+
+    // 2. Float32 timeSec * 1000 overflowing Float32 (1e36 * 1000 -> Infinity in Float32Array)
+    const overflowBeatOnly = concatBytes(
+      pbVarint(1, 4),
+      pbMessage(2, pbFloat32(1, 1e36), pbVarint(3, 1))
+    )
+    expect(decodeBeats(overflowBeatOnly)).toBeNull()
+
+    const mixedBeats = concatBytes(
+      pbVarint(1, 4),
+      pbMessage(2, pbFloat32(1, 1.5), pbVarint(3, 1)),
+      pbMessage(2, pbFloat32(1, 1e36), pbVarint(3, 2))
+    )
+    const decodedMixedBeats = decodeBeats(mixedBeats)
+    expect(decodedMixedBeats).not.toBeNull()
+    expect(decodedMixedBeats!.count).toBe(1)
+    expect(Number.isFinite(decodedMixedBeats!.timesMs[0])).toBe(true)
+
+    // 3. NaN / Infinity bins fall back to unbinned wire encoding rather than empty/NaN output
+    const waveform = {
+      sampleRate: 44100,
+      sampleWindowSizeMs: 50,
+      sampleCount: 4,
+      durationMs: 200,
+      peaks: new Uint8Array([10, 20, 30, 40]),
+      lows: new Uint8Array([10, 20, 30, 40]),
+      mids: new Uint8Array([5, 10, 15, 20]),
+      highs: new Uint8Array([1, 2, 3, 4])
+    }
+    const nanWaveform = binWaveformWire(waveform, Number.NaN)
+    expect(nanWaveform.sampleCount).toBe(4)
+    expect(nanWaveform.sampleWindowSizeMs).toBe(50)
+    expect(nanWaveform.peaks.length).toBeGreaterThan(0)
+
+    const vocals = {
+      sampleRate: 44100,
+      sampleWindowSizeMs: 50,
+      sampleCount: 4,
+      durationMs: 200,
+      peak: 80,
+      activity: new Uint8Array([10, 40, 80, 20])
+    }
+    const nanVocals = binVocalsWire(vocals, Number.NaN)
+    expect(nanVocals.sampleCount).toBe(4)
+    expect(nanVocals.sampleWindowSizeMs).toBe(50)
+    expect(nanVocals.activity.length).toBeGreaterThan(0)
+  })
+
+  it('[S2-L2] parses RFC 7231 HTTP-date Retry-After headers on 429 and clamps within bounds', async () => {
+    vi.setSystemTime(new Date('2026-10-21T07:28:00.000Z'))
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+
+    const cache = new ExtendedMetadataCache()
+    const fetcher = new ExtendedMetadataFetcher(cache)
+    fetcher.setAccessToken('tok-date-429')
+
+    const trackUri = 'spotify:track:RetryAfterHttpDate1'
+    const track2Uri = 'spotify:track:RetryAfterPastDate2'
+
+    // 1. Future HTTP-date (+30s) must back off 30s (NOT the 10s default)
+    mockNetFetch
+      .mockResolvedValueOnce(
+        makeBinaryResponse(new Uint8Array(0), {
+          status: 429,
+          headers: { 'retry-after': 'Wed, 21 Oct 2026 07:28:30 GMT' }
+        })
+      )
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_AUDIO_ATTRIBUTES_V2,
+              entityUri: trackUri,
+              statusCode: 200,
+              value: pbFloat64(1, 124)
+            }
+          ])
+        )
+      )
+
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: trackUri,
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: [trackUri]
+    })
+
+    await vi.advanceTimersByTimeAsync(100)
+    expect(mockNetFetch).toHaveBeenCalledTimes(1)
+
+    // Still backed off at +15s (would have fired at +10s if HTTP-date were ignored)
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(mockNetFetch).toHaveBeenCalledTimes(1)
+
+    // Fires after the 30s HTTP-date elapses
+    await vi.advanceTimersByTimeAsync(16_000)
+    expect(mockNetFetch).toHaveBeenCalledTimes(2)
+    expect(cache.getTrackAudio(trackUri)?.bpm).toBe(124)
+
+    // 2. Past HTTP-date clamps to MIN_RATE_LIMIT_MS (2s)
+    mockNetFetch
+      .mockResolvedValueOnce(
+        makeBinaryResponse(new Uint8Array(0), {
+          status: 429,
+          headers: { 'retry-after': 'Wed, 21 Oct 2026 07:00:00 GMT' }
+        })
+      )
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_AUDIO_ATTRIBUTES_V2,
+              entityUri: track2Uri,
+              statusCode: 200,
+              value: pbFloat64(1, 130)
+            }
+          ])
+        )
+      )
+
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: track2Uri,
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: [track2Uri]
+    })
+
+    await vi.advanceTimersByTimeAsync(100)
+    expect(mockNetFetch).toHaveBeenCalledTimes(3)
+
+    // Still backed off at +1s (min clamp 2s)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(mockNetFetch).toHaveBeenCalledTimes(3)
+
+    // Fires after 2s min backoff
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(mockNetFetch).toHaveBeenCalledTimes(4)
+    expect(cache.getTrackAudio(track2Uri)?.bpm).toBe(130)
+  })
 })

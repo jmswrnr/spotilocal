@@ -1465,7 +1465,7 @@ export const binWaveformWire = (
   waveform: SpotilocalWaveform,
   bins: number
 ): SpotilocalWaveformWire => {
-  if (bins >= waveform.sampleCount) {
+  if (!Number.isFinite(bins) || bins >= waveform.sampleCount) {
     return encodeWaveformWire(waveform)
   }
   const outCount = Math.max(1, Math.floor(bins))
@@ -1517,7 +1517,10 @@ export const decodeBeats = (bytes: Uint8Array): SpotilocalBeats | null => {
         }
       }
       if (hasAnyField && Number.isFinite(timeSec) && timeSec >= 0) {
-        parsed.push({ timeMs: timeSec * 1000, value })
+        const timeMs = timeSec * 1000
+        if (Number.isFinite(Math.fround(timeMs))) {
+          parsed.push({ timeMs, value })
+        }
       }
     } else {
       reader.skipField(tag.wireType)
@@ -1616,11 +1619,21 @@ export const decodeVocalActivity = (bytes: Uint8Array): SpotilocalVocals | null 
 
   const sampleWindowSizeMs = (hopSize / sampleRate) * 1000
   const sampleCount = activity.length
+  const durationMs = Math.round(sampleCount * sampleWindowSizeMs)
+  if (
+    !Number.isFinite(sampleWindowSizeMs) ||
+    sampleWindowSizeMs <= 0 ||
+    sampleWindowSizeMs > Number.MAX_SAFE_INTEGER ||
+    !Number.isSafeInteger(durationMs) ||
+    durationMs < 0
+  ) {
+    return null
+  }
   return {
     sampleRate,
     sampleWindowSizeMs,
     sampleCount,
-    durationMs: Math.round(sampleCount * sampleWindowSizeMs),
+    durationMs,
     peak,
     activity
   }
@@ -1636,7 +1649,7 @@ export const encodeVocalsWire = (vocals: SpotilocalVocals): SpotilocalVocalsWire
 })
 
 export const binVocalsWire = (vocals: SpotilocalVocals, bins: number): SpotilocalVocalsWire => {
-  if (bins >= vocals.sampleCount) {
+  if (!Number.isFinite(bins) || bins >= vocals.sampleCount) {
     return encodeVocalsWire(vocals)
   }
   const outCount = Math.max(1, Math.floor(bins))

@@ -56,6 +56,19 @@ const SEEK_CANCEL_TOLERANCE_MS = 2_500
 const ownGet = <T>(record: Record<string, T>, key: string | undefined): T | undefined =>
   key && Object.hasOwn(record, key) ? record[key] : undefined
 
+const ownString = (meta: Record<string, string> | undefined, key: string): string | undefined => {
+  if (!meta || !Object.hasOwn(meta, key)) {
+    return undefined
+  }
+  const value = (meta as Record<string, unknown>)[key]
+  return typeof value === 'string' ? value : undefined
+}
+
+const nonEmptyString = (meta: Record<string, string> | undefined, key: string): string | null => {
+  const value = ownString(meta, key)
+  return value && value.length > 0 ? value : null
+}
+
 const imagesEqual = (a?: Images | null, b?: Images | null): boolean =>
   (a?.small ?? null) === (b?.small ?? null) &&
   (a?.medium ?? null) === (b?.medium ?? null) &&
@@ -72,9 +85,9 @@ const artistsEqual = (a: readonly SpotilocalAuthor[], b: readonly SpotilocalAuth
   a.every((artist, index) => artist.uri === b[index]?.uri && artist.name === b[index]?.name)
 
 const extractMetadataImages = (meta: Record<string, string>): Images | null => {
-  const small = spotifyImageToUrl(meta.image_small_url)
-  const medium = spotifyImageToUrl(meta.image_url)
-  const large = spotifyImageToUrl(meta.image_large_url)
+  const small = spotifyImageToUrl(ownString(meta, 'image_small_url'))
+  const medium = spotifyImageToUrl(ownString(meta, 'image_url'))
+  const large = spotifyImageToUrl(ownString(meta, 'image_large_url'))
   if (!small && !medium && !large) {
     return null
   }
@@ -92,8 +105,9 @@ const parseExplicitFlag = (
   if (typeof trackExplicit === 'boolean') {
     return trackExplicit
   }
-  if (meta?.is_explicit === 'true') return true
-  if (meta?.is_explicit === 'false') return false
+  const flag = ownString(meta, 'is_explicit')
+  if (flag === 'true') return true
+  if (flag === 'false') return false
   return null
 }
 
@@ -101,7 +115,8 @@ export const normalizeTrackUid = (uid?: string, meta?: Record<string, string>): 
   if (typeof uid !== 'string' || !uid) {
     return null
   }
-  const iteration = typeof meta?.iteration === 'string' ? meta.iteration.trim() : ''
+  const rawIteration = ownString(meta, 'iteration')
+  const iteration = rawIteration ? rawIteration.trim() : ''
   if (iteration && iteration !== '0') {
     return `${uid}:${iteration}`
   }
@@ -113,7 +128,7 @@ export const parsePlaybackSource = (
   meta?: Record<string, string>
 ): SpotilocalPlaybackSource => {
   const normalized = typeof provider === 'string' ? provider.trim().toLowerCase() : ''
-  if (normalized === 'queue' || meta?.is_queued === 'true') {
+  if (normalized === 'queue' || ownString(meta, 'is_queued') === 'true') {
     return 'queue'
   }
   if (normalized === 'autoplay') {
@@ -131,7 +146,9 @@ export const isAdItem = (
   provider?: string
 ): boolean =>
   Boolean(
-    (uri && uri.startsWith('spotify:ad:')) || provider === 'ad' || meta?.is_advertisement === 'true'
+    (typeof uri === 'string' && uri.startsWith('spotify:ad:')) ||
+    provider === 'ad' ||
+    ownString(meta, 'is_advertisement') === 'true'
   )
 
 const extractMetadataArtists = (meta: Record<string, string>): Artist[] => {
@@ -141,14 +158,17 @@ const extractMetadataArtists = (meta: Record<string, string>): Artist[] => {
     if (match && typeof value === 'string' && value.trim()) {
       const idx = Number(match[1])
       const uriKey = `artist_uri:${match[1]}`
-      const uri = typeof meta[uriKey] === 'string' && meta[uriKey] ? meta[uriKey] : null
+      const rawUri = ownString(meta, uriKey)
+      const uri = rawUri && isSafeSpotifyKey(rawUri) ? rawUri : null
       indexed.push({ index: idx, name: value.trim(), uri })
     }
   }
   indexed.sort((a, b) => a.index - b.index)
 
-  const primaryName = typeof meta.artist_name === 'string' ? meta.artist_name.trim() : ''
-  const primaryUri = typeof meta.artist_uri === 'string' && meta.artist_uri ? meta.artist_uri : null
+  const rawPrimaryName = ownString(meta, 'artist_name')
+  const primaryName = rawPrimaryName ? rawPrimaryName.trim() : ''
+  const rawPrimaryUri = ownString(meta, 'artist_uri')
+  const primaryUri = rawPrimaryUri && isSafeSpotifyKey(rawPrimaryUri) ? rawPrimaryUri : null
 
   if (primaryName && (indexed.length > 0 || primaryUri)) {
     return [
@@ -160,7 +180,7 @@ const extractMetadataArtists = (meta: Record<string, string>): Artist[] => {
     return indexed.map(({ uri, name }) => ({ uri, name }))
   }
 
-  const raw = meta.artist_names || meta.artist_name || ''
+  const raw = ownString(meta, 'artist_names') || rawPrimaryName || ''
   if (!raw) {
     return []
   }
@@ -221,14 +241,14 @@ const extractMetadataAuthors = (meta: Record<string, string>): SpotilocalAuthor[
     if (match && typeof value === 'string' && value.trim()) {
       const idx = Number(match[1])
       const uriKey = `author_uri:${match[1]}`
-      const uri = nonEmptyTrimmed(meta[uriKey])
+      const uri = nonEmptyTrimmed(ownString(meta, uriKey))
       indexed.push({ index: idx, name: value.trim(), uri })
     }
   }
   indexed.sort((a, b) => a.index - b.index)
 
-  const primaryName = nonEmptyTrimmed(meta.author_name) ?? ''
-  const primaryUri = nonEmptyTrimmed(meta.author_uri)
+  const primaryName = nonEmptyTrimmed(ownString(meta, 'author_name')) ?? ''
+  const primaryUri = nonEmptyTrimmed(ownString(meta, 'author_uri'))
 
   if (indexed.length > 0) {
     if (primaryName) {
@@ -247,7 +267,7 @@ const extractMetadataAuthors = (meta: Record<string, string>): SpotilocalAuthor[
     return indexed.map(({ uri, name }) => ({ uri, name }))
   }
 
-  const rawAuthors = nonEmptyTrimmed(meta.authors) ?? ''
+  const rawAuthors = nonEmptyTrimmed(ownString(meta, 'authors')) ?? ''
   const parsedAuthors = parseAuthorsListField(rawAuthors)
   // If `authors` lists multiple authors (e.g. co-authors) and no indexed `author_name:N` entries
   // were supplied, preserve the full multi-author list while attaching `author_uri` to the first
@@ -291,10 +311,10 @@ const isAudiobookChapter = (
 ): boolean =>
   uri.startsWith('spotify:chapter:') ||
   epRecord?.type === 'chapter' ||
-  meta.is_audiobook === 'true' ||
-  meta.is_audiobook_chapter === 'true' ||
-  meta.media_type?.toLowerCase() === 'audiobook' ||
-  meta.content_type?.toLowerCase() === 'chapter'
+  ownString(meta, 'is_audiobook') === 'true' ||
+  ownString(meta, 'is_audiobook_chapter') === 'true' ||
+  ownString(meta, 'media_type')?.toLowerCase() === 'audiobook' ||
+  ownString(meta, 'content_type')?.toLowerCase() === 'chapter'
 
 const decodeLocalSegment = (segment?: string): string => {
   if (!segment) return ''
@@ -342,7 +362,7 @@ const resolveItemDurationMs = (
   const fromCache =
     getTrackDurationMs(track?.uri) ??
     getTrackDurationMs(rawUri) ??
-    getTrackDurationMs(meta?.requested_uri) ??
+    getTrackDurationMs(ownString(meta, 'requested_uri')) ??
     getTrackDurationMs(track?.linkedFromUri)
   if (fromCache !== null) {
     return fromCache
@@ -385,7 +405,7 @@ const lookupTrack = (
   if (hasLiveAlbumArtwork(state, direct)) {
     return direct
   }
-  const requestedUri = meta?.requested_uri
+  const requestedUri = ownString(meta, 'requested_uri')
   const rawRequested =
     requestedUri && requestedUri !== uri ? ownGet(state.trackMap, requestedUri) : undefined
   const requested = rawRequested && !isSyntheticTrack(rawRequested) ? rawRequested : undefined
@@ -410,7 +430,8 @@ const resolveTrackImages = (
   track: Track,
   meta?: Record<string, string>
 ): Images | null => {
-  const metaAlbumMismatch = Boolean(meta?.album_uri && meta.album_uri !== track.albumUri)
+  const metaAlbumUri = ownString(meta, 'album_uri')
+  const metaAlbumMismatch = Boolean(metaAlbumUri && metaAlbumUri !== track.albumUri)
   const directTrackImages = ownGet(state.imageUriUrlMap, track.uri)
   if (directTrackImages && (rawUri !== track.uri || !metaAlbumMismatch)) {
     return directTrackImages
@@ -437,7 +458,8 @@ const resolveLinkedExplicit = (
   const candidateUris = new Set<string>([primaryUri])
   if (track?.uri) candidateUris.add(track.uri)
   if (track?.linkedFromUri) candidateUris.add(track.linkedFromUri)
-  if (meta?.requested_uri) candidateUris.add(meta.requested_uri)
+  const requestedUri = ownString(meta, 'requested_uri')
+  if (requestedUri) candidateUris.add(requestedUri)
   for (const linkedUri of getLinkedTrackUris(primaryUri)) {
     candidateUris.add(linkedUri)
   }
@@ -474,7 +496,7 @@ const resolveCanvasUrl = (
   if (ownGet(state.canvasMap, uri)?.url) {
     return ownGet(state.canvasMap, uri)!.url
   }
-  const requestedUri = meta?.requested_uri
+  const requestedUri = ownString(meta, 'requested_uri')
   if (requestedUri && ownGet(state.canvasMap, requestedUri)?.url) {
     return ownGet(state.canvasMap, requestedUri)!.url
   }
@@ -495,7 +517,7 @@ const resolveChapterFromState = (
   defaultName: string | null
 ): SpotilocalPlayableItem | null => {
   const ep = ownGet(state.episodeMap, uri)
-  const name = ep?.name || meta.title || defaultName
+  const name = ep?.name || nonEmptyString(meta, 'title') || defaultName
   if (!name) {
     return null
   }
@@ -522,16 +544,16 @@ const resolveChapterFromState = (
     audiobook: {
       uri:
         nonEmptyTrimmed(ep?.containerUri) ||
-        nonEmptyTrimmed(meta.audiobook_uri) ||
-        nonEmptyTrimmed(meta.album_uri) ||
-        nonEmptyTrimmed(meta.show_uri) ||
-        nonEmptyTrimmed(meta.context_uri) ||
+        nonEmptyTrimmed(ownString(meta, 'audiobook_uri')) ||
+        nonEmptyTrimmed(ownString(meta, 'album_uri')) ||
+        nonEmptyTrimmed(ownString(meta, 'show_uri')) ||
+        nonEmptyTrimmed(ownString(meta, 'context_uri')) ||
         null,
       name:
         nonEmptyTrimmed(ep?.containerName) ||
-        nonEmptyTrimmed(meta.audiobook_title) ||
-        nonEmptyTrimmed(meta.album_title) ||
-        nonEmptyTrimmed(meta.show_name) ||
+        nonEmptyTrimmed(ownString(meta, 'audiobook_title')) ||
+        nonEmptyTrimmed(ownString(meta, 'album_title')) ||
+        nonEmptyTrimmed(ownString(meta, 'show_name')) ||
         '',
       authors,
       images: ep?.containerImages ?? null
@@ -548,7 +570,7 @@ const resolveEpisodeFromState = (
   defaultName: string | null
 ): SpotilocalPlayableItem | null => {
   const ep = ownGet(state.episodeMap, uri)
-  const name = ep?.name || meta.title || defaultName
+  const name = ep?.name || nonEmptyString(meta, 'title') || defaultName
   if (!name) {
     return null
   }
@@ -566,9 +588,18 @@ const resolveEpisodeFromState = (
     isExplicit: parseExplicitFlag(ep?.explicit, meta),
     images: itemImages ?? ep?.images ?? null,
     show: {
-      uri: ep?.containerUri || meta.album_uri || meta.show_uri || null,
-      name: ep?.containerName || meta.album_title || meta.show_name || '',
-      publisher: ep?.publisher || meta.artist_name || null,
+      uri:
+        nonEmptyTrimmed(ep?.containerUri) ||
+        nonEmptyTrimmed(ownString(meta, 'album_uri')) ||
+        nonEmptyTrimmed(ownString(meta, 'show_uri')) ||
+        null,
+      name:
+        nonEmptyTrimmed(ep?.containerName) ||
+        nonEmptyTrimmed(ownString(meta, 'album_title')) ||
+        nonEmptyTrimmed(ownString(meta, 'show_name')) ||
+        '',
+      publisher:
+        nonEmptyTrimmed(ep?.publisher) || nonEmptyTrimmed(ownString(meta, 'artist_name')) || null,
       images: ep?.containerImages ?? null
     }
   }
@@ -576,7 +607,7 @@ const resolveEpisodeFromState = (
 
 const resolveCurrent = (state: ApplicationState): SpotilocalCurrent | null => {
   const uri = state.currentTrackUri
-  if (!uri) {
+  if (!isSafeSpotifyKey(uri)) {
     return null
   }
 
@@ -594,7 +625,7 @@ const resolveCurrent = (state: ApplicationState): SpotilocalCurrent | null => {
     return {
       type: 'ad',
       uri,
-      name: meta.title || null,
+      name: nonEmptyString(meta, 'title'),
       images: itemImages,
       playbackId,
       uid
@@ -632,9 +663,10 @@ const resolveCurrent = (state: ApplicationState): SpotilocalCurrent | null => {
   }
 
   // 4. Track or Local file
-  const isLocal = uri.startsWith('spotify:local:') || meta.is_local === 'true'
+  const isLocal = uri.startsWith('spotify:local:') || ownString(meta, 'is_local') === 'true'
   if (uri.startsWith('spotify:track:') || isLocal) {
-    const playbackKey = makePlaybackKey(state.currentPlaybackId, uri, meta.requested_uri)
+    const requestedUri = ownString(meta, 'requested_uri')
+    const playbackKey = makePlaybackKey(state.currentPlaybackId, uri, requestedUri)
     if (!isLocal && pinnedTrack && pinnedTrack.playbackKey === playbackKey) {
       const latestTrack = lookupTrack(state, uri, meta)
       if (pinnedTrack.explicit === null) {
@@ -667,7 +699,6 @@ const resolveCurrent = (state: ApplicationState): SpotilocalCurrent | null => {
     }
 
     pinnedTrack = null
-    const requestedUri = meta.requested_uri
     const isRelinkedTrack =
       !isLocal &&
       uri.startsWith('spotify:track:') &&
@@ -762,7 +793,7 @@ const resolveCurrent = (state: ApplicationState): SpotilocalCurrent | null => {
 
     // Zero-network fallback for local files (#5) or tracks whose metadata arrived before track fetch
     const localFromUri = isLocal ? parseLocalTrackUri(uri) : null
-    const fallbackName = meta.title || localFromUri?.name || ''
+    const fallbackName = nonEmptyString(meta, 'title') || localFromUri?.name || ''
     if (fallbackName) {
       const metaArtists = extractMetadataArtists(meta)
       const fallbackArtists: Artist[] = metaArtists.length
@@ -786,8 +817,8 @@ const resolveCurrent = (state: ApplicationState): SpotilocalCurrent | null => {
         canvas: resolveCanvasUrl(state, uri, undefined, meta),
         images: itemImages,
         album: {
-          uri: meta.album_uri || null,
-          name: meta.album_title || localFromUri?.album || '',
+          uri: nonEmptyString(meta, 'album_uri'),
+          name: nonEmptyString(meta, 'album_title') || localFromUri?.album || '',
           images: null
         },
         artists: fallbackArtists,
@@ -805,8 +836,8 @@ const resolveCurrent = (state: ApplicationState): SpotilocalCurrent | null => {
   return {
     type: 'unknown',
     uri,
-    name: meta.title || null,
-    subtitle: meta.artist_name || meta.album_title || null,
+    name: nonEmptyString(meta, 'title'),
+    subtitle: nonEmptyString(meta, 'artist_name') || nonEmptyString(meta, 'album_title'),
     durationMs: resolveItemDurationMs(uri, undefined, meta, fallbackDurationMs),
     images: itemImages,
     uid,
@@ -901,6 +932,9 @@ const resolveQueuedItem = (
   state: ApplicationState,
   context: ContextTrack
 ): SpotilocalQueuedItem | null => {
+  if (!isSafeSpotifyKey(context.uri)) {
+    return null
+  }
   const meta = context.metadata || {}
   const uid = normalizeTrackUid(context.uid, meta)
   const source = parsePlaybackSource(context.provider, meta)
@@ -921,12 +955,12 @@ const resolveQueuedItem = (
   }
 
   // 3. Track / Local file
-  const isLocal = context.uri.startsWith('spotify:local:') || meta.is_local === 'true'
+  const isLocal = context.uri.startsWith('spotify:local:') || ownString(meta, 'is_local') === 'true'
   if (context.uri.startsWith('spotify:track:') || isLocal) {
     const track = lookupTrack(state, context.uri, meta)
     const albumRecord = track ? ownGet(state.albumMap, track.albumUri) : undefined
     const localFromUri = isLocal ? parseLocalTrackUri(context.uri) : null
-    const name = track?.name || meta.title || localFromUri?.name || ''
+    const name = track?.name || nonEmptyString(meta, 'title') || localFromUri?.name || ''
     if (!name) {
       return null
     }
@@ -952,17 +986,18 @@ const resolveQueuedItem = (
           images: ownGet(state.imageUriUrlMap, albumRecord.uri) ?? null
         }
       : {
-          uri: meta.album_uri || null,
-          name: meta.album_title || localFromUri?.album || '',
+          uri: nonEmptyString(meta, 'album_uri'),
+          name: nonEmptyString(meta, 'album_title') || localFromUri?.album || '',
           images: null
         }
 
     // Keep item-level artwork distinct from album.images (symmetrical with `current`),
     // and avoid pulling `playingUri`'s release artwork onto a different `requested_uri` track.
+    const metaAlbumUri = nonEmptyString(meta, 'album_uri')
     const canUseMetaImages =
       !track ||
       ((context.uri === track.uri || context.uri === track.linkedFromUri) &&
-        (!meta.album_uri || meta.album_uri === track.albumUri))
+        (!metaAlbumUri || metaAlbumUri === track.albumUri))
     const itemImages = track
       ? (resolveTrackImages(state, context.uri, track, meta) ??
         (canUseMetaImages ? extractMetadataImages(meta) : null))
@@ -993,7 +1028,7 @@ const resolveQueuedItem = (
   }
 
   // 4. Unknown entity
-  const title = meta.title || null
+  const title = nonEmptyString(meta, 'title')
   if (!title) {
     return null
   }
@@ -1002,7 +1037,7 @@ const resolveQueuedItem = (
     type: 'unknown',
     uri: context.uri,
     name: title,
-    subtitle: meta.artist_name || meta.album_title || null,
+    subtitle: nonEmptyString(meta, 'artist_name') || nonEmptyString(meta, 'album_title'),
     durationMs: resolveItemDurationMs(context.uri, undefined, meta, null),
     images: itemImages,
     uid,
@@ -1015,7 +1050,7 @@ const isNonAudibleQueueMarker = (
   repeatMode: ApplicationState['repeatMode']
 ): boolean => {
   const meta = context.metadata
-  if (meta?.hidden === 'true' || meta?.removed === 'true') {
+  if (ownString(meta, 'hidden') === 'true' || ownString(meta, 'removed') === 'true') {
     return true
   }
   if (Array.isArray(context.removed) && context.removed.length > 0) {
@@ -1026,7 +1061,7 @@ const isNonAudibleQueueMarker = (
   }
   if (
     context.uri === 'spotify:delimiter' &&
-    (repeatMode === 'context' || meta?.hidden === 'true')
+    (repeatMode === 'context' || ownString(meta, 'hidden') === 'true')
   ) {
     return true
   }
@@ -1055,7 +1090,7 @@ const resolveQueueWithRawMeta = (
   let effectiveIndex = 0
   for (let rawIndex = 0; rawIndex < tracks.length; rawIndex++) {
     const context = tracks[rawIndex]
-    if (!context || typeof context.uri !== 'string' || !context.uri) {
+    if (!context || !isSafeSpotifyKey(context.uri)) {
       continue
     }
     // Non-audible markers: skip without incrementing effectiveIndex so wrap-around adjacency is preserved.
@@ -1068,7 +1103,7 @@ const resolveQueueWithRawMeta = (
     if (
       context.uri === 'spotify:delimiter' ||
       context.provider === 'interruption' ||
-      meta?.hidden_in_queue === 'true' ||
+      ownString(meta, 'hidden_in_queue') === 'true' ||
       isAdItem(context.uri, meta, context.provider)
     ) {
       effectiveIndex += 1
@@ -1926,9 +1961,10 @@ const resolveCurrentState = (state: ApplicationState) => {
     }
 
     // 5. Update outgoing snapshot when resolved (so the next transition has accurate outgoing metadata).
-    if (!state.currentTrackUri) {
-      // Bare pause / empty track update: clear playing outgoing state so a later track start
-      // cannot extrapolate elapsed time across a long pause and falsely trigger a transition.
+    if (!state.currentTrackUri || (!waitingForTrackResolution && !exposedCurrent)) {
+      // Bare pause / empty track update, or unresolvable track after the fallback timeout:
+      // clear outgoing state so a later track start cannot extrapolate elapsed time across
+      // the gap or pair a pre-gap Track A directly into a post-gap Track B.
       lastCommittedOutgoing = null
       lastPreviewOutgoing = null
     } else if (!waitingForTrackResolution && exposedCurrent) {
@@ -1955,12 +1991,13 @@ const resolveCurrentState = (state: ApplicationState) => {
     }
 
     // 6. Compute healthy-state gate (`isStateHealthy`) with 2s fallback timeout on unresolved URIs.
+    const reqUriMeta = ownString(state.currentTrackMetadata, 'requested_uri')
     const isRelinkedCurrentTrack = Boolean(
       state.currentTrackUri &&
       state.currentTrackUri.startsWith('spotify:track:') &&
-      isSafeSpotifyKey(state.currentTrackMetadata?.requested_uri) &&
-      state.currentTrackMetadata!.requested_uri.startsWith('spotify:track:') &&
-      state.currentTrackMetadata!.requested_uri !== state.currentTrackUri
+      isSafeSpotifyKey(reqUriMeta) &&
+      reqUriMeta.startsWith('spotify:track:') &&
+      reqUriMeta !== state.currentTrackUri
     )
     const hasResolvedDirectLiveArtwork = Boolean(
       state.currentTrackUri &&

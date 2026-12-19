@@ -431,8 +431,13 @@ export class ExtendedMetadataCache {
     }
     // Preserve passive provenance if passive data was already written and incoming is also passive.
     if (prev && prev.source === 'passive' && options.source === 'active' && value === null) {
-      // Do not overwrite good passive data with an active 404.
+      // Do not overwrite good passive data with an active 404, but refresh expiry/etag
+      // so the preserved passive entry backs off from repeated active refetches.
       if (prev.value !== null) {
+        prev.expiresAt = computeExpiry(options.cacheTtlInSeconds ?? 0, true, now)
+        if (options.etag) {
+          prev.etag = options.etag
+        }
         return
       }
     }

@@ -57,6 +57,11 @@ const MAX_RATE_LIMIT_MS = 120_000
 const BASE_ERROR_BACKOFF_MS = 2_000
 const MAX_ERROR_BACKOFF_MS = 60_000
 
+const monotonicNow = (): number =>
+  typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now()
+
 const STANDARD_TRACK_URI_RE = /^spotify:track:[A-Za-z0-9]+$/
 const STANDARD_EPISODE_OR_CHAPTER_URI_RE = /^spotify:(?:episode|chapter):[A-Za-z0-9]+$/
 const STANDARD_ALBUM_URI_RE = /^spotify:album:[A-Za-z0-9]+$/
@@ -291,9 +296,19 @@ const cancelBody = async (response: Response | undefined): Promise<void> => {
 
 const parseRetryAfterMs = (headerValue: string | null): number => {
   if (!headerValue) return DEFAULT_RATE_LIMIT_MS
-  const secs = Number(headerValue.trim())
-  if (Number.isFinite(secs) && secs > 0) {
-    return Math.min(MAX_RATE_LIMIT_MS, Math.max(MIN_RATE_LIMIT_MS, Math.round(secs * 1000)))
+  const trimmed = headerValue.trim()
+  if (!trimmed) return DEFAULT_RATE_LIMIT_MS
+  const secs = Number(trimmed)
+  if (Number.isFinite(secs)) {
+    if (secs > 0) {
+      return Math.min(MAX_RATE_LIMIT_MS, Math.max(MIN_RATE_LIMIT_MS, Math.round(secs * 1000)))
+    }
+    return DEFAULT_RATE_LIMIT_MS
+  }
+  const retryAtMs = Date.parse(trimmed)
+  if (Number.isFinite(retryAtMs)) {
+    const deltaMs = retryAtMs - Date.now()
+    return Math.min(MAX_RATE_LIMIT_MS, Math.max(MIN_RATE_LIMIT_MS, Math.round(deltaMs)))
   }
   return DEFAULT_RATE_LIMIT_MS
 }
@@ -323,6 +338,7 @@ export class ExtendedMetadataFetcher {
   private authBackoffUntil = 0
   private errorBackoffUntil = 0
   private consecutiveErrors = 0
+  private errorBackoffGeneration = 0
   private sessionGeneration = 0
 
   constructor(
@@ -355,7 +371,7 @@ export class ExtendedMetadataFetcher {
     if (normalized) {
       // Clear 401/403 auth backoff immediately when a new distinct token is observed.
       this.authBackoffUntil = 0
-      if (this.backoffTimer !== null && this.errorBackoffUntil <= Date.now()) {
+      if (this.backoffTimer !== null && this.errorBackoffUntil <= monotonicNow()) {
         clearTimeout(this.backoffTimer)
         this.backoffTimer = null
       }
@@ -403,6 +419,7 @@ export class ExtendedMetadataFetcher {
     this.authBackoffUntil = 0
     this.errorBackoffUntil = 0
     this.consecutiveErrors = 0
+    this.errorBackoffGeneration += 1
     if (options?.wipeToken !== false) {
       this.accessToken = null
     }
@@ -487,8 +504,17 @@ export class ExtendedMetadataFetcher {
     return runtime.isLoggedIn === true && runtime.enableWebWidget && runtime.allowExtraMetadata
   }
 
-  canActivelyFetchNow(now = Date.now()): boolean {
-    return this.canActivelyFetch() && Math.max(this.authBackoffUntil, this.errorBackoffUntil) <= now
+  canActivelyFetchNow(now?: number): boolean {
+    if (!this.canActivelyFetch()) {
+      return false
+    }
+    const blockedUntil = Math.max(this.authBackoffUntil, this.errorBackoffUntil)
+    if (blockedUntil <= 0) {
+      return true
+    }
+    const monoNow = monotonicNow()
+    const checkMono = now === undefined ? monoNow : monoNow + (now - Date.now())
+    return blockedUntil <= checkMono
   }
 
   private hasPermanentDemand(): boolean {
@@ -599,7 +625,7 @@ export class ExtendedMetadataFetcher {
     if (!this.canActivelyFetch() || !this.hasPermanentDemand()) {
       return
     }
-    const now = Date.now()
+    const now = monotonicNow()
     const blockedUntil = Math.max(this.authBackoffUntil, this.errorBackoffUntil)
     if (blockedUntil > now) {
       if (this.backoffTimer === null) {
@@ -799,11 +825,11 @@ export class ExtendedMetadataFetcher {
     if (!this.canActivelyFetch()) {
       return
     }
-    const now = Date.now()
-    if (Math.max(this.authBackoffUntil, this.errorBackoffUntil) > now) {
+    const monoNow = monotonicNow()
+    if (Math.max(this.authBackoffUntil, this.errorBackoffUntil) > monoNow) {
       return
     }
-    const queries = this.collectQueriesForLane(priority, now)
+    const queries = this.collectQueriesForLane(priority, Date.now())
     if (queries.size === 0) {
       return
     }
@@ -921,6 +947,7 @@ export class ExtendedMetadataFetcher {
           headers['User-Agent'] = this.userAgent
         }
 
+        const backoffGenAtStart = this.errorBackoffGeneration
         const response = await doFetch(EXTENDED_METADATA_ENDPOINT, {
           method: 'POST',
           headers,
@@ -944,7 +971,7 @@ export class ExtendedMetadataFetcher {
 
         if (response.status === 401 || response.status === 403) {
           await cancelBody(response)
-          this.authBackoffUntil = Date.now() + AUTH_BACKOFF_MS
+          this.authBackoffUntil = monotonicNow() + AUTH_BACKOFF_MS
           logger.warn(
             'extended-metadata',
             `Auth rejected with HTTP ${response.status}; backing off`
@@ -955,7 +982,8 @@ export class ExtendedMetadataFetcher {
         if (response.status === 429) {
           const retryMs = parseRetryAfterMs(response.headers.get('retry-after'))
           await cancelBody(response)
-          this.errorBackoffUntil = Date.now() + retryMs
+          this.errorBackoffUntil = Math.max(this.errorBackoffUntil, monotonicNow() + retryMs)
+          this.errorBackoffGeneration += 1
           logger.warn('extended-metadata', `Rate limited (HTTP 429); backing off ${retryMs}ms`)
           this.scheduleLanes()
           return
@@ -973,8 +1001,10 @@ export class ExtendedMetadataFetcher {
           return
         }
 
-        this.consecutiveErrors = 0
-        this.errorBackoffUntil = 0
+        if (this.errorBackoffGeneration === backoffGenAtStart) {
+          this.consecutiveErrors = 0
+          this.errorBackoffUntil = 0
+        }
 
         const decodedItems = decodeBatchedExtensionResponse(bytes)
         const { needsReschedule, hydratedTrackV4s } = this.applyResponseItems(
@@ -1028,7 +1058,8 @@ export class ExtendedMetadataFetcher {
       MAX_ERROR_BACKOFF_MS,
       BASE_ERROR_BACKOFF_MS * Math.pow(2, this.consecutiveErrors - 1)
     )
-    this.errorBackoffUntil = Date.now() + delay
+    this.errorBackoffUntil = Math.max(this.errorBackoffUntil, monotonicNow() + delay)
+    this.errorBackoffGeneration += 1
     this.scheduleLanes()
   }
 

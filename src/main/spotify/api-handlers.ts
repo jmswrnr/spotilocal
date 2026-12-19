@@ -20,8 +20,27 @@ import { extendedMetadataCache } from './extended-metadata'
 
 type UnknownRecord = Record<string, unknown>
 
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
 const isRecord = (value: unknown): value is UnknownRecord =>
   Boolean(value && typeof value === 'object' && !Array.isArray(value))
+
+const sanitizeStringRecord = (raw: unknown): Record<string, string> | undefined => {
+  if (!isRecord(raw)) {
+    return undefined
+  }
+  const out: Record<string, string> = {}
+  for (const key of Object.keys(raw)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+      continue
+    }
+    const value = raw[key]
+    if (typeof value === 'string') {
+      out[key] = value
+    }
+  }
+  return out
+}
 
 export type TrackDataV1 = {
   uri: string
@@ -138,11 +157,11 @@ const parseContext = (
   trackRecord: UnknownRecord | undefined,
   prevContext: SpotilocalContext | null
 ): SpotilocalContext | null => {
-  const uri = typeof player_state.context_uri === 'string' ? player_state.context_uri : ''
+  const uri = isSafeSpotifyKey(player_state.context_uri) ? player_state.context_uri : ''
   if (!uri) {
     return null
   }
-  const meta = isRecord(player_state.context_metadata) ? player_state.context_metadata : {}
+  const meta = sanitizeStringRecord(player_state.context_metadata) ?? {}
   const name =
     (typeof meta.context_description === 'string' && meta.context_description) ||
     (typeof meta.title === 'string' && meta.title) ||
@@ -263,7 +282,7 @@ export const handleSpotifyTrackDataV2 = (tracks: TrackDataV2[] | undefined) => {
     return
   }
   const trackDataV1 = tracks
-    .filter((track): track is TrackDataV2 => Boolean(track && typeof track.uri === 'string'))
+    .filter((track): track is TrackDataV2 => isRecord(track) && isSafeSpotifyKey(track.uri))
     .map((track) => convertTrackDataV2ToTrackDataV1(track))
   handleSpotifyTrackDataV1(trackDataV1)
 }
@@ -295,6 +314,95 @@ const CACHE_PRUNE_HYSTERESIS = 250
 // Bounded in-memory duration map for queue crossfade startsAtMs and item durationMs. Cleared on logout.
 const trackDurationMap = new Map<string, number>()
 
+let trackPruneAt = MAX_TRACK_CACHE + CACHE_PRUNE_HYSTERESIS
+let albumPruneAt = MAX_ALBUM_CACHE + CACHE_PRUNE_HYSTERESIS
+let artistPruneAt = MAX_ARTIST_CACHE + CACHE_PRUNE_HYSTERESIS
+let linkMapPruneAt = MAX_TRACK_CACHE + CACHE_PRUNE_HYSTERESIS
+let lastPrunedHistoryLen = 0
+
+const syncHistoryPruneThresholds = (historyLen: number): void => {
+  if (historyLen < lastPrunedHistoryLen) {
+    trackPruneAt = MAX_TRACK_CACHE + CACHE_PRUNE_HYSTERESIS
+    albumPruneAt = MAX_ALBUM_CACHE + CACHE_PRUNE_HYSTERESIS
+    artistPruneAt = MAX_ARTIST_CACHE + CACHE_PRUNE_HYSTERESIS
+    linkMapPruneAt = MAX_TRACK_CACHE + CACHE_PRUNE_HYSTERESIS
+  }
+  lastPrunedHistoryLen = historyLen
+}
+
+const resetPruneThresholds = (): void => {
+  trackPruneAt = MAX_TRACK_CACHE + CACHE_PRUNE_HYSTERESIS
+  albumPruneAt = MAX_ALBUM_CACHE + CACHE_PRUNE_HYSTERESIS
+  artistPruneAt = MAX_ARTIST_CACHE + CACHE_PRUNE_HYSTERESIS
+  linkMapPruneAt = MAX_TRACK_CACHE + CACHE_PRUNE_HYSTERESIS
+  lastPrunedHistoryLen = 0
+}
+
+const collectActivePlaybackPinRoots = (state: ApplicationState): Set<string> => {
+  const roots = new Set<string>()
+  if (state.currentTrackUri) roots.add(state.currentTrackUri)
+  const reqUri = state.currentTrackMetadata?.requested_uri
+  if (typeof reqUri === 'string' && reqUri.length > 0) {
+    roots.add(reqUri)
+  }
+  if (state.current) {
+    if (state.current.type !== 'ad') {
+      roots.add(state.current.uri)
+    } else if (state.current.uri) {
+      roots.add(state.current.uri)
+    }
+  }
+  if (state.queueNextTracks) {
+    for (const item of state.queueNextTracks) {
+      if (item?.uri) roots.add(item.uri)
+      const nextReq = item?.metadata?.requested_uri
+      if (typeof nextReq === 'string' && nextReq.length > 0) {
+        roots.add(nextReq)
+      }
+    }
+  }
+  for (const item of state.previous) {
+    roots.add(item.uri)
+  }
+  if (activeTransitionRawTrackUris) {
+    if (activeTransitionRawTrackUris.fromExposedUri) {
+      roots.add(activeTransitionRawTrackUris.fromExposedUri)
+    }
+    if (activeTransitionRawTrackUris.fromRawTrackUri) {
+      roots.add(activeTransitionRawTrackUris.fromRawTrackUri)
+    }
+    if (activeTransitionRawTrackUris.toExposedUri) {
+      roots.add(activeTransitionRawTrackUris.toExposedUri)
+    }
+    if (activeTransitionRawTrackUris.toRawTrackUri) {
+      roots.add(activeTransitionRawTrackUris.toRawTrackUri)
+    }
+  }
+  return roots
+}
+
+const collectActiveDurationPins = (): Set<string> => {
+  const state = applicationStore.getState()
+  const roots = collectActivePlaybackPinRoots(state)
+  const pinned = new Set<string>()
+  const visit = (uri: string | undefined) => {
+    if (!uri || pinned.has(uri)) return
+    pinned.add(uri)
+    const track = Object.hasOwn(state.trackMap, uri) ? state.trackMap[uri] : undefined
+    if (track) {
+      visit(track.uri)
+      visit(track.linkedFromUri)
+    }
+    for (const linkedUri of getLinkedTrackUris(uri)) {
+      visit(linkedUri)
+    }
+  }
+  for (const uri of roots) {
+    visit(uri)
+  }
+  return pinned
+}
+
 export const recordTrackDuration = (uri: string | undefined, durationMs: unknown): void => {
   if (!isSafeSpotifyKey(uri)) {
     return
@@ -315,7 +423,7 @@ export const recordTrackDuration = (uri: string | undefined, durationMs: unknown
   trackDurationMap.delete(uri)
   trackDurationMap.set(uri, rounded)
   if (trackDurationMap.size > MAX_DURATION_CACHE + CACHE_PRUNE_HYSTERESIS) {
-    const pinned = collectActiveLinkPins()
+    const pinned = collectActiveDurationPins()
     let remaining = trackDurationMap.size
     for (const key of trackDurationMap.keys()) {
       if (remaining <= MAX_DURATION_CACHE) break
@@ -343,24 +451,8 @@ const playingUrisByRequestedUri = new Map<string, Set<string>>()
 const explicitV1AliasUris = new Set<string>()
 
 const collectActiveLinkPins = (): Set<string> => {
-  const pinned = new Set<string>()
   const state = applicationStore.getState()
-  if (state.currentTrackUri) pinned.add(state.currentTrackUri)
-  if (state.currentTrackMetadata?.requested_uri) {
-    pinned.add(state.currentTrackMetadata.requested_uri)
-  }
-  if (state.current && state.current.type === 'track') {
-    pinned.add(state.current.uri)
-  }
-  if (state.queueNextTracks) {
-    for (const item of state.queueNextTracks) {
-      if (item?.uri) pinned.add(item.uri)
-      if (item?.metadata?.requested_uri) pinned.add(item.metadata.requested_uri)
-    }
-  }
-  for (const item of state.previous) {
-    pinned.add(item.uri)
-  }
+  const pinned = collectActivePlaybackPinRoots(state)
   for (const entry of state.playbackHistory) {
     pinned.add(entry.trackUri)
   }
@@ -368,7 +460,9 @@ const collectActiveLinkPins = (): Set<string> => {
 }
 
 const pruneLinkMaps = (): void => {
-  if (requestedUrisByPlayingUri.size <= MAX_TRACK_CACHE + CACHE_PRUNE_HYSTERESIS) {
+  const historyLen = applicationStore.getState().playbackHistory.length
+  syncHistoryPruneThresholds(historyLen)
+  if (requestedUrisByPlayingUri.size <= linkMapPruneAt) {
     return
   }
   const pinned = collectActiveLinkPins()
@@ -401,6 +495,8 @@ const pruneLinkMaps = (): void => {
     }
     remaining -= 1
   }
+  linkMapPruneAt =
+    Math.max(MAX_TRACK_CACHE, requestedUrisByPlayingUri.size) + CACHE_PRUNE_HYSTERESIS
 }
 
 const recordTrackLinkAlias = (playingUri: string, requestedUri: string): void => {
@@ -519,6 +615,7 @@ export const clearTrackLinkAliases = (retainedTrackMap?: ApplicationState['track
   explicitV1AliasUris.clear()
   trackDurationMap.clear()
   activeTransitionRawTrackUris = null
+  resetPruneThresholds()
   if (retainedTrackMap) {
     for (const track of Object.values(retainedTrackMap)) {
       if (track && track.linkedFromUri && track.linkedFromUri !== track.uri) {
@@ -533,11 +630,12 @@ clearTrackLinkAliases(applicationStore.getState().trackMap)
 const pruneRecord = <T>(
   record: Record<string, T>,
   maxEntries: number,
-  pinned: Set<string>
-): void => {
+  pinned: Set<string>,
+  threshold = maxEntries + CACHE_PRUNE_HYSTERESIS
+): number => {
   const keys = Object.keys(record)
-  if (keys.length <= maxEntries + CACHE_PRUNE_HYSTERESIS) {
-    return
+  if (keys.length <= threshold) {
+    return keys.length
   }
   let remaining = keys.length
   for (const key of keys) {
@@ -550,21 +648,51 @@ const pruneRecord = <T>(
     delete record[key]
     remaining -= 1
   }
+  return remaining
 }
 
-const pruneMetadataCaches = (state: ApplicationState): void => {
-  const needsTrackPrune =
-    Object.keys(state.trackMap).length > MAX_TRACK_CACHE + CACHE_PRUNE_HYSTERESIS
-  const needsAlbumPrune =
-    Object.keys(state.albumMap).length > MAX_ALBUM_CACHE + CACHE_PRUNE_HYSTERESIS
-  const needsArtistPrune =
-    Object.keys(state.artistMap).length > MAX_ARTIST_CACHE + CACHE_PRUNE_HYSTERESIS
-  const needsEpisodePrune =
+type CachePruneScopes = {
+  tracks?: boolean
+  albums?: boolean
+  artists?: boolean
+  episodes?: boolean
+  images?: boolean
+  canvas?: boolean
+}
+
+const pruneMetadataCaches = (
+  state: ApplicationState,
+  scopes: CachePruneScopes = {
+    tracks: true,
+    albums: true,
+    artists: true,
+    episodes: true,
+    images: true,
+    canvas: true
+  }
+): void => {
+  syncHistoryPruneThresholds(state.playbackHistory.length)
+
+  const needsTrackPrune = Boolean(
+    scopes.tracks && Object.keys(state.trackMap).length > trackPruneAt
+  )
+  const needsAlbumPrune = Boolean(
+    scopes.albums && Object.keys(state.albumMap).length > albumPruneAt
+  )
+  const needsArtistPrune = Boolean(
+    scopes.artists && Object.keys(state.artistMap).length > artistPruneAt
+  )
+  const needsEpisodePrune = Boolean(
+    scopes.episodes &&
     Object.keys(state.episodeMap).length > MAX_EPISODE_CACHE + CACHE_PRUNE_HYSTERESIS
-  const needsImagePrune =
+  )
+  const needsImagePrune = Boolean(
+    scopes.images &&
     Object.keys(state.imageUriUrlMap).length > MAX_IMAGE_CACHE + CACHE_PRUNE_HYSTERESIS
-  const needsCanvasPrune =
-    Object.keys(state.canvasMap).length > MAX_CANVAS_CACHE + CACHE_PRUNE_HYSTERESIS
+  )
+  const needsCanvasPrune = Boolean(
+    scopes.canvas && Object.keys(state.canvasMap).length > MAX_CANVAS_CACHE + CACHE_PRUNE_HYSTERESIS
+  )
 
   if (
     !needsTrackPrune &&
@@ -577,69 +705,120 @@ const pruneMetadataCaches = (state: ApplicationState): void => {
     return
   }
 
+  const pinnedPlaybackTracks = new Set<string>()
+  const pinnedPlaybackImages = new Set<string>()
   const pinnedTracks = new Set<string>()
   const pinnedAlbums = new Set<string>()
   const pinnedArtists = new Set<string>()
-  const pinnedImages = new Set<string>()
 
-  const visitedTracks = new Set<string>()
-  const pinTrackUri = (uri: string | undefined) => {
-    if (!uri || visitedTracks.has(uri)) return
-    visitedTracks.add(uri)
+  const visitedPlayback = new Set<string>()
+  const pinPlaybackUri = (uri: string | undefined) => {
+    if (!uri || visitedPlayback.has(uri)) return
+    visitedPlayback.add(uri)
+    pinnedPlaybackTracks.add(uri)
+    pinnedPlaybackImages.add(uri)
     pinnedTracks.add(uri)
-    pinnedImages.add(uri)
     const track = Object.hasOwn(state.trackMap, uri) ? state.trackMap[uri] : undefined
     if (track) {
+      pinnedPlaybackTracks.add(track.uri)
+      pinnedPlaybackImages.add(track.uri)
       pinnedTracks.add(track.uri)
-      pinnedImages.add(track.uri)
       pinnedAlbums.add(track.albumUri)
-      pinnedImages.add(track.albumUri)
+      pinnedPlaybackImages.add(track.albumUri)
       for (const artistUri of track.artistUris) {
         pinnedArtists.add(artistUri)
       }
       if (track.linkedFromUri) {
-        pinTrackUri(track.linkedFromUri)
+        pinPlaybackUri(track.linkedFromUri)
       }
       if (track.uri !== uri) {
-        pinTrackUri(track.uri)
+        pinPlaybackUri(track.uri)
       }
     }
+    const ep = Object.hasOwn(state.episodeMap, uri) ? state.episodeMap[uri] : undefined
+    if (ep?.containerUri) {
+      pinnedPlaybackImages.add(ep.containerUri)
+    }
     for (const linkedUri of getLinkedTrackUris(uri)) {
-      pinTrackUri(linkedUri)
+      pinPlaybackUri(linkedUri)
     }
   }
 
-  pinTrackUri(state.currentTrackUri)
-  pinTrackUri(state.currentTrackMetadata?.requested_uri)
-  if (state.current && state.current.type === 'track') {
-    pinTrackUri(state.current.uri)
+  for (const rootUri of collectActivePlaybackPinRoots(state)) {
+    pinPlaybackUri(rootUri)
   }
-  if (state.queueNextTracks) {
-    for (const item of state.queueNextTracks) {
-      pinTrackUri(item.uri)
-      pinTrackUri(item.metadata?.requested_uri)
+  if (state.current && state.current.type === 'track' && state.current.album?.uri) {
+    pinnedPlaybackImages.add(state.current.album.uri)
+  }
+  for (const prevItem of state.previous) {
+    if (prevItem.type === 'track' && prevItem.album?.uri) {
+      pinnedPlaybackImages.add(prevItem.album.uri)
     }
   }
-  for (const item of state.previous) {
-    pinTrackUri(item.uri)
-  }
-  for (const entry of state.playbackHistory) {
-    pinTrackUri(entry.trackUri)
+
+  // Only walk playbackHistory (up to 50k entries) when pruning history-backed maps
+  // (trackMap, albumMap, artistMap) — never pin imageUriUrlMap, canvasMap, or episodeMap to history.
+  if (needsTrackPrune || needsAlbumPrune || needsArtistPrune) {
+    const visitedHistory = new Set<string>(visitedPlayback)
+    const pinHistoryUri = (uri: string | undefined) => {
+      if (!uri || visitedHistory.has(uri)) return
+      visitedHistory.add(uri)
+      pinnedTracks.add(uri)
+      const track = Object.hasOwn(state.trackMap, uri) ? state.trackMap[uri] : undefined
+      if (track) {
+        pinnedTracks.add(track.uri)
+        pinnedAlbums.add(track.albumUri)
+        for (const artistUri of track.artistUris) {
+          pinnedArtists.add(artistUri)
+        }
+        if (track.linkedFromUri) {
+          pinHistoryUri(track.linkedFromUri)
+        }
+        if (track.uri !== uri) {
+          pinHistoryUri(track.uri)
+        }
+      }
+      for (const linkedUri of getLinkedTrackUris(uri)) {
+        pinHistoryUri(linkedUri)
+      }
+    }
+
+    for (const entry of state.playbackHistory) {
+      pinHistoryUri(entry.trackUri)
+    }
   }
 
   if (needsTrackPrune) {
-    pruneRecord(state.trackMap, MAX_TRACK_CACHE, pinnedTracks)
+    const remainingTracks = pruneRecord(state.trackMap, MAX_TRACK_CACHE, pinnedTracks, trackPruneAt)
+    trackPruneAt = Math.max(MAX_TRACK_CACHE, remainingTracks) + CACHE_PRUNE_HYSTERESIS
     for (const uri of explicitV1AliasUris) {
       if (!Object.hasOwn(state.trackMap, uri)) {
         explicitV1AliasUris.delete(uri)
       }
     }
   }
-  if (needsAlbumPrune) pruneRecord(state.albumMap, MAX_ALBUM_CACHE, pinnedAlbums)
-  if (needsArtistPrune) pruneRecord(state.artistMap, MAX_ARTIST_CACHE, pinnedArtists)
-  if (needsEpisodePrune) pruneRecord(state.episodeMap, MAX_EPISODE_CACHE, pinnedTracks)
-  if (needsImagePrune) pruneRecord(state.imageUriUrlMap, MAX_IMAGE_CACHE, pinnedImages)
-  if (needsCanvasPrune) pruneRecord(state.canvasMap, MAX_CANVAS_CACHE, pinnedTracks)
+  if (needsAlbumPrune) {
+    const remainingAlbums = pruneRecord(state.albumMap, MAX_ALBUM_CACHE, pinnedAlbums, albumPruneAt)
+    albumPruneAt = Math.max(MAX_ALBUM_CACHE, remainingAlbums) + CACHE_PRUNE_HYSTERESIS
+  }
+  if (needsArtistPrune) {
+    const remainingArtists = pruneRecord(
+      state.artistMap,
+      MAX_ARTIST_CACHE,
+      pinnedArtists,
+      artistPruneAt
+    )
+    artistPruneAt = Math.max(MAX_ARTIST_CACHE, remainingArtists) + CACHE_PRUNE_HYSTERESIS
+  }
+  if (needsEpisodePrune) {
+    pruneRecord(state.episodeMap, MAX_EPISODE_CACHE, pinnedPlaybackTracks)
+  }
+  if (needsImagePrune) {
+    pruneRecord(state.imageUriUrlMap, MAX_IMAGE_CACHE, pinnedPlaybackImages)
+  }
+  if (needsCanvasPrune) {
+    pruneRecord(state.canvasMap, MAX_CANVAS_CACHE, pinnedPlaybackTracks)
+  }
 }
 
 export const handleSpotifyTrackDataV1 = (tracks: TrackDataV1[] | undefined) => {
@@ -833,7 +1012,7 @@ export const handleSpotifyTrackDataV1 = (tracks: TrackDataV1[] | undefined) => {
           }
         }
       }
-      pruneMetadataCaches(state)
+      pruneMetadataCaches(state, { tracks: true, albums: true, artists: true, images: true })
     })
   )
 }
@@ -983,7 +1162,7 @@ export const handleSpotifyEpisodeDataV2 = (episodes: unknown[] | undefined) => {
           }
         }
       }
-      pruneMetadataCaches(state)
+      pruneMetadataCaches(state, { episodes: true, images: true })
     })
   )
 }
@@ -1045,7 +1224,7 @@ export const handleSpotifyCanvasData = (data: CanvasData) => {
         uri: canvasUri,
         url: canvas.url
       }
-      pruneMetadataCaches(state)
+      pruneMetadataCaches(state, { canvas: true })
     })
   )
 }
@@ -1111,12 +1290,22 @@ const deviceEqual = (a: SpotilocalDevice | null, b: SpotilocalDevice | null): bo
   )
 }
 
+const parseSafeInt = (value: unknown): number => {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? Math.trunc(value) : Number.NaN
+  }
+  if (typeof value === 'string') {
+    return Number.parseInt(value, 10)
+  }
+  return Number.NaN
+}
+
 const parseClusterTimestamp = (cluster: unknown): number => {
   if (!isRecord(cluster)) {
     return NaN
   }
   const rawClusterTs = cluster.timestamp ?? cluster.server_timestamp_ms
-  const parsed = parseInt(String(rawClusterTs ?? ''), 10)
+  const parsed = parseSafeInt(rawClusterTs)
   return Number.isFinite(parsed) && parsed > 0 ? parsed : NaN
 }
 
@@ -1134,7 +1323,7 @@ export const handleSpotifyClusterData = (cluster: unknown, source: 'ws' | 'http'
     }
   }
   const nextDevice = parseActiveDevice(cluster)
-  const notPlayingSince = parseInt(String(cluster.not_playing_since_timestamp ?? ''), 10)
+  const notPlayingSince = parseSafeInt(cluster.not_playing_since_timestamp)
   const isClusterNotPlaying = Number.isFinite(notPlayingSince) && notPlayingSince > 0
 
   const patch: Partial<ApplicationState> = {}
@@ -1182,7 +1371,7 @@ export const handleSpotifyPlayerState = (
     }
     return
   }
-  const incomingTimestamp = parseInt(String(player_state.timestamp ?? ''), 10)
+  const incomingTimestamp = parseSafeInt(player_state.timestamp)
   const hasValidPlayerTimestamp = Number.isFinite(incomingTimestamp) && incomingTimestamp > 0
   const clusterTimestamp = parseClusterTimestamp(cluster)
   const effectiveTimestamp = hasValidPlayerTimestamp ? incomingTimestamp : clusterTimestamp
@@ -1216,7 +1405,7 @@ export const handleSpotifyPlayerState = (
       // Preserve existing durationMs/positionMs on bare pause updates (`!nextTrackUri`),
       // while treating omitted proto3 zero/empty/false defaults accurately on full track updates.
       if ('duration' in player_state && player_state.duration != null) {
-        const parsedDuration = parseInt(String(player_state.duration), 10)
+        const parsedDuration = parseSafeInt(player_state.duration)
         state.rawDurationMs = Number.isFinite(parsedDuration) ? Math.max(0, parsedDuration) : 0
       } else if (nextTrackUri) {
         state.rawDurationMs = 0
@@ -1231,15 +1420,13 @@ export const handleSpotifyPlayerState = (
         'position_as_of_timestamp' in player_state &&
         player_state.position_as_of_timestamp != null
       ) {
-        const parsedPos = parseInt(String(player_state.position_as_of_timestamp), 10)
+        const parsedPos = parseSafeInt(player_state.position_as_of_timestamp)
         state.rawPositionMs = Number.isFinite(parsedPos) ? Math.max(0, parsedPos) : 0
       } else if (nextTrackUri) {
         state.rawPositionMs = 0
       }
       state.rawPlaybackSpeed = parsePlaybackSpeed(player_state.playback_speed, state.rawIsPlaying)
-      const contextMeta = isRecord(player_state.context_metadata)
-        ? player_state.context_metadata
-        : undefined
+      const contextMeta = sanitizeStringRecord(player_state.context_metadata)
       if (isRecord(player_state.options)) {
         state.shuffleMode = parseShuffleMode(player_state.options, contextMeta)
         state.repeatMode = parseRepeatMode(player_state.options)
@@ -1256,8 +1443,7 @@ export const handleSpotifyPlayerState = (
         state.context = null
       }
       state.currentTrackUri = nextTrackUri
-      const rawMeta = trackRecord?.metadata
-      const meta = isRecord(rawMeta) ? ({ ...rawMeta } as Record<string, string>) : undefined
+      const meta = sanitizeStringRecord(trackRecord?.metadata)
       if (nextTrackUri) {
         state.currentPlaybackId =
           typeof player_state.playback_id === 'string' && player_state.playback_id.length > 0
@@ -1294,14 +1480,42 @@ export const handleSpotifyPlayerState = (
         state.currentPlaybackId = player_state.playback_id
       }
       if (Array.isArray(player_state.next_tracks)) {
-        state.queueNextTracks = player_state.next_tracks as ContextTrack[]
+        const sanitizedQueue: ContextTrack[] = []
+        for (const rawItem of player_state.next_tracks) {
+          if (!isRecord(rawItem) || !isSafeSpotifyKey(rawItem.uri)) {
+            continue
+          }
+          const sanitizedItem: ContextTrack = {
+            uri: rawItem.uri
+          }
+          if (typeof rawItem.uid === 'string' && rawItem.uid.length > 0) {
+            sanitizedItem.uid = rawItem.uid
+          }
+          if (typeof rawItem.provider === 'string' && rawItem.provider.length > 0) {
+            sanitizedItem.provider = rawItem.provider
+          }
+          if (Array.isArray(rawItem.removed)) {
+            const removed = rawItem.removed.filter(
+              (entry): entry is string => typeof entry === 'string' && entry.length > 0
+            )
+            if (removed.length > 0) {
+              sanitizedItem.removed = removed
+            }
+          }
+          const itemMeta = sanitizeStringRecord(rawItem.metadata)
+          if (itemMeta !== undefined) {
+            sanitizedItem.metadata = itemMeta
+          }
+          sanitizedQueue.push(sanitizedItem)
+        }
+        state.queueNextTracks = sanitizedQueue
         for (const nextItem of state.queueNextTracks) {
-          const nextRequestedUri = nextItem?.metadata?.requested_uri
-          if (nextItem?.uri && typeof nextRequestedUri === 'string') {
+          const nextRequestedUri = nextItem.metadata?.requested_uri
+          if (typeof nextRequestedUri === 'string') {
             recordTrackLinkAlias(nextItem.uri, nextRequestedUri)
           }
-          const nextMetaDur = nextItem?.metadata?.duration
-          if (nextItem?.uri && nextMetaDur) {
+          const nextMetaDur = nextItem.metadata?.duration
+          if (nextMetaDur) {
             recordTrackDuration(nextItem.uri, nextMetaDur)
             if (
               isSafeSpotifyKey(nextRequestedUri) &&
@@ -1315,6 +1529,7 @@ export const handleSpotifyPlayerState = (
         state.queueNextTracks = []
       }
 
+      let wroteTrackMap = false
       const requestedUri = meta?.requested_uri
       if (
         nextTrackUri &&
@@ -1337,6 +1552,7 @@ export const handleSpotifyPlayerState = (
             : { ...existingPlaying, linkedFromUri: requestedUri }
           if (updatedPlaying !== existingPlaying) {
             state.trackMap[nextTrackUri] = updatedPlaying
+            wroteTrackMap = true
           }
           const existingRequested = Object.hasOwn(state.trackMap, requestedUri)
             ? state.trackMap[requestedUri]
@@ -1347,10 +1563,12 @@ export const handleSpotifyPlayerState = (
                 ? updatedPlaying
                 : { ...updatedPlaying, linkedFromUri: requestedUri }
             state.trackMap[requestedUri] = aliasedForRequested
+            wroteTrackMap = true
           }
         }
       }
 
+      let wroteImageMap = false
       if (state.currentTrackUri && meta) {
         const small = spotifyImageToUrl(meta.image_small_url)
         const medium = spotifyImageToUrl(meta.image_url)
@@ -1366,9 +1584,12 @@ export const handleSpotifyPlayerState = (
             : undefined
           if (!imagesEqual(existingImages, images)) {
             state.imageUriUrlMap[state.currentTrackUri] = images
-            pruneMetadataCaches(state)
+            wroteImageMap = true
           }
         }
+      }
+      if (wroteTrackMap || wroteImageMap) {
+        pruneMetadataCaches(state, { tracks: wroteTrackMap, images: wroteImageMap })
       }
     })
   )

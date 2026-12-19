@@ -688,4 +688,137 @@ describe('Relinked track & metadata state-machine invariants (seeded randomized 
       extendedMetadataFetcher.resetSession({ wipeToken: true })
     })
   }
+
+  it('[S2-M4][S2-H1] preserves transition non-bridging across timed-out unresolvable tracks and prototype/type safety under fuzzed payloads', async () => {
+    const rng = createRng(77731)
+    const pick = <T>(arr: readonly T[]): T => arr[Math.floor(rng() * arr.length)]
+
+    await import('./index')
+    const { applicationStore } = await import('../state')
+    const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } = await import('./api-handlers')
+
+    const trackUris = ['spotify:track:inv-t0', 'spotify:track:inv-t1', 'spotify:track:inv-t2']
+    handleSpotifyTrackDataV2(
+      trackUris.map((uri, idx) => ({
+        uri,
+        name: `Track ${idx}`,
+        albumOfTrack: {
+          uri: `spotify:album:inv-${idx}`,
+          name: `Album ${idx}`,
+          coverArt: {
+            sources: [{ width: 300, height: 300, url: `https://i.scdn.co/image/t${idx}` }]
+          }
+        },
+        artists: {
+          items: [{ uri: `spotify:artist:inv-${idx}`, profile: { name: `Artist ${idx}` } }]
+        }
+      }))
+    )
+
+    const badMetaValues: unknown[] = [123, null, {}, ['x'], true, 'valid-string']
+    let ts = 50_000
+    let seq = 0
+
+    for (let step = 0; step < 60; step++) {
+      ts += 100
+      seq += 1
+      const roll = rng()
+      if (roll < 0.35) {
+        // Play a warm track near its Mix fade-out window
+        const uri = pick(trackUris)
+        handleSpotifyPlayerState({
+          timestamp: String(ts),
+          is_playing: true,
+          is_paused: false,
+          position_as_of_timestamp: '172000',
+          duration: '180000',
+          playback_speed: 1,
+          playback_id: `pb-warm-${seq}`,
+          context_uri: rng() < 0.3 ? '__proto__' : 'spotify:playlist:inv-pl',
+          track: {
+            uri,
+            metadata: {
+              'audio.fade_out_start_time': '170000',
+              'audio.fade_out_duration': '8000'
+            }
+          }
+        })
+      } else if (roll < 0.65) {
+        // Switch to an unresolvable cold track and let the 2s unhealthy fallback expire
+        const coldUri = `spotify:track:inv-cold-${seq}`
+        handleSpotifyPlayerState({
+          timestamp: String(ts),
+          is_playing: true,
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '180000',
+          playback_speed: 1,
+          playback_id: `pb-cold-${seq}`,
+          track: { uri: coldUri }
+        })
+        await vi.advanceTimersByTimeAsync(2_100)
+        ts += 2_100
+        expect(applicationStore.getState().isStateHealthy).toBe(true)
+        expect(applicationStore.getState().current).toBeNull()
+
+        // Immediately follow with a warm track carrying Mix fade-in metadata:
+        // must NEVER bridge a pre-gap track directly into this post-gap track!
+        const nextUri = pick(trackUris)
+        ts += 50
+        handleSpotifyPlayerState({
+          timestamp: String(ts),
+          is_playing: true,
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '180000',
+          playback_speed: 1,
+          playback_id: `pb-post-cold-${seq}`,
+          track: {
+            uri: nextUri,
+            metadata: {
+              'audio.fade_overlap': '8000',
+              'audio.fade_in_start_time': '0',
+              'audio.fade_in_duration': '8000'
+            }
+          }
+        })
+        const afterPostCold = applicationStore.getState()
+        expect(afterPostCold.current?.uri).toBe(nextUri)
+        expect(afterPostCold.transition?.status).not.toBe('active')
+      } else {
+        // Fuzz unsanitized metadata / next_tracks / context_uri payloads
+        const fuzzMeta = Object.assign(
+          Object.create(null),
+          JSON.parse('{"__proto__":{"fuzzPolluted":true},"constructor":"x","prototype":"y"}'),
+          {
+            title: pick(badMetaValues),
+            artist_names: pick(badMetaValues),
+            media_type: pick(badMetaValues),
+            content_type: pick(badMetaValues)
+          }
+        )
+        expect(() =>
+          handleSpotifyPlayerState({
+            timestamp: String(ts),
+            is_playing: true,
+            is_paused: false,
+            position_as_of_timestamp: '0',
+            duration: '180000',
+            playback_id: `pb-fuzz-${seq}`,
+            context_uri: pick(['__proto__', 'constructor', 'prototype', 'spotify:playlist:ok']),
+            track: {
+              uri: pick([...trackUris, 'spotify:episode:fuzz-ep', 'spotify:chapter:fuzz-ch']),
+              metadata: fuzzMeta
+            },
+            next_tracks: [
+              null,
+              { uri: '__proto__' },
+              { uri: 'spotify:track:fuzz-q', metadata: fuzzMeta }
+            ]
+          })
+        ).not.toThrow()
+        expect(({} as Record<string, unknown>).fuzzPolluted).toBeUndefined()
+      }
+    }
+  })
 })

@@ -2397,4 +2397,226 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
       }
     }
   )
+
+  spotiTest(
+    '[S2-H1] resolver safely handles non-string metadata fields and unsafe queue URIs without TypeError',
+    async () => {
+      await import('./index')
+      const { applicationStore } = await import('../state')
+
+      const badMeta = JSON.parse(
+        '{"__proto__":{"polluted":true},"title":"Fallback Track","artist_names":42,"artist_name":{"bad":1},"media_type":123,"content_type":{},"album_uri":999,"album_title":["bad"],"show_uri":false,"show_name":456}'
+      )
+
+      expect(() =>
+        applicationStore.setState({
+          serverLastUpdatedAt: 1_000,
+          currentTrackUri: 'spotify:track:unsanitized-direct',
+          currentPlaybackId: 'pb-unsanitized',
+          currentTrackMetadata: badMeta,
+          queueNextTracks: [
+            { uri: '__proto__', metadata: { title: 'Poison' } },
+            { uri: 'constructor', metadata: { title: 'Poison 2' } },
+            { uri: 'spotify:episode:ep-unsanitized', metadata: badMeta },
+            { uri: 'spotify:chapter:ch-unsanitized', metadata: badMeta }
+          ]
+        })
+      ).not.toThrow()
+
+      const s = applicationStore.getState()
+      expect(s.current).toMatchObject({
+        type: 'track',
+        uri: 'spotify:track:unsanitized-direct',
+        name: 'Fallback Track',
+        album: { uri: null, name: '' },
+        artists: []
+      })
+      expect(s.queue).toHaveLength(2)
+      expect(s.queue[0]).toMatchObject({
+        type: 'episode',
+        uri: 'spotify:episode:ep-unsanitized',
+        name: 'Fallback Track',
+        show: { uri: null, name: '', publisher: null }
+      })
+      expect(s.queue[1]).toMatchObject({
+        type: 'chapter',
+        uri: 'spotify:chapter:ch-unsanitized',
+        name: 'Fallback Track',
+        audiobook: { uri: null, name: '', authors: [] }
+      })
+    }
+  )
+
+  spotiTest(
+    '[S2-M4] unresolvable track after 2s UNHEALTHY_FALLBACK_MS timeout clears lastCommittedOutgoing so Track A cannot pair into Track B',
+    async () => {
+      vi.useFakeTimers()
+      try {
+        await import('./index')
+        const { handleSpotifyPlayerState, handleSpotifyTrackDataV2 } =
+          await import('./api-handlers')
+        const { applicationStore } = await import('../state')
+
+        const trackA = 'spotify:track:m4-track-a'
+        const trackU = 'spotify:track:m4-unresolvable'
+        const trackB = 'spotify:track:m4-track-b'
+
+        handleSpotifyTrackDataV2([
+          {
+            uri: trackA,
+            name: 'Track A',
+            albumOfTrack: {
+              uri: 'spotify:album:m4-a',
+              name: 'Album A',
+              coverArt: {
+                sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/m4a' }]
+              }
+            },
+            artists: { items: [{ uri: 'spotify:artist:m4', profile: { name: 'Artist M4' } }] }
+          },
+          {
+            uri: trackB,
+            name: 'Track B',
+            albumOfTrack: {
+              uri: 'spotify:album:m4-b',
+              name: 'Album B',
+              coverArt: {
+                sources: [{ width: 300, height: 300, url: 'https://i.scdn.co/image/m4b' }]
+              }
+            },
+            artists: { items: [{ uri: 'spotify:artist:m4', profile: { name: 'Artist M4' } }] }
+          }
+        ])
+
+        // 1. Play Track A near its Mix fade-out window (sets lastCommittedOutgoing = Track A)
+        handleSpotifyPlayerState({
+          timestamp: '10000',
+          is_playing: true,
+          is_paused: false,
+          position_as_of_timestamp: '172000',
+          duration: '180000',
+          playback_speed: 1,
+          playback_id: 'pb-m4-a',
+          track: {
+            uri: trackA,
+            metadata: {
+              'audio.fade_out_start_time': '170000',
+              'audio.fade_out_duration': '8000'
+            }
+          }
+        })
+        expect(applicationStore.getState().current?.uri).toBe(trackA)
+        expect(applicationStore.getState().isStateHealthy).toBe(true)
+
+        // 2. Switch to completely unresolvable Track U (no trackMap, no meta.title)
+        handleSpotifyPlayerState({
+          timestamp: '10100',
+          is_playing: true,
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '180000',
+          playback_speed: 1,
+          playback_id: 'pb-m4-u',
+          track: { uri: trackU }
+        })
+        expect(applicationStore.getState().isStateHealthy).toBe(false)
+
+        // 3. After 2s unhealthy fallback timeout, Track U times out with current === null
+        await vi.advanceTimersByTimeAsync(2_100)
+        expect(applicationStore.getState().isStateHealthy).toBe(true)
+        expect(applicationStore.getState().current).toBeNull()
+
+        // 4. Now Track B starts with Mix fade-in metadata: MUST NOT pair Track A -> Track B!
+        handleSpotifyPlayerState({
+          timestamp: '12200',
+          is_playing: true,
+          is_paused: false,
+          position_as_of_timestamp: '0',
+          duration: '180000',
+          playback_speed: 1,
+          playback_id: 'pb-m4-b',
+          track: {
+            uri: trackB,
+            metadata: {
+              'audio.fade_overlap': '8000',
+              'audio.fade_in_start_time': '0',
+              'audio.fade_in_duration': '8000'
+            }
+          }
+        })
+        const afterB = applicationStore.getState()
+        expect(afterB.current?.uri).toBe(trackB)
+        expect(afterB.transition).toBeNull()
+      } finally {
+        vi.useRealTimers()
+      }
+    }
+  )
+
+  spotiTest(
+    '[S2-L3] trims episode show metadata and skips whitespace-only fallbacks like chapters',
+    async () => {
+      await import('./index')
+      const { handleSpotifyPlayerState } = await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      handleSpotifyPlayerState({
+        timestamp: '100',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '1200000',
+        playback_id: 'pb-ep-trim',
+        track: {
+          uri: 'spotify:episode:epTrim1',
+          metadata: {
+            title: 'Episode 1',
+            album_uri: '   ',
+            show_uri: '  spotify:show:trimmedShow  ',
+            album_title: '  \t  ',
+            show_name: '  Daily Tech  ',
+            artist_name: '  Podcast Network  '
+          }
+        }
+      })
+
+      expect(applicationStore.getState().current).toMatchObject({
+        type: 'episode',
+        uri: 'spotify:episode:epTrim1',
+        name: 'Episode 1',
+        show: {
+          uri: 'spotify:show:trimmedShow',
+          name: 'Daily Tech',
+          publisher: 'Podcast Network'
+        }
+      })
+
+      // Whitespace-only artist_name collapses to null publisher
+      handleSpotifyPlayerState({
+        timestamp: '200',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '1200000',
+        playback_id: 'pb-ep-trim-2',
+        track: {
+          uri: 'spotify:episode:epTrim2',
+          metadata: {
+            title: 'Episode 2',
+            album_title: '   ',
+            show_name: '   ',
+            artist_name: '   '
+          }
+        }
+      })
+
+      expect(applicationStore.getState().current).toMatchObject({
+        type: 'episode',
+        uri: 'spotify:episode:epTrim2',
+        show: {
+          uri: null,
+          name: '',
+          publisher: null
+        }
+      })
+    }
+  )
 })
