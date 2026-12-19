@@ -519,4 +519,183 @@ describe('auto-update orchestration', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it('M1: late rejection or delayed error from a cancelled/superseded download (even without cancellationToken) does not disarm a subsequent channel download', async () => {
+    setPlatform('win32')
+    let rejectDownload1!: (err: Error) => void
+    let resolveDownload2!: (val: unknown) => void
+
+    mockCheckForUpdates
+      .mockResolvedValueOnce({
+        isUpdateAvailable: true,
+        updateInfo: { version: '2.1.0-beta.1' }
+        // No cancellationToken (undefined -> previously activeDownloadToken === null collided!)
+      })
+      .mockResolvedValueOnce({
+        isUpdateAvailable: true,
+        updateInfo: { version: '2.0.0' }
+        // Also no cancellationToken
+      })
+
+    mockDownloadUpdate
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectDownload1 = reject
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveDownload2 = resolve
+          })
+      )
+
+    const { initAutoUpdate, isSelfUpdateReady } = await import('./auto-update')
+    const { applicationStore } = await import('./state')
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, receiveBetaUpdates: true }
+    }))
+    initAutoUpdate()
+
+    await vi.waitFor(() => {
+      expect(mockDownloadUpdate).toHaveBeenCalledTimes(1)
+    })
+
+    // User opts out of beta while beta download 1 is in flight -> cancels download 1 and starts stable download 2
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, receiveBetaUpdates: false }
+    }))
+
+    await vi.waitFor(() => {
+      expect(mockCheckForUpdates).toHaveBeenCalledTimes(2)
+      expect(mockDownloadUpdate).toHaveBeenCalledTimes(2)
+    })
+
+    // Simulate download 1 finishing cancellation/failure AFTER download 2 is active,
+    // plus a delayed 'error' event from electron-updater.
+    rejectDownload1(new Error('cancelled'))
+    fakeAutoUpdater.emit('error', new Error('delayed abort from cancelled download 1'))
+    await new Promise((r) => setTimeout(r, 10))
+
+    // Stable download 2 completes -> must still arm staged state & autoInstallOnAppQuit!
+    fakeAutoUpdater.emit('update-available', { version: '2.0.0' })
+    fakeAutoUpdater.emit('update-downloaded', { version: '2.0.0' })
+    resolveDownload2([])
+    await new Promise((r) => setTimeout(r, 10))
+
+    expect(fakeAutoUpdater.autoInstallOnAppQuit).toBe(true)
+    expect(applicationStore.getState().isUpdateAvailable).toBe(true)
+    expect(applicationStore.getState().isUpdateDownloaded).toBe(true)
+    expect(isSelfUpdateReady()).toBe(true)
+
+    // Subsequent late error from download 1 must not disarm staged 2.0.0
+    fakeAutoUpdater.emit('error', new Error('stray late error'))
+    expect(fakeAutoUpdater.autoInstallOnAppQuit).toBe(true)
+    expect(applicationStore.getState().isUpdateDownloaded).toBe(true)
+  })
+
+  it('M1: delayed error event during active channel download with cancellationToken does not disarm staged update', async () => {
+    setPlatform('win32')
+    const cancelSpy1 = vi.fn()
+    let rejectDownload1!: (err: Error) => void
+
+    mockCheckForUpdates
+      .mockResolvedValueOnce({
+        isUpdateAvailable: true,
+        updateInfo: { version: '2.1.0-beta.1' },
+        cancellationToken: { cancel: cancelSpy1 }
+      })
+      .mockResolvedValueOnce({
+        isUpdateAvailable: true,
+        updateInfo: { version: '2.0.0' },
+        cancellationToken: { cancel: vi.fn() }
+      })
+
+    mockDownloadUpdate
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectDownload1 = reject
+          })
+      )
+      .mockImplementationOnce(() => new Promise(() => {}))
+
+    const { initAutoUpdate } = await import('./auto-update')
+    const { applicationStore } = await import('./state')
+
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, receiveBetaUpdates: true }
+    }))
+    initAutoUpdate()
+
+    await vi.waitFor(() => {
+      expect(mockDownloadUpdate).toHaveBeenCalledTimes(1)
+    })
+
+    // Opt out of beta -> cancels download 1 and starts download 2
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, receiveBetaUpdates: false }
+    }))
+    expect(cancelSpy1).toHaveBeenCalledTimes(1)
+
+    await vi.waitFor(() => {
+      expect(mockDownloadUpdate).toHaveBeenCalledTimes(2)
+    })
+
+    // Delayed error + rejection from download 1 arrive while download 2 is in flight
+    fakeAutoUpdater.emit('error', new Error('aborted'))
+    rejectDownload1(new Error('cancelled'))
+    await new Promise((r) => setTimeout(r, 10))
+
+    // Stale disallowed beta event arriving late while stable download 2 is in flight must be ignored
+    fakeAutoUpdater.emit('update-downloaded', { version: '2.1.0-beta.1' })
+
+    // Stable download 2 completes -> arms cleanly
+    fakeAutoUpdater.emit('update-downloaded', { version: '2.0.0' })
+    expect(fakeAutoUpdater.autoInstallOnAppQuit).toBe(true)
+    expect(applicationStore.getState().isUpdateDownloaded).toBe(true)
+    expect(applicationStore.getState().isUpdateAvailable).toBe(true)
+  })
+
+  it('[M3] late disallowed update-available preserves an already-staged valid update, while disallowed update-downloaded still disarms autoInstallOnAppQuit', async () => {
+    setPlatform('win32')
+    mockCheckForUpdates.mockResolvedValueOnce({
+      isUpdateAvailable: true,
+      updateInfo: { version: '2.0.0' },
+      cancellationToken: { cancel: vi.fn() }
+    })
+    mockDownloadUpdate.mockResolvedValueOnce(['installer.exe'])
+
+    const { initAutoUpdate, isSelfUpdateReady } = await import('./auto-update')
+    const { applicationStore } = await import('./state')
+
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, receiveBetaUpdates: false }
+    }))
+    initAutoUpdate()
+
+    await vi.waitFor(() => {
+      expect(mockDownloadUpdate).toHaveBeenCalledTimes(1)
+    })
+
+    // Valid stable 2.0.0 finishes downloading and is staged
+    fakeAutoUpdater.emit('update-downloaded', { version: '2.0.0' })
+    expect(fakeAutoUpdater.autoInstallOnAppQuit).toBe(true)
+    expect(isSelfUpdateReady()).toBe(true)
+    expect(applicationStore.getState().isUpdateDownloaded).toBe(true)
+
+    // A stray disallowed update-available event (does not touch downloadedUpdateHelper) must NOT wipe staged 2.0.0
+    fakeAutoUpdater.emit('update-available', { version: '2.1.0-beta.1' })
+    expect(fakeAutoUpdater.autoInstallOnAppQuit).toBe(true)
+    expect(isSelfUpdateReady()).toBe(true)
+    expect(applicationStore.getState().isUpdateDownloaded).toBe(true)
+
+    // By contrast, a disallowed update-downloaded event means electron-updater overwrote
+    // its pending installer file with the disallowed build -> MUST disarm autoInstallOnAppQuit!
+    fakeAutoUpdater.emit('update-downloaded', { version: '2.1.0-beta.1' })
+    expect(fakeAutoUpdater.autoInstallOnAppQuit).toBe(false)
+    expect(isSelfUpdateReady()).toBe(false)
+    expect(applicationStore.getState().isUpdateDownloaded).toBe(false)
+  })
 })

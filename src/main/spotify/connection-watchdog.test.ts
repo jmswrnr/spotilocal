@@ -393,4 +393,357 @@ describe('SpotifyConnectionWatchdog', () => {
 
     watchdog.stop()
   })
+
+  it('H2: recovers offline login/logout load-failed when isLoggedIn is false once back online, while keeping other checks gated', () => {
+    const { watchdog, recover, snapshot, setOnline, setOnSpotifyPage } = createHarness({
+      isLoggedIn: false
+    })
+    watchdog.start()
+    setOnSpotifyPage(false)
+
+    // Without load failure, logged-out state never triggers resume/unlock/dealer/idle/overrun recovery
+    watchdog.onResume()
+    watchdog.onUnlockScreen()
+    watchdog.onDealerClose(0)
+    vi.advanceTimersByTime(
+      POST_WAKE_DELAY_MS + DEALER_SILENT_TIMEOUT_MS + PAUSED_SILENCE_REFRESH_MS
+    )
+    expect(recover).not.toHaveBeenCalled()
+
+    // Offline did-fail-load during logout/login while isLoggedIn === false
+    setOnline(false)
+    watchdog.onDidFailLoad(-106, true, 'https://accounts.spotify.com/login')
+    vi.advanceTimersByTime(WATCHDOG_TICK_MS * 2)
+    expect(recover).not.toHaveBeenCalled()
+
+    // Connectivity returns -> recovers with mode 'login' even though isLoggedIn is still false
+    setOnline(true)
+    watchdog.onNetworkOnline()
+    vi.advanceTimersByTime(POST_UNLOCK_DELAY_MS)
+    expect(recover).toHaveBeenCalledTimes(1)
+    expect(recover).toHaveBeenCalledWith('login', 'load-failed')
+
+    // Successful load of Spotify login/player page clears hasMainFrameLoadFailed so it stops looping
+    watchdog.onDidFinishLoad(true, true)
+    vi.advanceTimersByTime(RECOVERY_BACKOFF_MS[1] + WATCHDOG_TICK_MS)
+    expect(recover).toHaveBeenCalledTimes(1)
+
+    // Also recovers via periodic tick when online returns without an explicit online event
+    setOnline(false)
+    watchdog.onDidFailLoad(-106, true, 'https://accounts.spotify.com/login')
+    vi.advanceTimersByTime(WATCHDOG_TICK_MS)
+    expect(recover).toHaveBeenCalledTimes(1)
+    setOnline(true)
+    vi.advanceTimersByTime(WATCHDOG_TICK_MS)
+    expect(recover).toHaveBeenCalledTimes(2)
+    expect(recover).toHaveBeenLastCalledWith('login', 'load-failed')
+    expect(snapshot.isLoggedIn).toBe(false)
+
+    watchdog.stop()
+  })
+
+  it('H3: backward wall-clock jumps do not wedge recovery backoff or disconnect timers while preserving forward timer-stall detection', () => {
+    const { watchdog, recover } = createHarness()
+    watchdog.start()
+    watchdog.onDealerOpen(1)
+    watchdog.onDealerActivity(1)
+
+    // Trigger an initial recovery
+    watchdog.onDealerClose(0)
+    vi.advanceTimersByTime(DEALER_DISCONNECT_GRACE_MS + WATCHDOG_TICK_MS)
+    expect(recover).toHaveBeenCalledTimes(1)
+    expect(recover).toHaveBeenLastCalledWith('reload', 'dealer-disconnected')
+
+    // Jump wall clock BACKWARD by 1 hour (e.g. NTP sync / manual clock fix)
+    vi.setSystemTime(Date.now() - 3_600_000)
+
+    // Advance monotonic timers past backoff + silent timeout -> watchdog must NOT be wedged
+    vi.advanceTimersByTime(DEALER_SILENT_TIMEOUT_MS + WATCHDOG_TICK_MS)
+    expect(recover).toHaveBeenCalledTimes(2)
+    expect(recover).toHaveBeenLastCalledWith('login', 'dealer-silent')
+
+    // Forward wall-clock jump (sleep without intermediate ticks) still triggers timer-stall
+    vi.setSystemTime(Date.now() + TIMER_STALL_THRESHOLD_MS + 10_000)
+    watchdog.tick()
+    vi.advanceTimersByTime(POST_WAKE_DELAY_MS)
+    expect(recover).toHaveBeenCalledTimes(3)
+    expect(recover).toHaveBeenLastCalledWith('reload', 'timer-stall')
+
+    watchdog.stop()
+  })
+
+  it('M2: HTTP connect-state without an open active Dealer WS does not reset consecutiveRecoveries, allowing escalation to login', () => {
+    const { watchdog, recover } = createHarness()
+    watchdog.start()
+    watchdog.onDealerOpen(1)
+    watchdog.onDealerActivity(1)
+
+    // Attempt 1: Dealer goes silent -> recovers with 'reload'
+    vi.advanceTimersByTime(DEALER_SILENT_TIMEOUT_MS + WATCHDOG_TICK_MS)
+    expect(recover).toHaveBeenCalledTimes(1)
+    expect(recover).toHaveBeenLastCalledWith('reload', 'dealer-silent')
+
+    // Reloaded page fetches HTTP connect-state, but Dealer WS never opens
+    watchdog.onDidFinishLoad(true, true)
+    watchdog.onConnectStateReceived('http')
+
+    // Attempt 2 must still escalate to 'login' (not get stuck in 'reload' loop)
+    vi.advanceTimersByTime(DEALER_SILENT_TIMEOUT_MS + WATCHDOG_TICK_MS)
+    expect(recover).toHaveBeenCalledTimes(2)
+    expect(recover).toHaveBeenLastCalledWith('login', 'dealer-silent')
+
+    watchdog.stop()
+  })
+
+  it('M4: onRenderProcessGone clears pendingRecoveryReason and onDidFinishLoad resets stale dealerOpenCount', () => {
+    const { watchdog, recover, setOnline } = createHarness()
+    watchdog.start()
+    watchdog.onDealerOpen(1)
+    watchdog.onDealerActivity(1)
+
+    // Arm an offline-deferred recovery, then crash renderer before going online
+    setOnline(false)
+    watchdog.onResume()
+    vi.advanceTimersByTime(POST_WAKE_DELAY_MS)
+    expect(recover).not.toHaveBeenCalled()
+
+    watchdog.onRenderProcessGone()
+    setOnline(true)
+    watchdog.onNetworkOnline()
+    vi.advanceTimersByTime(POST_UNLOCK_DELAY_MS)
+    expect(recover).not.toHaveBeenCalled()
+
+    // Stale dealerOpenCount=1 from before reload must be cleared on fresh main-frame load,
+    // so a subsequent close(0) or silent timeout behaves cleanly; subframe load is ignored.
+    watchdog.onDealerOpen(1)
+    watchdog.onDidFinishLoad(true, false) // subframe: ignored
+    watchdog.onDealerClose(0)
+    vi.advanceTimersByTime(DEALER_DISCONNECT_GRACE_MS + WATCHDOG_TICK_MS)
+    expect(recover).toHaveBeenCalledTimes(1)
+    expect(recover).toHaveBeenLastCalledWith('reload', 'dealer-disconnected')
+
+    // Fresh main-frame load resets dealerOpenCount to 0 and clears dealerDisconnectedSince
+    watchdog.onDealerOpen(2)
+    watchdog.onDealerClose(0)
+    watchdog.onDidFinishLoad(true, true)
+    vi.advanceTimersByTime(DEALER_DISCONNECT_GRACE_MS + WATCHDOG_TICK_MS)
+    // Should NOT fire dealer-disconnected because dealerDisconnectedSince was cleared on fresh load
+    expect(recover).toHaveBeenCalledTimes(1)
+
+    watchdog.stop()
+  })
+
+  it('C1-M1: onRenderProcessGone and onDidFinishLoad(true) reset the dealer silence window so >2m uptime does not trigger immediate dealer-silent recovery', () => {
+    const { watchdog, recover } = createHarness()
+    watchdog.start()
+    watchdog.onDealerOpen(1)
+    watchdog.onDealerActivity(1)
+
+    // Accumulate > 2 minutes of healthy uptime
+    for (let i = 0; i < 5; i++) {
+      vi.advanceTimersByTime(30_000)
+      watchdog.onDealerActivity(1)
+    }
+    expect(recover).not.toHaveBeenCalled()
+
+    // Renderer crashes -> resets dealer silence window so subsequent ticks don't immediately fire dealer-silent
+    watchdog.onRenderProcessGone()
+    vi.advanceTimersByTime(WATCHDOG_TICK_MS * 3)
+    expect(recover).not.toHaveBeenCalled()
+
+    // Fresh main-frame Spotify load also resets the dealer silence window
+    watchdog.onDidFinishLoad(true, true)
+    vi.advanceTimersByTime(DEALER_SILENT_TIMEOUT_MS - WATCHDOG_TICK_MS)
+    expect(recover).not.toHaveBeenCalled()
+
+    // Full DEALER_SILENT_TIMEOUT_MS with zero dealer activity after load DOES trigger dealer-silent
+    vi.advanceTimersByTime(WATCHDOG_TICK_MS * 2)
+    expect(recover).toHaveBeenCalledTimes(1)
+    expect(recover).toHaveBeenCalledWith('reload', 'dealer-silent')
+
+    watchdog.stop()
+  })
+
+  it('C1-M2: onResume counts wall-clock sleep toward recovery debounce when monotonicNow pauses during system sleep', () => {
+    let monoMs = 0
+    const recover = vi.fn()
+    const watchdog = new SpotifyConnectionWatchdog({
+      monotonicNow: () => monoMs,
+      isOnline: () => true,
+      getSystemIdleTime: () => 0,
+      getPlaybackSnapshot: () => ({
+        isLoggedIn: true,
+        isPlaying: false,
+        positionMs: 0,
+        durationMs: 0,
+        playbackSpeed: 0,
+        lastUpdatedAt: null
+      }),
+      isSpotifyPlayerPage: () => true,
+      isBusy: () => false,
+      recover
+    })
+
+    const advance = (ms: number) => {
+      monoMs += ms
+      vi.advanceTimersByTime(ms)
+    }
+
+    watchdog.start()
+    watchdog.onDealerOpen(1)
+    watchdog.onDealerClose(0)
+    advance(DEALER_DISCONNECT_GRACE_MS + WATCHDOG_TICK_MS)
+    expect(recover).toHaveBeenCalledTimes(1)
+    expect(recover).toHaveBeenLastCalledWith('reload', 'dealer-disconnected')
+
+    // 2s later (< MIN_RECOVERY_DEBOUNCE_MS), system suspends for 10 minutes while monotonic clock pauses
+    advance(2_000)
+    watchdog.onSuspend()
+    vi.setSystemTime(Date.now() + 10 * 60_000)
+    watchdog.onResume()
+
+    // Only 5s of monotonic time elapsed since prior recovery, but 10m of wall sleep elapsed
+    advance(POST_WAKE_DELAY_MS)
+    expect(recover).toHaveBeenCalledTimes(2)
+    expect(recover).toHaveBeenLastCalledWith('reload', 'system-resume')
+
+    watchdog.stop()
+  })
+
+  it('[H2] handles timer-stall, lock+sleep+unlock, and no-suspend resume on paused macOS monotonic clocks without double-counting on ticking clocks', () => {
+    // 1. Paused monotonic clock (macOS): timer-stall shortly after recovery must NOT be dropped by debounce
+    {
+      let monoMs = 0
+      const recover = vi.fn()
+      const watchdog = new SpotifyConnectionWatchdog({
+        monotonicNow: () => monoMs,
+        isOnline: () => true,
+        getSystemIdleTime: () => 0,
+        getPlaybackSnapshot: () => ({
+          isLoggedIn: true,
+          isPlaying: false,
+          positionMs: 0,
+          durationMs: 0,
+          playbackSpeed: 0,
+          lastUpdatedAt: null
+        }),
+        isSpotifyPlayerPage: () => true,
+        isBusy: () => false,
+        recover
+      })
+      const advanceAwake = (ms: number) => {
+        monoMs += ms
+        vi.advanceTimersByTime(ms)
+      }
+
+      watchdog.start()
+      watchdog.onDealerOpen(1)
+      watchdog.onDealerClose(0)
+      advanceAwake(DEALER_DISCONNECT_GRACE_MS + WATCHDOG_TICK_MS)
+      expect(recover).toHaveBeenCalledTimes(1)
+
+      // 2s later, Mac sleeps for 10m without powerMonitor suspend/resume events (mono pauses)
+      advanceAwake(2_000)
+      vi.setSystemTime(Date.now() + 10 * 60_000)
+      watchdog.tick()
+      advanceAwake(POST_WAKE_DELAY_MS)
+      expect(recover).toHaveBeenCalledTimes(2)
+      expect(recover).toHaveBeenLastCalledWith('reload', 'timer-stall')
+
+      // 2. lock-screen -> 5s awake -> 4h sleep (suspend) -> unlock-screen before/without resume
+      watchdog.onDealerActivity(1)
+      watchdog.onLockScreen()
+      advanceAwake(5_000)
+      watchdog.onSuspend()
+      vi.setSystemTime(Date.now() + 4 * 60 * 60_000)
+      watchdog.onUnlockScreen()
+      advanceAwake(POST_UNLOCK_DELAY_MS)
+      expect(recover).toHaveBeenCalledTimes(3)
+      expect(recover).toHaveBeenLastCalledWith('reload', 'screen-unlock')
+
+      // 3. onResume() without prior onSuspend() shortly after a recovery still fires system-resume
+      advanceAwake(2_000)
+      vi.setSystemTime(Date.now() + 10 * 60_000)
+      watchdog.onResume()
+      advanceAwake(POST_WAKE_DELAY_MS)
+      expect(recover).toHaveBeenCalledTimes(4)
+      expect(recover).toHaveBeenLastCalledWith('reload', 'system-resume')
+
+      // 4. lock-screen -> 5s awake -> 10m sleep WITHOUT suspend -> unlock-screen absorbs stall
+      //    and prevents a duplicate timer-stall on the next tick
+      watchdog.onDealerActivity(1)
+      watchdog.onLockScreen()
+      advanceAwake(5_000)
+      vi.setSystemTime(Date.now() + 10 * 60_000)
+      watchdog.onUnlockScreen()
+      advanceAwake(POST_UNLOCK_DELAY_MS)
+      expect(recover).toHaveBeenCalledTimes(5)
+      expect(recover).toHaveBeenLastCalledWith('reload', 'screen-unlock')
+
+      // Next periodic tick must NOT fire a duplicate timer-stall
+      advanceAwake(WATCHDOG_TICK_MS)
+      advanceAwake(POST_WAKE_DELAY_MS)
+      expect(recover).toHaveBeenCalledTimes(5)
+
+      watchdog.stop()
+    }
+
+    // 5. Ticking monotonic clock (Windows/Linux): sleep must NOT be double-counted into lockDurationMs
+    {
+      let monoMs = 0
+      const recover = vi.fn()
+      const watchdog = new SpotifyConnectionWatchdog({
+        monotonicNow: () => monoMs,
+        isOnline: () => true,
+        getSystemIdleTime: () => 0,
+        getPlaybackSnapshot: () => ({
+          isLoggedIn: true,
+          isPlaying: false,
+          positionMs: 0,
+          durationMs: 0,
+          playbackSpeed: 0,
+          lastUpdatedAt: null
+        }),
+        isSpotifyPlayerPage: () => true,
+        isBusy: () => false,
+        recover
+      })
+
+      watchdog.start()
+      watchdog.onDealerOpen(1)
+      watchdog.onDealerActivity(1)
+
+      // Lock, suspend for 40s (both wall and monotonic advance 40s -> < 60s LOCK_RELOAD_THRESHOLD_MS)
+      watchdog.onLockScreen()
+      watchdog.onSuspend()
+      monoMs += 40_000
+      vi.setSystemTime(Date.now() + 40_000)
+      watchdog.onUnlockScreen()
+
+      // If sleep were double-counted (40s + 40s = 80s >= 60s), screen-unlock would wrongly fire
+      monoMs += POST_UNLOCK_DELAY_MS
+      vi.advanceTimersByTime(POST_UNLOCK_DELAY_MS)
+      expect(recover).not.toHaveBeenCalled()
+
+      watchdog.stop()
+    }
+  })
+
+  it('[L4] onDidFinishLoad(true, true) resets the dealer silence window even without a preceding crash', () => {
+    const { watchdog, recover } = createHarness()
+    watchdog.start()
+    watchdog.onDealerOpen(1)
+    watchdog.onDealerActivity(1)
+
+    // Advance close to DEALER_SILENT_TIMEOUT_MS, then unsolicited main-frame reload finishes
+    vi.advanceTimersByTime(DEALER_SILENT_TIMEOUT_MS - WATCHDOG_TICK_MS)
+    expect(recover).not.toHaveBeenCalled()
+
+    watchdog.onDidFinishLoad(true, true)
+    // Stale lastDealerActivityAt from before reload must not trigger immediate dealer-silent
+    vi.advanceTimersByTime(WATCHDOG_TICK_MS * 2)
+    expect(recover).not.toHaveBeenCalled()
+
+    watchdog.stop()
+  })
 })

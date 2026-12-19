@@ -8,6 +8,7 @@ import {
   handleDealerMessageData,
   handleSpotifyJsonByPath,
   isSpotifyPlayerLocation,
+  MAX_PASSIVE_EXTENDED_METADATA_BYTES,
   MAX_PASSIVE_LYRICS_BYTES,
   parseSpotifyHttpsUrl
 } from './helpers'
@@ -238,6 +239,113 @@ describe('spotify preload boundary helpers', () => {
       second.cluster,
       'ws'
     )
+  })
+
+  it('M6: does not allow an uncompressed frame arriving in the microtask gap after gzip decompression to overtake queued frames', async () => {
+    const first = {
+      cluster: {
+        active_device_id: 'dev-1',
+        player_state: { timestamp: '1000', is_paused: false }
+      }
+    }
+    const second = {
+      cluster: {
+        active_device_id: 'dev-2',
+        player_state: { timestamp: '2000', is_paused: true }
+      }
+    }
+    const third = {
+      cluster: {
+        active_device_id: 'dev-3',
+        player_state: { timestamp: '3000', is_paused: false }
+      }
+    }
+    const firstFrame = JSON.stringify({
+      type: 'message',
+      headers: { 'Transfer-Encoding': 'gzip' },
+      payloads: [gzipSync(Buffer.from(JSON.stringify(first), 'utf-8')).toString('base64')]
+    })
+    const secondFrame = JSON.stringify({
+      type: 'message',
+      payloads: [JSON.stringify(second)]
+    })
+    const thirdFrame = JSON.stringify({
+      type: 'message',
+      payloads: [JSON.stringify(third)]
+    })
+
+    const sentDevices: string[] = []
+    const ipc = {
+      send: vi.fn((_channel: string, ...args: unknown[]) => {
+        const cluster = args[1] as { active_device_id: string } | undefined
+        if (!cluster) return
+        sentDevices.push(cluster.active_device_id)
+        if (cluster.active_device_id === 'dev-1') {
+          // Fires in the microtask gap right after frame 1 finishes while frame 2 is still queued
+          queueMicrotask(() => {
+            handleDealerMessageData(thirdFrame, ipc)
+          })
+        }
+      })
+    }
+
+    handleDealerMessageData(firstFrame, ipc)
+    handleDealerMessageData(secondFrame, ipc)
+
+    await vi.waitFor(() => {
+      expect(sentDevices).toHaveLength(3)
+    })
+    expect(sentDevices).toEqual(['dev-1', 'dev-2', 'dev-3'])
+  })
+
+  it('M6: bounds gzip Dealer decompression to MAX_PASSIVE_EXTENDED_METADATA_BYTES without poisoning the dispatch queue', async () => {
+    const ipc = { send: vi.fn() }
+    const marker = 'OVERSIZED_DEALER_GZIP_PAYLOAD'
+    const oversizedJson = JSON.stringify({
+      cluster: {
+        active_device_id: marker,
+        player_state: { timestamp: '9999', is_paused: false },
+        padding: 'x'.repeat(MAX_PASSIVE_EXTENDED_METADATA_BYTES + 4096)
+      }
+    })
+    const oversizedGz = gzipSync(Buffer.from(oversizedJson, 'utf-8')).toString('base64')
+    const oversizedFrame = JSON.stringify({
+      type: 'message',
+      headers: { 'Content-Encoding': 'gzip' },
+      payloads: [oversizedGz]
+    })
+    const validFollowup = {
+      cluster: {
+        active_device_id: 'dev-valid',
+        player_state: { timestamp: '5000', is_paused: false }
+      }
+    }
+    const validFrame = JSON.stringify({
+      type: 'message',
+      payloads: [JSON.stringify(validFollowup)]
+    })
+
+    const parseSpy = vi.spyOn(JSON, 'parse')
+    try {
+      handleDealerMessageData(oversizedFrame, ipc)
+      handleDealerMessageData(validFrame, ipc)
+
+      await vi.waitFor(() => {
+        expect(ipc.send).toHaveBeenCalledTimes(1)
+      })
+      expect(ipc.send).toHaveBeenCalledWith(
+        'spotify-player-state',
+        validFollowup.cluster.player_state,
+        validFollowup.cluster,
+        'ws'
+      )
+      const parsedOversized = parseSpy.mock.calls.filter(
+        ([arg]) => typeof arg === 'string' && arg.includes(marker)
+      )
+      expect(parsedOversized).toHaveLength(0)
+    } finally {
+      parseSpy.mockRestore()
+    }
   })
 
   it('validates Spotify player location strictly for preload origin gating', () => {

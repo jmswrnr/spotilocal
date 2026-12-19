@@ -23,6 +23,7 @@ export interface SpotifyPlaybackSnapshot {
 
 export interface SpotifyConnectionWatchdogDeps {
   now?: () => number
+  monotonicNow?: () => number
   isOnline: () => boolean
   getSystemIdleTime: () => number
   getPlaybackSnapshot: () => SpotifyPlaybackSnapshot
@@ -54,21 +55,27 @@ const CHROMIUM_ERR_ABORTED = -3
 
 export class SpotifyConnectionWatchdog {
   private readonly now: () => number
+  private readonly monotonicNow: () => number
   private readonly deps: SpotifyConnectionWatchdogDeps
 
   private startedAt: number
   private lastTickAt: number
+  private lastTickMonoAt: number
   private intervalHandle: ReturnType<typeof setInterval> | null = null
   private delayedTimer: ReturnType<typeof setTimeout> | null = null
   private delayedReason: SpotifyRecoveryReason | null = null
   private delayedScheduledAt: number | null = null
 
   private isSuspended = false
+  private suspendedWallAt: number | null = null
+  private suspendedMonoAt: number | null = null
+  private totalObservedSleepMs = 0
   private lockedAt: number | null = null
   private prevIdleSec = 0
   private wasLongIdle = false
 
   private dealerOpenCount = 0
+  private dealerWindowStartAt: number
   private dealerDisconnectedSince: number | null = null
   private lastDealerActivityAt: number | null = null
   private lastConnectStateAt: number | null = null
@@ -83,18 +90,44 @@ export class SpotifyConnectionWatchdog {
   constructor(deps: SpotifyConnectionWatchdogDeps) {
     this.deps = deps
     this.now = deps.now ?? (() => Date.now())
-    const t = this.now()
-    this.startedAt = t
-    this.lastTickAt = t
+    this.monotonicNow = deps.monotonicNow ?? (() => performance.now())
+    const wallNow = this.now()
+    const monoNow = this.monotonicNow()
+    const effNow = this.effectiveNow(monoNow)
+    this.startedAt = effNow
+    this.dealerWindowStartAt = effNow
+    this.lastTickAt = wallNow
+    this.lastTickMonoAt = monoNow
+  }
+
+  private effectiveNow(rawMonoNow = this.monotonicNow()): number {
+    return rawMonoNow + this.totalObservedSleepMs
+  }
+
+  private absorbUncountedSleep(
+    refWall: number,
+    refMono: number,
+    wallNow: number,
+    monoNow: number
+  ): void {
+    const wallDelta = Math.max(0, wallNow - refWall)
+    const monoDelta = Math.max(0, monoNow - refMono)
+    if (wallDelta > monoDelta) {
+      this.totalObservedSleepMs += wallDelta - monoDelta
+    }
   }
 
   start(): void {
     if (this.intervalHandle !== null) {
       return
     }
-    const t = this.now()
-    this.startedAt = t
-    this.lastTickAt = t
+    const wallNow = this.now()
+    const monoNow = this.monotonicNow()
+    const effNow = this.effectiveNow(monoNow)
+    this.startedAt = effNow
+    this.dealerWindowStartAt = effNow
+    this.lastTickAt = wallNow
+    this.lastTickMonoAt = monoNow
     this.intervalHandle = setInterval(() => this.tick(), WATCHDOG_TICK_MS)
     this.intervalHandle.unref?.()
   }
@@ -110,13 +143,25 @@ export class SpotifyConnectionWatchdog {
   onSuspend(): void {
     this.isSuspended = true
     this.clearDelayedTimer()
-    this.lastTickAt = this.now()
+    const wallNow = this.now()
+    const monoNow = this.monotonicNow()
+    this.lastTickAt = wallNow
+    this.lastTickMonoAt = monoNow
+    this.suspendedWallAt = wallNow
+    this.suspendedMonoAt = monoNow
   }
 
   onResume(): void {
-    const t = this.now()
+    const wallNow = this.now()
+    const monoNow = this.monotonicNow()
     this.isSuspended = false
-    this.lastTickAt = t
+    const refWall = this.suspendedWallAt ?? this.lastTickAt
+    const refMono = this.suspendedMonoAt ?? this.lastTickMonoAt
+    this.absorbUncountedSleep(refWall, refMono, wallNow, monoNow)
+    this.suspendedWallAt = null
+    this.suspendedMonoAt = null
+    this.lastTickAt = wallNow
+    this.lastTickMonoAt = monoNow
     this.lockedAt = null
     this.wasLongIdle = false
     this.consecutiveRecoveries = 0
@@ -125,13 +170,26 @@ export class SpotifyConnectionWatchdog {
   }
 
   onLockScreen(): void {
-    this.lockedAt = this.now()
+    this.lockedAt = this.effectiveNow()
   }
 
   onUnlockScreen(): void {
-    const t = this.now()
+    const wallNow = this.now()
+    const monoNow = this.monotonicNow()
     this.isSuspended = false
-    const lockDurationMs = this.lockedAt !== null ? Math.max(0, t - this.lockedAt) : null
+    if (this.suspendedWallAt !== null && this.suspendedMonoAt !== null) {
+      this.absorbUncountedSleep(this.suspendedWallAt, this.suspendedMonoAt, wallNow, monoNow)
+      this.suspendedWallAt = null
+      this.suspendedMonoAt = null
+      this.lastTickAt = wallNow
+      this.lastTickMonoAt = monoNow
+    } else if (wallNow >= this.lastTickAt && wallNow - this.lastTickAt > TIMER_STALL_THRESHOLD_MS) {
+      this.absorbUncountedSleep(this.lastTickAt, this.lastTickMonoAt, wallNow, monoNow)
+      this.lastTickAt = wallNow
+      this.lastTickMonoAt = monoNow
+    }
+    const now = this.effectiveNow(monoNow)
+    const lockDurationMs = this.lockedAt !== null ? Math.max(0, now - this.lockedAt) : null
     this.lockedAt = null
     this.wasLongIdle = false
 
@@ -139,7 +197,7 @@ export class SpotifyConnectionWatchdog {
     if (
       this.delayedReason === 'system-resume' ||
       this.delayedReason === 'timer-stall' ||
-      (this.lastRecoveryAt !== null && t - this.lastRecoveryAt < RECENT_RECOVERY_DEDUPE_MS)
+      (this.lastRecoveryAt !== null && now - this.lastRecoveryAt < RECENT_RECOVERY_DEDUPE_MS)
     ) {
       return
     }
@@ -164,7 +222,9 @@ export class SpotifyConnectionWatchdog {
 
   onNetworkOnline(): void {
     if (this.pendingRecoveryReason !== null || this.hasMainFrameLoadFailed) {
-      const reason = this.pendingRecoveryReason ?? 'pending-online'
+      const reason =
+        this.pendingRecoveryReason ??
+        (this.hasMainFrameLoadFailed ? 'load-failed' : 'pending-online')
       this.consecutiveRecoveries = 0
       this.loggedOfflineDeferral = false
       this.scheduleDelayedRecovery(POST_UNLOCK_DELAY_MS, reason)
@@ -183,18 +243,27 @@ export class SpotifyConnectionWatchdog {
     )
   }
 
-  onDidFinishLoad(isSpotifyPage: boolean): void {
+  onDidFinishLoad(isSpotifyPage: boolean, isMainFrame = true): void {
+    if (!isMainFrame) {
+      return
+    }
+    this.dealerOpenCount = 0
+    this.dealerDisconnectedSince = null
     if (isSpotifyPage) {
       this.hasMainFrameLoadFailed = false
+      this.dealerWindowStartAt = this.effectiveNow()
     }
   }
 
   onRenderProcessGone(): void {
     this.clearDelayedTimer()
     this.dealerOpenCount = 0
+    this.dealerWindowStartAt = this.effectiveNow()
     this.dealerDisconnectedSince = null
     this.lastDealerActivityAt = null
     this.hasMainFrameLoadFailed = false
+    this.pendingRecoveryReason = null
+    this.loggedOfflineDeferral = false
   }
 
   onLogoutStart(): void {
@@ -207,10 +276,10 @@ export class SpotifyConnectionWatchdog {
   }
 
   onDealerOpen(openCount: number): void {
-    const t = this.now()
+    const now = this.effectiveNow()
     this.dealerOpenCount = Math.max(1, Math.floor(openCount) || 1)
     this.dealerDisconnectedSince = null
-    this.lastDealerActivityAt = t
+    this.lastDealerActivityAt = now
     if (
       this.pendingRecoveryReason === 'dealer-disconnected' ||
       this.pendingRecoveryReason === 'dealer-silent'
@@ -221,11 +290,11 @@ export class SpotifyConnectionWatchdog {
   }
 
   onDealerActivity(openCount: number): void {
-    const t = this.now()
+    const now = this.effectiveNow()
     const normalized = Number.isFinite(openCount) ? Math.max(0, Math.floor(openCount)) : 1
     this.dealerOpenCount = normalized > 0 ? normalized : Math.max(1, this.dealerOpenCount)
     this.dealerDisconnectedSince = null
-    this.lastDealerActivityAt = t
+    this.lastDealerActivityAt = now
     this.consecutiveRecoveries = 0
     this.loggedOfflineDeferral = false
     if (
@@ -237,28 +306,34 @@ export class SpotifyConnectionWatchdog {
   }
 
   onDealerClose(openCount: number): void {
-    const t = this.now()
+    const now = this.effectiveNow()
     const normalized = Number.isFinite(openCount) ? Math.max(0, Math.floor(openCount)) : 0
     this.dealerOpenCount = normalized
     if (this.dealerOpenCount === 0 && this.dealerDisconnectedSince === null) {
-      this.dealerDisconnectedSince = t
+      this.dealerDisconnectedSince = now
     }
   }
 
   onConnectStateReceived(source: 'ws' | 'http'): void {
-    const t = this.now()
-    this.lastConnectStateAt = t
-    this.consecutiveRecoveries = 0
+    const now = this.effectiveNow()
+    this.lastConnectStateAt = now
     this.hasMainFrameLoadFailed = false
     this.loggedOfflineDeferral = false
     if (source === 'ws') {
-      this.lastDealerActivityAt = t
+      this.consecutiveRecoveries = 0
+      this.lastDealerActivityAt = now
       this.dealerDisconnectedSince = null
+    } else if (
+      this.dealerOpenCount > 0 &&
+      this.lastDealerActivityAt !== null &&
+      now - this.lastDealerActivityAt < DEALER_SILENT_TIMEOUT_MS
+    ) {
+      this.consecutiveRecoveries = 0
     }
 
     // If Spotify already completed a fresh sync after a wake/unlock event before our grace timer
     // fired, skip the redundant reload.
-    if (this.delayedReason && this.delayedScheduledAt !== null && t >= this.delayedScheduledAt) {
+    if (this.delayedReason && this.delayedScheduledAt !== null && now >= this.delayedScheduledAt) {
       const canCancelWake =
         source === 'http' &&
         (this.delayedReason === 'system-resume' ||
@@ -272,15 +347,20 @@ export class SpotifyConnectionWatchdog {
   }
 
   tick(): void {
-    const t = this.now()
-    const elapsedSinceLastTick = t - this.lastTickAt
-    this.lastTickAt = t
+    const wallNow = this.now()
+    const monoNow = this.monotonicNow()
+    const elapsedSinceLastTick = wallNow >= this.lastTickAt ? wallNow - this.lastTickAt : 0
+    const prevTickWall = this.lastTickAt
+    const prevTickMono = this.lastTickMonoAt
+    this.lastTickAt = wallNow
+    this.lastTickMonoAt = monoNow
 
     if (this.isSuspended || this.deps.isBusy()) {
       return
     }
 
     if (elapsedSinceLastTick > TIMER_STALL_THRESHOLD_MS) {
+      this.absorbUncountedSleep(prevTickWall, prevTickMono, wallNow, monoNow)
       this.wasLongIdle = false
       this.consecutiveRecoveries = 0
       this.overrunRecoveredAnchorAt = null
@@ -288,15 +368,21 @@ export class SpotifyConnectionWatchdog {
       return
     }
 
-    this.checkIdleReturn(t)
+    this.checkIdleReturn(this.effectiveNow(monoNow))
     this.evaluateHealth()
   }
 
   private resetSessionTracking(): void {
-    const t = this.now()
-    this.startedAt = t
-    this.lastTickAt = t
+    const wallNow = this.now()
+    const monoNow = this.monotonicNow()
+    const effNow = this.effectiveNow(monoNow)
+    this.startedAt = effNow
+    this.dealerWindowStartAt = effNow
+    this.lastTickAt = wallNow
+    this.lastTickMonoAt = monoNow
     this.isSuspended = false
+    this.suspendedWallAt = null
+    this.suspendedMonoAt = null
     this.lockedAt = null
     this.wasLongIdle = false
     this.dealerOpenCount = 0
@@ -323,7 +409,7 @@ export class SpotifyConnectionWatchdog {
   private scheduleDelayedRecovery(delayMs: number, reason: SpotifyRecoveryReason): void {
     this.clearDelayedTimer()
     this.delayedReason = reason
-    this.delayedScheduledAt = this.now()
+    this.delayedScheduledAt = this.effectiveNow()
     this.delayedTimer = setTimeout(() => {
       const activeReason = this.delayedReason ?? reason
       this.delayedTimer = null
@@ -368,10 +454,15 @@ export class SpotifyConnectionWatchdog {
     if (this.isSuspended || this.deps.isBusy() || this.delayedTimer !== null) {
       return
     }
-    const t = this.now()
+    const wallNow = this.now()
+    const now = this.effectiveNow()
     const snapshot = this.deps.getPlaybackSnapshot()
 
     if (snapshot.isLoggedIn === false) {
+      if (this.hasMainFrameLoadFailed) {
+        this.tryRecover('load-failed')
+        return
+      }
       this.pendingRecoveryReason = null
       this.loggedOfflineDeferral = false
       return
@@ -395,15 +486,18 @@ export class SpotifyConnectionWatchdog {
     if (
       this.dealerDisconnectedSince !== null &&
       this.dealerOpenCount === 0 &&
-      t - this.dealerDisconnectedSince >= DEALER_DISCONNECT_GRACE_MS
+      now - this.dealerDisconnectedSince >= DEALER_DISCONNECT_GRACE_MS
     ) {
       this.tryRecover('dealer-disconnected')
       return
     }
 
     // 2. Dealer WebSocket silent (no pong or message frames received — half-open or frozen).
-    const dealerRef = this.lastDealerActivityAt ?? this.lastRecoveryAt ?? this.startedAt
-    if (t - dealerRef >= DEALER_SILENT_TIMEOUT_MS) {
+    const dealerRef =
+      this.lastDealerActivityAt !== null
+        ? Math.max(this.lastDealerActivityAt, this.dealerWindowStartAt)
+        : this.dealerWindowStartAt
+    if (now - dealerRef >= DEALER_SILENT_TIMEOUT_MS) {
       this.tryRecover('dealer-silent')
       return
     }
@@ -416,10 +510,10 @@ export class SpotifyConnectionWatchdog {
       snapshot.lastUpdatedAt !== null &&
       this.overrunRecoveredAnchorAt !== snapshot.lastUpdatedAt
     ) {
-      const elapsedSinceAnchor = Math.max(0, t - snapshot.lastUpdatedAt)
+      const elapsedSinceAnchor = Math.max(0, wallNow - snapshot.lastUpdatedAt)
       const estimatedPosition = snapshot.positionMs + elapsedSinceAnchor * snapshot.playbackSpeed
       const sinceLastConnect =
-        this.lastConnectStateAt !== null ? t - this.lastConnectStateAt : elapsedSinceAnchor
+        this.lastConnectStateAt !== null ? now - this.lastConnectStateAt : elapsedSinceAnchor
       if (
         estimatedPosition > snapshot.durationMs + STALE_PLAYING_OVERRUN_MS &&
         sinceLastConnect >= STALE_PLAYING_OVERRUN_MS
@@ -432,8 +526,10 @@ export class SpotifyConnectionWatchdog {
     }
 
     // 4. Long silent pause refresh so Spotify Connect does not silently evict the hidden session.
-    const quietRef = Math.max(this.lastConnectStateAt ?? this.startedAt, this.lastRecoveryAt ?? 0)
-    if (!snapshot.isPlaying && t - quietRef >= PAUSED_SILENCE_REFRESH_MS) {
+    const baseQuietRef = this.lastConnectStateAt ?? this.startedAt
+    const quietRef =
+      this.lastRecoveryAt !== null ? Math.max(baseQuietRef, this.lastRecoveryAt) : baseQuietRef
+    if (!snapshot.isPlaying && now - quietRef >= PAUSED_SILENCE_REFRESH_MS) {
       this.tryRecover('paused-idle-refresh')
     }
   }
@@ -443,7 +539,9 @@ export class SpotifyConnectionWatchdog {
       return false
     }
     const snapshot = this.deps.getPlaybackSnapshot()
-    if (snapshot.isLoggedIn === false) {
+    const isLoadFailedRecovery =
+      this.hasMainFrameLoadFailed && (reason === 'load-failed' || reason === 'pending-online')
+    if (snapshot.isLoggedIn === false && !isLoadFailedRecovery) {
       this.pendingRecoveryReason = null
       this.loggedOfflineDeferral = false
       return false
@@ -461,10 +559,10 @@ export class SpotifyConnectionWatchdog {
       return false
     }
 
-    const t = this.now()
+    const now = this.effectiveNow()
     const backoffIndex = Math.min(this.consecutiveRecoveries, RECOVERY_BACKOFF_MS.length - 1)
     const minWaitMs = Math.max(MIN_RECOVERY_DEBOUNCE_MS, RECOVERY_BACKOFF_MS[backoffIndex])
-    if (this.lastRecoveryAt !== null && t - this.lastRecoveryAt < minWaitMs) {
+    if (this.lastRecoveryAt !== null && now - this.lastRecoveryAt < minWaitMs) {
       return false
     }
 
@@ -477,7 +575,9 @@ export class SpotifyConnectionWatchdog {
 
     this.pendingRecoveryReason = null
     this.loggedOfflineDeferral = false
-    this.lastRecoveryAt = t
+    this.hasMainFrameLoadFailed = false
+    this.lastRecoveryAt = now
+    this.dealerWindowStartAt = now
     this.consecutiveRecoveries += 1
     this.dealerOpenCount = 0
     this.dealerDisconnectedSince = null

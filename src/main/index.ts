@@ -41,17 +41,21 @@ import { mkdirSync } from 'node:fs'
 import './spotify'
 import { initFiles } from './spotify'
 import { closeWebWidget, initWebWidget } from './web-widget'
-import { resetPlaybackState } from './spotify/resolver'
+import { pausePlaybackOnCrash, resetPlaybackState } from './spotify/resolver'
 import { SpotifyConnectionWatchdog } from './spotify/connection-watchdog'
 import { clearHistory, flushPendingHistoryWrite } from './spotify/file-exports/history'
+import { flushAtomicWrites } from './spotify/file-exports/atomic-write'
+import { settingsDiskStore } from './disk-storage'
 import { sanitizeUserSettingsPatch } from './settings-sanitize'
 import {
   classifySpotifyLoginResponse,
   extractBearerToken,
+  isAllowedSettingsUrl,
   isAllowedSpotifyNavigationUrl,
   isAllowedSpotifyPermission,
   isAllowedSpotifyTokenHost,
   isSpotifyPlayerOrigin,
+  isValidSystemClockOffset,
   resolveSafeExternalReleaseUrl
 } from './security'
 import { logger } from './logger'
@@ -81,13 +85,14 @@ let settingsWindowMode: SettingsWindowMode = resolveSettingsWindowMode(
 )
 let isQuitting = false
 let isRecreatingSettingsWindow = false
-let hasFlushedOnQuit = false
+let quitFlushPromise: Promise<void> | null = null
+let hasFinishedQuitFlush = false
 let isLoggingOut = false
 let isTogglingSettings = false
 let isModalDialogOpen = false
 let hasPositionedWindowedSettings = false
 let trayPositionOnWindowOpen: Electron.Rectangle
-let lastSettingsBlurAt = 0
+let lastSettingsBlurAt: number | null = null
 let desiredSettingsSize = {
   ...(settingsWindowMode === 'windowed' ? WINDOWED_SETTINGS_WINDOW_SIZE : SETTINGS_WINDOW_SIZE)
 }
@@ -95,31 +100,13 @@ let desiredSettingsSize = {
 export { resolveSafeExternalReleaseUrl }
 
 const SETTINGS_FILE_URL = pathToFileURL(join(__dirname, '../renderer/preferences/index.html')).href
-const MAX_SYSTEM_CLOCK_OFFSET_MS = 365 * 24 * 60 * 60 * 1_000
 
-const isAllowedSettingsUrl = (rawUrl: string): boolean => {
-  if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
-    try {
-      return new URL(rawUrl).origin === new URL(process.env['ELECTRON_RENDERER_URL']).origin
-    } catch {
-      return false
-    }
-  }
-  try {
-    const parsed = new URL(rawUrl)
-    const expected = new URL(SETTINGS_FILE_URL)
-    if (parsed.protocol !== 'file:') {
-      return false
-    }
-    const parsedPath = decodeURIComponent(parsed.pathname)
-    const expectedPath = decodeURIComponent(expected.pathname)
-    return process.platform === 'win32'
-      ? parsedPath.toLowerCase() === expectedPath.toLowerCase()
-      : parsedPath === expectedPath
-  } catch {
-    return false
-  }
-}
+const isAllowedSettingsWindowUrl = (rawUrl: string): boolean =>
+  isAllowedSettingsUrl(rawUrl, {
+    expectedFileUrl: SETTINGS_FILE_URL,
+    devRendererUrl: process.env['ELECTRON_RENDERER_URL'],
+    isDev: is.dev
+  })
 
 const isFromSettingsWindow = (event: Electron.IpcMainEvent): boolean =>
   Boolean(
@@ -128,7 +115,7 @@ const isFromSettingsWindow = (event: Electron.IpcMainEvent): boolean =>
     event.sender === settingsWindow.webContents &&
     event.senderFrame !== null &&
     event.senderFrame.parent === null &&
-    isAllowedSettingsUrl(event.senderFrame.url)
+    isAllowedSettingsWindowUrl(event.senderFrame.url)
   )
 
 const isFromSpotifyWindow = (event: Electron.IpcMainEvent): boolean =>
@@ -158,6 +145,47 @@ const safeLoadSpotifyLogin = async () => {
 }
 
 const TRAY_BLUR_DEBOUNCE_MS = 250
+const RENDER_CRASH_BACKOFF_MS = [0, 1_000, 5_000, 15_000, 60_000] as const
+const RENDER_CRASH_RESET_WINDOW_MS = 60_000
+
+const createCrashRecoveryScheduler = (recover: () => void) => {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let consecutiveCrashes = 0
+  let lastRecoveredAt: number | null = null
+
+  const clear = () => {
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+  }
+
+  const schedule = () => {
+    if (timer !== null) {
+      return
+    }
+    const now = performance.now()
+    if (lastRecoveredAt !== null && now - lastRecoveredAt >= RENDER_CRASH_RESET_WINDOW_MS) {
+      consecutiveCrashes = 0
+    }
+    const delayMs =
+      RENDER_CRASH_BACKOFF_MS[Math.min(consecutiveCrashes, RENDER_CRASH_BACKOFF_MS.length - 1)]
+    consecutiveCrashes += 1
+    if (delayMs === 0) {
+      lastRecoveredAt = now
+      recover()
+      return
+    }
+    timer = setTimeout(() => {
+      timer = null
+      lastRecoveredAt = performance.now()
+      recover()
+    }, delayMs)
+    timer.unref?.()
+  }
+
+  return { schedule, clear }
+}
 
 const getCursorAnchorBounds = (): Electron.Rectangle => {
   const cursor = electron.screen.getCursorScreenPoint()
@@ -272,12 +300,6 @@ const openOutputDirectory = () => {
 
 const quitApplication = () => {
   isQuitting = true
-  if (spotifyWindow && !spotifyWindow.isDestroyed()) {
-    spotifyWindow.destroy()
-  }
-  if (settingsWindow && !settingsWindow.isDestroyed()) {
-    settingsWindow.destroy()
-  }
   app.quit()
 }
 
@@ -360,7 +382,10 @@ const toggleSettingsWindow = async () => {
     return
   }
   // If blur just hid the window from this exact tray click, stay hidden instead of flickering open.
-  if (Date.now() - lastSettingsBlurAt < TRAY_BLUR_DEBOUNCE_MS) {
+  if (
+    lastSettingsBlurAt !== null &&
+    performance.now() - lastSettingsBlurAt < TRAY_BLUR_DEBOUNCE_MS
+  ) {
     return
   }
   await showSettingsWindow()
@@ -449,6 +474,18 @@ if (!gotTheLock) {
       }
     })
 
+    const settingsCrashRecovery = createCrashRecoveryScheduler(() => {
+      if (
+        isQuitting ||
+        isRecreatingSettingsWindow ||
+        !settingsWindow ||
+        settingsWindow.isDestroyed()
+      ) {
+        return
+      }
+      recreateSettingsWindow(settingsWindowMode, true)
+    })
+
     const createSettingsWindow = (mode: SettingsWindowMode): BrowserWindow => {
       const isWindowed = mode === 'windowed'
       const defaultSize = isWindowed ? WINDOWED_SETTINGS_WINDOW_SIZE : SETTINGS_WINDOW_SIZE
@@ -489,21 +526,57 @@ if (!gotTheLock) {
         event.preventDefault()
       })
       win.webContents.on('will-navigate', (event, targetUrl) => {
-        if (isAllowedSettingsUrl(targetUrl)) {
+        if (isAllowedSettingsWindowUrl(targetUrl)) {
           return
         }
         event.preventDefault()
       })
       win.webContents.on('will-redirect', (event, targetUrl, _isInPlace, isMainFrame) => {
-        if (isMainFrame && !isAllowedSettingsUrl(targetUrl)) {
+        if (isMainFrame && !isAllowedSettingsWindowUrl(targetUrl)) {
           event.preventDefault()
         }
       })
-      win.webContents.session.setPermissionRequestHandler((_webContents, permission, callback) => {
-        callback(permission === 'clipboard-sanitized-write')
-      })
-      win.webContents.session.setPermissionCheckHandler((_webContents, permission) => {
-        return permission === 'clipboard-sanitized-write'
+      win.webContents.session.setPermissionRequestHandler(
+        (webContents, permission, callback, details) => {
+          const origin = details?.requestingUrl || webContents?.getURL() || ''
+          callback(
+            Boolean(
+              settingsWindow &&
+              !settingsWindow.isDestroyed() &&
+              webContents === settingsWindow.webContents &&
+              permission === 'clipboard-sanitized-write' &&
+              isAllowedSettingsWindowUrl(origin)
+            )
+          )
+        }
+      )
+      win.webContents.session.setPermissionCheckHandler(
+        (webContents, permission, requestingOrigin, details) => {
+          const origin =
+            details?.requestingUrl ||
+            (requestingOrigin && requestingOrigin !== 'file://' ? requestingOrigin : '') ||
+            webContents?.getURL() ||
+            ''
+          return Boolean(
+            settingsWindow &&
+            !settingsWindow.isDestroyed() &&
+            webContents === settingsWindow.webContents &&
+            permission === 'clipboard-sanitized-write' &&
+            isAllowedSettingsWindowUrl(origin)
+          )
+        }
+      )
+      win.webContents.on('render-process-gone', (_event, details) => {
+        logger.error('settings', 'Settings renderer process exited unexpectedly', details)
+        if (
+          isQuitting ||
+          isRecreatingSettingsWindow ||
+          settingsWindow !== win ||
+          win.isDestroyed()
+        ) {
+          return
+        }
+        settingsCrashRecovery.schedule()
       })
       win.on('close', (event) => {
         if (!isQuitting && !isRecreatingSettingsWindow) {
@@ -516,7 +589,7 @@ if (!gotTheLock) {
           if (isModalDialogOpen) {
             return
           }
-          lastSettingsBlurAt = Date.now()
+          lastSettingsBlurAt = performance.now()
           win.hide()
         })
       }
@@ -539,9 +612,12 @@ if (!gotTheLock) {
       return win
     }
 
-    const recreateSettingsWindow = (nextMode: SettingsWindowMode) => {
-      if (nextMode === settingsWindowMode) {
+    const recreateSettingsWindow = (nextMode: SettingsWindowMode, force = false) => {
+      if (!force && nextMode === settingsWindowMode) {
         return
+      }
+      if (!force) {
+        settingsCrashRecovery.clear()
       }
       const previousWindow = settingsWindow
       const wasVisible = Boolean(
@@ -640,7 +716,13 @@ if (!gotTheLock) {
       }
     })
     spotifyWindow.webContents.on('will-prevent-unload', (event) => {
-      if (isQuitting) {
+      if (
+        isQuitting ||
+        isLoggingOut ||
+        !spotifyWindow ||
+        spotifyWindow.isDestroyed() ||
+        !spotifyWindow.isVisible()
+      ) {
         event.preventDefault()
       }
     })
@@ -681,7 +763,12 @@ if (!gotTheLock) {
     )
 
     spotifyWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
-      if (!isLoggingOut) {
+      if (
+        !isLoggingOut &&
+        spotifyWindow &&
+        !spotifyWindow.isDestroyed() &&
+        details.webContentsId === spotifyWindow.webContents.id
+      ) {
         const loginClassification = classifySpotifyLoginResponse(details)
         if (loginClassification !== null) {
           const wasLoggedIn = applicationStore.getState().isLoggedIn
@@ -758,19 +845,32 @@ if (!gotTheLock) {
       }
     )
 
+    const spotifyCrashRecovery = createCrashRecoveryScheduler(() => {
+      if (!isQuitting && !isLoggingOut && spotifyWindow && !spotifyWindow.isDestroyed()) {
+        void safeLoadSpotifyLogin()
+      }
+    })
+
     spotifyWindow.webContents.on('did-finish-load', () => {
       if (!spotifyWindow || spotifyWindow.isDestroyed()) {
         return
       }
-      spotifyWatchdog.onDidFinishLoad(isSpotifyPlayerOrigin(spotifyWindow.webContents.getURL()))
+      spotifyWatchdog.onDidFinishLoad(
+        isAllowedSpotifyNavigationUrl(spotifyWindow.webContents.getURL()),
+        true
+      )
     })
 
     spotifyWindow.webContents.on('render-process-gone', (_event, details) => {
       logger.error('spotify', 'Spotify renderer process exited unexpectedly', details)
       spotifyWatchdog.onRenderProcessGone()
-      if (!isQuitting && spotifyWindow && !spotifyWindow.isDestroyed()) {
-        void safeLoadSpotifyLogin()
+      if (isQuitting || isLoggingOut || !spotifyWindow || spotifyWindow.isDestroyed()) {
+        return
       }
+      if (applicationStore.getState().isLoggedIn === true) {
+        pausePlaybackOnCrash()
+      }
+      spotifyCrashRecovery.schedule()
     })
 
     spotifyWindow.on('close', (event) => {
@@ -900,7 +1000,9 @@ if (!gotTheLock) {
         return
       }
       isLoggingOut = true
+      spotifyCrashRecovery.clear()
       spotifyWatchdog.onLogoutStart()
+      let didResetSessionForLogin = false
       try {
         if (spotifyWindow && !spotifyWindow.isDestroyed()) {
           // Tear down open.spotify.com before clearing storage so live Dealer WS / in-flight
@@ -911,10 +1013,30 @@ if (!gotTheLock) {
             // Best-effort teardown.
           }
           if (!spotifyWindow.isDestroyed()) {
-            await spotifyWindow.webContents.session.clearStorageData()
+            try {
+              await spotifyWindow.webContents.session.clearStorageData()
+            } catch (error) {
+              logger.warn('spotify', 'Failed to clear Spotify storage data during logout', error)
+            }
+          }
+          if (!spotifyWindow.isDestroyed()) {
+            try {
+              await spotifyWindow.webContents.session.clearCache()
+            } catch (error) {
+              logger.warn('spotify', 'Failed to clear Spotify cache during logout', error)
+            }
+          }
+          if (!spotifyWindow.isDestroyed()) {
+            try {
+              await spotifyWindow.webContents.session.clearAuthCache()
+            } catch (error) {
+              logger.warn('spotify', 'Failed to clear Spotify auth cache during logout', error)
+            }
           }
         }
         resetPlaybackState()
+        spotifyWatchdog.onLogoutEnd()
+        didResetSessionForLogin = true
         if (spotifyWindow && !spotifyWindow.isDestroyed()) {
           await safeLoadSpotifyLogin()
         }
@@ -922,7 +1044,9 @@ if (!gotTheLock) {
         logger.warn('spotify', 'Failed during logout', error)
       } finally {
         isLoggingOut = false
-        spotifyWatchdog.onLogoutEnd()
+        if (!didResetSessionForLogin) {
+          spotifyWatchdog.onLogoutEnd()
+        }
       }
       if (applicationStore.getState().isLoggedIn !== true) {
         showAndFocusSpotifyWindow()
@@ -1048,18 +1172,11 @@ if (!gotTheLock) {
     })
 
     ipcMain.on('set-system-clock-offset', (event, drift) => {
-      if (!isFromSpotifyWindow(event)) {
-        return
-      }
-      const systemClockOffset = Number(drift)
-      if (
-        !Number.isFinite(systemClockOffset) ||
-        Math.abs(systemClockOffset) > MAX_SYSTEM_CLOCK_OFFSET_MS
-      ) {
+      if (!isFromSpotifyWindow(event) || !isValidSystemClockOffset(drift)) {
         return
       }
       applicationStore.setState({
-        systemClockOffset
+        systemClockOffset: drift
       })
     })
 
@@ -1143,6 +1260,8 @@ if (!gotTheLock) {
 
     app.on('before-quit', (event) => {
       isQuitting = true
+      spotifyCrashRecovery.clear()
+      settingsCrashRecovery.clear()
       spotifyWatchdog.stop()
       extendedMetadataFetcher.resetSession({ wipeToken: true })
       powerMonitor.off('suspend', handleSystemSuspend)
@@ -1152,16 +1271,30 @@ if (!gotTheLock) {
       if (tray && !tray.isDestroyed()) {
         tray.destroy()
       }
-      if (!hasFlushedOnQuit) {
-        hasFlushedOnQuit = true
+      if (!hasFinishedQuitFlush) {
         event.preventDefault()
-        const flushPromise = Promise.allSettled([flushPendingHistoryWrite(), closeWebWidget()])
-        const timeoutPromise = new Promise<void>((resolve) => {
-          setTimeout(resolve, 1_500).unref?.()
-        })
-        void Promise.race([flushPromise, timeoutPromise]).finally(() => {
-          app.quit()
-        })
+        if (!quitFlushPromise) {
+          settingsDiskStore.flush?.()
+          let flushTimeout: ReturnType<typeof setTimeout> | undefined
+          const flushPromise = Promise.allSettled([
+            flushPendingHistoryWrite(),
+            flushAtomicWrites(),
+            closeWebWidget()
+          ])
+          const timeoutPromise = new Promise<void>((resolve) => {
+            flushTimeout = setTimeout(resolve, 1_500)
+            flushTimeout.unref?.()
+          })
+          quitFlushPromise = Promise.race([flushPromise, timeoutPromise])
+            .then(() => undefined)
+            .finally(() => {
+              if (flushTimeout !== undefined) {
+                clearTimeout(flushTimeout)
+              }
+              hasFinishedQuitFlush = true
+              app.quit()
+            })
+        }
       }
     })
   })

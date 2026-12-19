@@ -1524,6 +1524,72 @@ export const resetPlaybackState = () => {
   }
 }
 
+/**
+ * Pause live playback cleanly when the hidden Spotify renderer crashes so local HTTP/WS
+ * clients and file exporters stop extrapolating playback progress during crash recovery,
+ * then mark playback unhealthy until the reloaded player reports fresh state.
+ *
+ * Intentionally leaves `isTransitionPreview` / `rawIsTransitionPreview` untouched so a crash
+ * mid-preview neither pollutes `playbackHistory` nor leaks preview tracks into OBS files.
+ */
+export const pausePlaybackOnCrash = () => {
+  clearTransitionTimers()
+  clearUnhealthyTimer()
+  activeTransition = null
+  syncActiveTransitionRawUris()
+  lastCommittedOutgoing = null
+  lastPreviewOutgoing = null
+  unhealthyTimedOutUri = undefined
+
+  const prevState = applicationStore.getState()
+  const shouldFreezePosition = prevState.isPlaying && prevState.lastUpdatedAt !== null
+  const now = Date.now()
+  const frozenPositionMs = shouldFreezePosition
+    ? (() => {
+        const elapsed = Math.max(0, now - prevState.lastUpdatedAt!)
+        const rawPos = prevState.positionMs + elapsed * prevState.playbackSpeed
+        const clamped = prevState.durationMs > 0 ? Math.min(prevState.durationMs, rawPos) : rawPos
+        return Math.max(0, Math.round(clamped))
+      })()
+    : undefined
+
+  const pausedFields: Partial<ApplicationState> = {
+    rawIsPlaying: false,
+    rawIsBuffering: false,
+    rawPlaybackSpeed: 0,
+    isPlaying: false,
+    playbackSpeed: 0,
+    transition: null,
+    ...(shouldFreezePosition
+      ? {
+          positionMs: frozenPositionMs,
+          rawPositionMs: frozenPositionMs,
+          lastUpdatedAt: now
+        }
+      : {})
+  }
+
+  const shouldBroadcastPause =
+    prevState.isStateHealthy || prevState.isPlaying || prevState.transition !== null
+
+  isResolving = true
+  try {
+    if (shouldBroadcastPause) {
+      applicationStore.setState({
+        ...pausedFields,
+        isStateHealthy: true
+      })
+    }
+    applicationStore.setState({
+      ...pausedFields,
+      serverLastUpdatedAt: undefined,
+      isStateHealthy: false
+    })
+  } finally {
+    isResolving = false
+  }
+}
+
 const buildActiveTransitionPayload = (
   ctrl: ActiveTransitionController
 ): SpotilocalActiveTransition | null => {

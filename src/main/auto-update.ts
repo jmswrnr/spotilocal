@@ -72,6 +72,8 @@ let downloadingVersion: string | null = null
 let isSelfCheckInFlight = false
 let recheckRequested = false
 let isDownloading = false
+let downloadSeq = 0
+let activeDownloadSeq = 0
 let activeDownloadToken: { cancel: () => void } | null = null
 
 const runNotifyOnlyUpdateCheck = () => {
@@ -128,6 +130,7 @@ const syncUpdaterChannel = (autoUpdater: AppUpdater) => {
 }
 
 const cancelActiveDownload = () => {
+  activeDownloadSeq = 0
   if (activeDownloadToken) {
     try {
       activeDownloadToken.cancel()
@@ -155,6 +158,8 @@ const startExplicitDownload = (
   if (!downloadPromise) {
     return
   }
+  const seq = ++downloadSeq
+  activeDownloadSeq = seq
   const token = cancellationToken ?? null
   activeDownloadToken = token
   downloadingVersion = version
@@ -162,14 +167,15 @@ const startExplicitDownload = (
   downloadPromise
     .catch((error) => {
       logger.error('auto-update', 'download failed', error)
-      if (activeDownloadToken === token && stagedVersion !== version) {
+      if (activeDownloadSeq === seq && stagedVersion !== version) {
         stagedVersion = null
         autoUpdater.autoInstallOnAppQuit = false
         applicationStore.setState({ isUpdateDownloaded: false })
       }
     })
     .finally(() => {
-      if (activeDownloadToken === token) {
+      if (activeDownloadSeq === seq) {
+        activeDownloadSeq = 0
         activeDownloadToken = null
         downloadingVersion = null
         isDownloading = false
@@ -228,6 +234,16 @@ const startSelfUpdater = () => {
   autoUpdater.on('update-available', (info) => {
     const version = parseValidVersion(info?.version)
     if (!isVersionAllowedForChannel(version)) {
+      if (
+        (isDownloading &&
+          downloadingVersion !== version &&
+          isVersionAllowedForChannel(downloadingVersion)) ||
+        (stagedVersion !== null &&
+          stagedVersion !== version &&
+          isVersionAllowedForChannel(stagedVersion))
+      ) {
+        return
+      }
       availableVersion = null
       stagedVersion = null
       autoUpdater.autoInstallOnAppQuit = false
@@ -262,12 +278,21 @@ const startSelfUpdater = () => {
     })
   })
   autoUpdater.on('update-downloaded', (info) => {
-    isDownloading = false
-    downloadingVersion = null
-    activeDownloadToken = null
     const version = parseValidVersion(info?.version)
     if (!isVersionAllowedForChannel(version)) {
-      // Channel changed while this download was still in flight — disarm install-on-quit.
+      // Channel changed while this download was still in flight — disarm install-on-quit,
+      // unless a newer allowed download is already in flight.
+      if (
+        isDownloading &&
+        downloadingVersion !== version &&
+        isVersionAllowedForChannel(downloadingVersion)
+      ) {
+        return
+      }
+      isDownloading = false
+      downloadingVersion = null
+      activeDownloadToken = null
+      activeDownloadSeq = 0
       availableVersion = null
       stagedVersion = null
       autoUpdater.autoInstallOnAppQuit = false
@@ -278,6 +303,10 @@ const startSelfUpdater = () => {
       })
       return
     }
+    isDownloading = false
+    downloadingVersion = null
+    activeDownloadToken = null
+    activeDownloadSeq = 0
     availableVersion = version
     stagedVersion = version
     autoUpdater.autoInstallOnAppQuit = true
@@ -290,16 +319,8 @@ const startSelfUpdater = () => {
     onBeforeQuitForUpdateCallback?.()
   })
   autoUpdater.on('error', (error) => {
-    // Only disarm staged download state if a download itself errored (pending/ was cleared).
-    // A transient offline error during a subsequent periodic check must NOT disarm an already-staged update.
-    if (isDownloading) {
-      isDownloading = false
-      downloadingVersion = null
-      activeDownloadToken = null
-      stagedVersion = null
-      autoUpdater.autoInstallOnAppQuit = false
-      applicationStore.setState({ isUpdateDownloaded: false })
-    }
+    // Download failure cleanup is owned by startExplicitDownload's sequence-guarded promise handlers
+    // so neither periodic check errors nor delayed errors from a cancelled download disarm an active download.
     logger.error('auto-update', 'updater error', error)
   })
 

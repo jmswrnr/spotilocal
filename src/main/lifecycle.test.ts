@@ -1,0 +1,806 @@
+import { EventEmitter } from 'node:events'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+type AnyFn = (...args: unknown[]) => unknown
+
+class FakeWebContents extends EventEmitter {
+  id: number
+  url = 'https://open.spotify.com/'
+  windowOpenHandler: AnyFn | null = null
+  session: {
+    permissionRequestHandler: AnyFn | null
+    permissionCheckHandler: AnyFn | null
+    setPermissionRequestHandler: (fn: AnyFn) => void
+    setPermissionCheckHandler: (fn: AnyFn) => void
+    clearStorageData: ReturnType<typeof vi.fn>
+    clearCache: ReturnType<typeof vi.fn>
+    clearAuthCache: ReturnType<typeof vi.fn>
+    webRequest: {
+      beforeSendHeadersListener: AnyFn | null
+      headersReceivedListener: AnyFn | null
+      onBeforeSendHeaders: (filter: unknown, fn: AnyFn) => void
+      onHeadersReceived: (fn: AnyFn) => void
+    }
+  }
+
+  constructor(id: number, sharedSession: FakeWebContents['session']) {
+    super()
+    this.id = id
+    this.session = sharedSession
+  }
+
+  setWindowOpenHandler = vi.fn((fn: AnyFn) => {
+    this.windowOpenHandler = fn
+  })
+  getUserAgent = vi.fn(() => 'Mozilla/5.0 Electron/45.5.0 Spotilocal/1.0.0 Chrome/130.0')
+  setUserAgent = vi.fn()
+  getURL = vi.fn(() => this.url)
+  reload = vi.fn()
+  send = vi.fn()
+  isDevToolsOpened = vi.fn(() => false)
+  openDevTools = vi.fn()
+  closeDevTools = vi.fn()
+}
+
+class FakeBrowserWindow extends EventEmitter {
+  webContents: FakeWebContents
+  destroyed = false
+  visible: boolean
+  minimized = false
+  focused = false
+  alwaysOnTop = false
+  contentSize: [number, number] = [360, 480]
+
+  loadURL = vi.fn(async (url: string) => {
+    this.webContents.url = url
+  })
+  loadFile = vi.fn(async (filePath: string) => {
+    this.webContents.url = pathToFileURL(filePath).href
+  })
+  destroy = vi.fn(() => {
+    this.destroyed = true
+    this.visible = false
+    this.emit('closed')
+  })
+  isDestroyed = vi.fn(() => this.destroyed)
+  isVisible = vi.fn(() => this.visible)
+  show = vi.fn(() => {
+    this.visible = true
+    this.emit('show')
+  })
+  hide = vi.fn(() => {
+    this.visible = false
+    this.emit('hide')
+  })
+  focus = vi.fn(() => {
+    this.focused = true
+  })
+  blur = vi.fn(() => {
+    this.focused = false
+    this.emit('blur')
+  })
+  moveTop = vi.fn()
+  isMinimized = vi.fn(() => this.minimized)
+  restore = vi.fn(() => {
+    this.minimized = false
+  })
+  isFocused = vi.fn(() => this.focused)
+  setMenu = vi.fn()
+  setAlwaysOnTop = vi.fn((val: boolean) => {
+    this.alwaysOnTop = val
+  })
+  setBackgroundColor = vi.fn()
+  getBounds = vi.fn(() => ({ x: 0, y: 0, width: this.contentSize[0], height: this.contentSize[1] }))
+  getContentSize = vi.fn(() => this.contentSize)
+  setContentSize = vi.fn((w: number, h: number) => {
+    this.contentSize = [w, h]
+  })
+  getSize = vi.fn(() => this.contentSize)
+  setPosition = vi.fn()
+  center = vi.fn()
+
+  constructor(
+    options: { show?: boolean; webPreferences?: { partition?: string } },
+    id: number,
+    sharedSession: FakeWebContents['session']
+  ) {
+    super()
+    this.visible = Boolean(options?.show)
+    this.webContents = new FakeWebContents(id, sharedSession)
+  }
+}
+
+class FakeTray extends EventEmitter {
+  destroyed = false
+  setToolTip = vi.fn()
+  setContextMenu = vi.fn()
+  getBounds = vi.fn(() => ({ x: 100, y: 0, width: 22, height: 22 }))
+  destroy = vi.fn(() => {
+    this.destroyed = true
+  })
+  isDestroyed = vi.fn(() => this.destroyed)
+}
+
+const createFakeSession = (): FakeWebContents['session'] => {
+  const sessionObj: FakeWebContents['session'] = {
+    permissionRequestHandler: null,
+    permissionCheckHandler: null,
+    setPermissionRequestHandler: (fn: AnyFn) => {
+      sessionObj.permissionRequestHandler = fn
+    },
+    setPermissionCheckHandler: (fn: AnyFn) => {
+      sessionObj.permissionCheckHandler = fn
+    },
+    clearStorageData: vi.fn().mockResolvedValue(undefined),
+    clearCache: vi.fn().mockResolvedValue(undefined),
+    clearAuthCache: vi.fn().mockResolvedValue(undefined),
+    webRequest: {
+      beforeSendHeadersListener: null,
+      headersReceivedListener: null,
+      onBeforeSendHeaders: (_filter: unknown, fn: AnyFn) => {
+        sessionObj.webRequest.beforeSendHeadersListener = fn
+      },
+      onHeadersReceived: (fn: AnyFn) => {
+        sessionObj.webRequest.headersReceivedListener = fn
+      }
+    }
+  }
+  return sessionObj
+}
+
+let createdWindows: FakeBrowserWindow[] = []
+let createdTrays: FakeTray[] = []
+let defaultSession: FakeWebContents['session']
+let spotifySession: FakeWebContents['session']
+let isOnlineMock = true
+let appEmitter: EventEmitter & {
+  commandLine: { appendSwitch: ReturnType<typeof vi.fn> }
+  isPackaged: boolean
+  getPath: ReturnType<typeof vi.fn>
+  requestSingleInstanceLock: ReturnType<typeof vi.fn>
+  whenReady: ReturnType<typeof vi.fn>
+  quit: () => void
+  exit: ReturnType<typeof vi.fn>
+  dock: { hide: ReturnType<typeof vi.fn> }
+  getLoginItemSettings: ReturnType<typeof vi.fn>
+  setLoginItemSettings: ReturnType<typeof vi.fn>
+}
+let ipcMainEmitter: EventEmitter
+let powerMonitorEmitter: EventEmitter & { getSystemIdleTime: ReturnType<typeof vi.fn> }
+let nativeThemeEmitter: EventEmitter & { shouldUseDarkColors: boolean }
+let mockFlushPendingHistoryWrite: () => Promise<void>
+let mockFlushAtomicWrites: () => Promise<void>
+let mockCloseWebWidget: () => Promise<void>
+let mockResetPlaybackState: () => void
+let mockPausePlaybackOnCrash: () => void
+let mockSettingsFlush: () => boolean
+
+const settingsFileUrl = pathToFileURL(join(__dirname, '../renderer/preferences/index.html')).href
+
+const setupMocks = () => {
+  createdWindows = []
+  createdTrays = []
+  defaultSession = createFakeSession()
+  spotifySession = createFakeSession()
+  isOnlineMock = true
+
+  let nextWebContentsId = 100
+  appEmitter = Object.assign(new EventEmitter(), {
+    commandLine: { appendSwitch: vi.fn() },
+    isPackaged: false,
+    getPath: vi.fn(() => '/tmp/spotilocal-lifecycle-test'),
+    requestSingleInstanceLock: vi.fn(() => true),
+    whenReady: vi.fn(() => Promise.resolve()),
+    quit: vi.fn(() => {
+      const event = {
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true
+        }
+      }
+      appEmitter.emit('before-quit', event)
+      if (!event.defaultPrevented) {
+        for (const win of createdWindows) {
+          if (!win.isDestroyed()) {
+            const closeEvent = {
+              defaultPrevented: false,
+              preventDefault() {
+                this.defaultPrevented = true
+              }
+            }
+            win.emit('close', closeEvent)
+            if (!closeEvent.defaultPrevented) {
+              win.destroy()
+            }
+          }
+        }
+        if (createdWindows.every((w) => w.isDestroyed())) {
+          appEmitter.emit('window-all-closed')
+        }
+      }
+    }),
+    exit: vi.fn(),
+    dock: { hide: vi.fn() },
+    getLoginItemSettings: vi.fn(() => ({ openAtLogin: false })),
+    setLoginItemSettings: vi.fn()
+  })
+
+  ipcMainEmitter = new EventEmitter()
+  powerMonitorEmitter = Object.assign(new EventEmitter(), {
+    getSystemIdleTime: vi.fn(() => 0)
+  })
+  nativeThemeEmitter = Object.assign(new EventEmitter(), {
+    shouldUseDarkColors: false
+  })
+
+  const mockFlushHistorySpy = vi.fn(async () => undefined)
+  const mockFlushAtomicSpy = vi.fn(async () => undefined)
+  const mockCloseWidgetSpy = vi.fn(async () => undefined)
+  const mockResetSpy = vi.fn(() => undefined)
+  const mockPauseCrashSpy = vi.fn(() => undefined)
+  const mockSettingsFlushSpy = vi.fn(() => true)
+  mockFlushPendingHistoryWrite = mockFlushHistorySpy
+  mockFlushAtomicWrites = mockFlushAtomicSpy
+  mockCloseWebWidget = mockCloseWidgetSpy
+  mockResetPlaybackState = mockResetSpy
+  mockPausePlaybackOnCrash = mockPauseCrashSpy
+  mockSettingsFlush = mockSettingsFlushSpy
+
+  const BrowserWindowCtor = vi.fn(function (options: {
+    show?: boolean
+    webPreferences?: { partition?: string }
+  }) {
+    const ses = options?.webPreferences?.partition ? spotifySession : defaultSession
+    const win = new FakeBrowserWindow(options, ++nextWebContentsId, ses)
+    createdWindows.push(win)
+    return win
+  })
+
+  const TrayCtor = vi.fn(function () {
+    const tray = new FakeTray()
+    createdTrays.push(tray)
+    return tray
+  })
+
+  const electronExports = {
+    app: appEmitter,
+    BrowserWindow: BrowserWindowCtor,
+    ipcMain: ipcMainEmitter,
+    components: { whenReady: vi.fn(() => Promise.resolve()), WIDEVINE_CDM_ID: 'widevine' },
+    Menu: { buildFromTemplate: vi.fn(() => ({})) },
+    nativeTheme: nativeThemeEmitter,
+    Tray: TrayCtor,
+    shell: {
+      openExternal: vi.fn().mockResolvedValue(undefined),
+      openPath: vi.fn().mockResolvedValue('')
+    },
+    dialog: {
+      showErrorBox: vi.fn(),
+      showMessageBox: vi.fn().mockResolvedValue({ response: 0 })
+    },
+    powerMonitor: powerMonitorEmitter,
+    net: { isOnline: () => isOnlineMock },
+    screen: {
+      getCursorScreenPoint: () => ({ x: 10, y: 10 }),
+      getDisplayMatching: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+      getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } })
+    }
+  }
+
+  vi.doMock('electron', () => ({
+    default: electronExports,
+    ...electronExports
+  }))
+  vi.doMock('../../resources/icon-16.png?asset', () => ({ default: 'icon-16.png' }))
+  vi.doMock('../../resources/icon.png?asset', () => ({ default: 'icon.png' }))
+  vi.doMock('@electron-toolkit/utils', () => ({
+    electronApp: { setAppUserModelId: vi.fn() },
+    is: { dev: false },
+    optimizer: { watchWindowShortcuts: vi.fn() }
+  }))
+  vi.doMock('./spotify/api-handlers', () => ({
+    handleSpotifyCanvasData: vi.fn(),
+    handleSpotifyClusterData: vi.fn(),
+    handleSpotifyEpisodeDataV2: vi.fn(),
+    handleSpotifyPlayerState: vi.fn(),
+    handleSpotifyTrackDataV1: vi.fn(),
+    handleSpotifyTrackDataV2: vi.fn()
+  }))
+  vi.doMock('./spotify/extended-metadata', () => ({
+    extendedMetadataFetcher: {
+      setUserAgent: vi.fn(),
+      setAccessToken: vi.fn(),
+      resetSession: vi.fn(),
+      handlePassiveExtendedMetadata: vi.fn(),
+      handlePassiveLyricsData: vi.fn()
+    }
+  }))
+  vi.doMock('./auto-update', () => ({
+    initAutoUpdate: vi.fn(),
+    isSelfUpdateReady: vi.fn(() => false),
+    quitAndInstallUpdate: vi.fn()
+  }))
+  vi.doMock('./spotify', () => ({
+    initFiles: vi.fn()
+  }))
+  vi.doMock('./web-widget', () => ({
+    initWebWidget: vi.fn(),
+    closeWebWidget: mockCloseWebWidget
+  }))
+  vi.doMock('./spotify/file-exports/history', () => ({
+    clearHistory: vi.fn().mockResolvedValue(undefined),
+    flushPendingHistoryWrite: mockFlushPendingHistoryWrite
+  }))
+  vi.doMock('./spotify/file-exports/atomic-write', () => ({
+    flushAtomicWrites: mockFlushAtomicWrites
+  }))
+  vi.doMock('./spotify/loaders/history', () => ({
+    loadHistoryJson: vi.fn(() => null)
+  }))
+  vi.doMock('./disk-storage', () => ({
+    settingsDiskStore: { store: {}, flush: mockSettingsFlush }
+  }))
+  vi.doMock('./logger', () => ({
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+  }))
+  vi.doMock('node:fs', () => ({
+    default: {
+      existsSync: vi.fn(() => false),
+      mkdirSync: vi.fn()
+    },
+    existsSync: vi.fn(() => false),
+    mkdirSync: vi.fn()
+  }))
+}
+
+const bootMain = async () => {
+  setupMocks()
+  const { applicationStore } = await import('./state')
+  vi.doMock('./spotify/resolver', () => ({
+    pausePlaybackOnCrash: () => {
+      mockPausePlaybackOnCrash()
+      applicationStore.setState({
+        rawIsPlaying: false,
+        rawIsBuffering: false,
+        rawPlaybackSpeed: 0,
+        isPlaying: false,
+        playbackSpeed: 0,
+        transition: null,
+        isStateHealthy: true
+      })
+      applicationStore.setState({
+        serverLastUpdatedAt: undefined,
+        isStateHealthy: false
+      })
+    },
+    resetPlaybackState: () => {
+      mockResetPlaybackState()
+      applicationStore.setState({
+        isLoggedIn: false,
+        isPlaying: false,
+        rawIsPlaying: false,
+        isStateHealthy: false
+      })
+    }
+  }))
+  await import('./index')
+  await vi.waitFor(() => {
+    expect(createdWindows).toHaveLength(2)
+  })
+  const settingsWin = createdWindows[0]
+  const spotifyWin = createdWindows[1]
+  // Set settingsWin's initial URL as loadFile would
+  settingsWin.webContents.url = settingsFileUrl
+  return { applicationStore, settingsWin, spotifyWin, tray: createdTrays[0] }
+}
+
+const makeSettingsIpcEvent = (settingsWin: FakeBrowserWindow) => ({
+  sender: settingsWin.webContents,
+  senderFrame: { parent: null, url: settingsFileUrl }
+})
+
+const makeSpotifyIpcEvent = (spotifyWin: FakeBrowserWindow, url = 'https://open.spotify.com/') => ({
+  sender: spotifyWin.webContents,
+  senderFrame: { parent: null, url }
+})
+
+describe('main lifecycle, security, and crash recovery integration', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-19T12:00:00.000Z'))
+    vi.resetModules()
+    vi.stubGlobal('__VERSION__', '1.0.0')
+    vi.stubGlobal('__LOGIN_URL__', 'https://accounts.spotify.com/login')
+    vi.stubGlobal('__PLAYER_HOSTNAME__', 'open.spotify.com')
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+    vi.doUnmock('electron')
+  })
+
+  it('H1: quitApplication waits for flushPendingHistoryWrite, flushAtomicWrites, and closeWebWidget before allowing quit even with re-entrant quit/window-all-closed', async () => {
+    const { settingsWin, spotifyWin } = await bootMain()
+
+    let resolveHistory!: () => void
+    let resolveAtomic!: () => void
+    let resolveWidget!: () => void
+    vi.mocked(mockFlushPendingHistoryWrite).mockImplementationOnce(
+      () =>
+        new Promise<void>((r) => {
+          resolveHistory = r
+        })
+    )
+    vi.mocked(mockFlushAtomicWrites).mockImplementationOnce(
+      () =>
+        new Promise<void>((r) => {
+          resolveAtomic = r
+        })
+    )
+    vi.mocked(mockCloseWebWidget).mockImplementationOnce(
+      () =>
+        new Promise<void>((r) => {
+          resolveWidget = r
+        })
+    )
+
+    // Trigger quit via IPC from settings window
+    ipcMainEmitter.emit('quit', makeSettingsIpcEvent(settingsWin))
+
+    // Should invoke app.quit() once and NOT destroy windows prematurely before flush settles
+    expect(appEmitter.quit).toHaveBeenCalledTimes(1)
+    expect(settingsWin.isDestroyed()).toBe(false)
+    expect(spotifyWin.isDestroyed()).toBe(false)
+    expect(mockFlushPendingHistoryWrite).toHaveBeenCalledTimes(1)
+    expect(mockFlushAtomicWrites).toHaveBeenCalledTimes(1)
+    expect(mockCloseWebWidget).toHaveBeenCalledTimes(1)
+    expect(mockSettingsFlush).toHaveBeenCalledTimes(1)
+
+    // Re-entrant quit / window-all-closed while flush is still pending must be prevented without starting a second flush
+    appEmitter.quit()
+    appEmitter.emit('window-all-closed')
+    expect(mockFlushPendingHistoryWrite).toHaveBeenCalledTimes(1)
+    expect(mockSettingsFlush).toHaveBeenCalledTimes(1)
+    expect(settingsWin.isDestroyed()).toBe(false)
+
+    // Only once all flush promises settle should hasFinishedQuitFlush allow app.quit() to close windows
+    resolveHistory()
+    resolveAtomic()
+    await Promise.resolve()
+    expect(settingsWin.isDestroyed()).toBe(false)
+
+    resolveWidget()
+    await vi.waitFor(() => {
+      expect(spotifyWin.isDestroyed()).toBe(true)
+      expect(settingsWin.isDestroyed()).toBe(true)
+    })
+    // Second before-quit firing after hasFinishedQuitFlush must NOT re-run settingsDiskStore.flush()
+    expect(mockSettingsFlush).toHaveBeenCalledTimes(1)
+  })
+
+  it('H1: before-quit flush race resolves after 1500ms timeout if a flush promise hangs', async () => {
+    const { settingsWin, spotifyWin } = await bootMain()
+    vi.mocked(mockFlushAtomicWrites).mockImplementationOnce(() => new Promise(() => {}))
+
+    ipcMainEmitter.emit('quit', makeSettingsIpcEvent(settingsWin))
+    expect(spotifyWin.isDestroyed()).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(1_500)
+    await vi.waitFor(() => {
+      expect(spotifyWin.isDestroyed()).toBe(true)
+      expect(settingsWin.isDestroyed()).toBe(true)
+    })
+  })
+
+  it('H2 & M7: logout clears cache and authCache and recovers offline login load failures once back online', async () => {
+    const { applicationStore, settingsWin, spotifyWin } = await bootMain()
+    applicationStore.setState({ isLoggedIn: true, isPlaying: true })
+
+    // Simulate offline failure on post-logout safeLoadSpotifyLogin()
+    isOnlineMock = false
+    spotifyWin.loadURL.mockImplementation(async (url: string) => {
+      spotifyWin.webContents.url = url
+      if (url === 'https://accounts.spotify.com/login') {
+        spotifyWin.webContents.url = 'chrome-error://chromewebdata/'
+        spotifyWin.webContents.emit(
+          'did-fail-load',
+          {},
+          -106,
+          'ERR_INTERNET_DISCONNECTED',
+          url,
+          true
+        )
+        spotifyWin.webContents.emit('did-finish-load')
+      }
+    })
+
+    ipcMainEmitter.emit('logout', makeSettingsIpcEvent(settingsWin))
+    await vi.waitFor(() => {
+      expect(spotifySession.clearStorageData).toHaveBeenCalledTimes(1)
+      expect(spotifySession.clearCache).toHaveBeenCalledTimes(1)
+      expect(spotifySession.clearAuthCache).toHaveBeenCalledTimes(1)
+      expect(mockResetPlaybackState).toHaveBeenCalledTimes(1)
+    })
+
+    expect(applicationStore.getState().isLoggedIn).toBe(false)
+    spotifyWin.loadURL.mockClear()
+
+    // While offline, watchdog ticks must not attempt load
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(spotifyWin.loadURL).not.toHaveBeenCalled()
+
+    // Network comes back online -> watchdog recovers via safeLoadSpotifyLogin()
+    isOnlineMock = true
+    spotifyWin.loadURL.mockImplementation(async (url: string) => {
+      spotifyWin.webContents.url = url
+      spotifyWin.webContents.emit('did-finish-load')
+    })
+    await vi.advanceTimersByTimeAsync(15_000)
+    await vi.waitFor(() => {
+      expect(spotifyWin.loadURL).toHaveBeenCalledWith('https://accounts.spotify.com/login')
+    })
+  })
+
+  it('H3: tray blur debounce uses monotonic performance.now() and resists backward Date.now() jumps', async () => {
+    const { settingsWin, tray } = await bootMain()
+
+    // Advance monotonic clock past startup and show settings window
+    await vi.advanceTimersByTimeAsync(1_000)
+    tray.emit('click')
+    await vi.waitFor(() => {
+      expect(settingsWin.isVisible()).toBe(true)
+    })
+
+    // Blur hides settings window and records lastSettingsBlurAt via performance.now()
+    settingsWin.blur()
+    expect(settingsWin.isVisible()).toBe(false)
+
+    // Backward wall-clock jump right after blur must NOT break the 250ms debounce
+    vi.setSystemTime(Date.now() - 3_600_000)
+    tray.emit('click')
+    await Promise.resolve()
+    expect(settingsWin.isVisible()).toBe(false)
+
+    // After 250ms monotonic time passes, tray click opens settings window again
+    await vi.advanceTimersByTimeAsync(260)
+    tray.emit('click')
+    await vi.waitFor(() => {
+      expect(settingsWin.isVisible()).toBe(true)
+    })
+  })
+
+  it('M3: will-prevent-unload prevents beforeunload blocking when hidden, logging out, or quitting, but allows it when visible & active', async () => {
+    const { settingsWin, spotifyWin } = await bootMain()
+
+    // Hidden spotifyWindow -> prevents beforeunload block
+    spotifyWin.visible = false
+    const hiddenEvent = { preventDefault: vi.fn() }
+    spotifyWin.webContents.emit('will-prevent-unload', hiddenEvent)
+    expect(hiddenEvent.preventDefault).toHaveBeenCalledTimes(1)
+
+    // Visible spotifyWindow while not quitting/logging out -> does NOT override beforeunload
+    spotifyWin.visible = true
+    const visibleEvent = { preventDefault: vi.fn() }
+    spotifyWin.webContents.emit('will-prevent-unload', visibleEvent)
+    expect(visibleEvent.preventDefault).not.toHaveBeenCalled()
+
+    // Visible spotifyWindow during logout -> prevents beforeunload block
+    let resolveBlank!: () => void
+    spotifyWin.loadURL.mockImplementationOnce(
+      () =>
+        new Promise<void>((r) => {
+          resolveBlank = r
+        })
+    )
+    ipcMainEmitter.emit('logout', makeSettingsIpcEvent(settingsWin))
+    const logoutEvent = { preventDefault: vi.fn() }
+    spotifyWin.webContents.emit('will-prevent-unload', logoutEvent)
+    expect(logoutEvent.preventDefault).toHaveBeenCalledTimes(1)
+
+    resolveBlank()
+    await vi.waitFor(() => {
+      expect(spotifySession.clearAuthCache).toHaveBeenCalledTimes(1)
+    })
+
+    // Visible spotifyWindow while quitting -> prevents beforeunload block
+    ipcMainEmitter.emit('quit', makeSettingsIpcEvent(settingsWin))
+    const quitEvent = { preventDefault: vi.fn() }
+    spotifyWin.webContents.emit('will-prevent-unload', quitEvent)
+    expect(quitEvent.preventDefault).toHaveBeenCalledTimes(1)
+  })
+
+  it('M4: spotifyWindow render-process-gone pauses/marks playback unhealthy, skips during logout, and applies crash-loop backoff', async () => {
+    const { applicationStore, settingsWin, spotifyWin } = await bootMain()
+    applicationStore.setState({
+      isLoggedIn: true,
+      isPlaying: true,
+      rawIsPlaying: true,
+      isStateHealthy: true
+    })
+
+    // Crash 1 -> immediate recovery (0ms backoff) and invokes pausePlaybackOnCrash
+    spotifyWin.loadURL.mockClear()
+    spotifyWin.webContents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 })
+    expect(mockPausePlaybackOnCrash).toHaveBeenCalledTimes(1)
+    expect(applicationStore.getState().isPlaying).toBe(false)
+    expect(applicationStore.getState().isStateHealthy).toBe(false)
+    expect(spotifyWin.loadURL).toHaveBeenCalledTimes(1)
+
+    // Crash 2 right away -> backed off by 1000ms
+    spotifyWin.loadURL.mockClear()
+    spotifyWin.webContents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 })
+    expect(spotifyWin.loadURL).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(999)
+    expect(spotifyWin.loadURL).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(spotifyWin.loadURL).toHaveBeenCalledTimes(1)
+
+    // Crash during logout -> ignored (no reload triggered)
+    let resolveBlank!: () => void
+    spotifyWin.loadURL.mockClear()
+    spotifyWin.loadURL.mockImplementationOnce(
+      () =>
+        new Promise<void>((r) => {
+          resolveBlank = r
+        })
+    )
+    ipcMainEmitter.emit('logout', makeSettingsIpcEvent(settingsWin))
+    spotifyWin.webContents.emit('render-process-gone', {}, { reason: 'killed', exitCode: 1 })
+    expect(spotifyWin.loadURL).toHaveBeenCalledTimes(1) // only about:blank
+    resolveBlank()
+    await vi.waitFor(() => {
+      expect(mockResetPlaybackState).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it('[M5] logout isolates clearStorageData/clearCache/clearAuthCache failures so resetPlaybackState and login reload still run', async () => {
+    const { applicationStore, settingsWin, spotifyWin } = await bootMain()
+    applicationStore.setState({ isLoggedIn: true })
+    spotifyWin.hide()
+    spotifyWin.loadURL.mockClear()
+
+    spotifySession.clearCache.mockRejectedValueOnce(new Error('EBUSY: HTTP cache locked'))
+    spotifySession.clearAuthCache.mockRejectedValueOnce(new Error('EPERM: auth cache locked'))
+
+    ipcMainEmitter.emit('logout', makeSettingsIpcEvent(settingsWin))
+
+    await vi.waitFor(() => {
+      expect(mockResetPlaybackState).toHaveBeenCalledTimes(1)
+      expect(applicationStore.getState().isLoggedIn).toBe(false)
+      expect(spotifyWin.loadURL).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.spotify.com')
+      )
+      expect(spotifyWin.isVisible()).toBe(true)
+    })
+    expect(spotifySession.clearStorageData).toHaveBeenCalledTimes(1)
+    expect(spotifySession.clearCache).toHaveBeenCalledTimes(1)
+    expect(spotifySession.clearAuthCache).toHaveBeenCalledTimes(1)
+  })
+
+  it('M5: settingsWindow render-process-gone recreates crashed settings window with bounded backoff and ignores old window events', async () => {
+    const { settingsWin } = await bootMain()
+    const initialCount = createdWindows.length
+
+    // First crash -> immediate recreation (0ms backoff)
+    settingsWin.webContents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 })
+    expect(createdWindows.length).toBe(initialCount + 1)
+    expect(settingsWin.isDestroyed()).toBe(true)
+
+    const secondSettingsWin = createdWindows[createdWindows.length - 1]
+    // Stale event on destroyed old window is ignored
+    settingsWin.webContents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 })
+    expect(createdWindows.length).toBe(initialCount + 1)
+
+    // Second crash on new settings window -> backed off by 1000ms
+    secondSettingsWin.webContents.emit(
+      'render-process-gone',
+      {},
+      { reason: 'crashed', exitCode: 1 }
+    )
+    expect(createdWindows.length).toBe(initialCount + 1)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(createdWindows.length).toBe(initialCount + 2)
+    expect(secondSettingsWin.isDestroyed()).toBe(true)
+  })
+
+  it('M7: gates settings permissions, onHeadersReceived webContentsId, and set-system-clock-offset types', async () => {
+    const { applicationStore, settingsWin, spotifyWin } = await bootMain()
+
+    // 1. Settings permission request & check handlers
+    const reqCb = vi.fn()
+    defaultSession.permissionRequestHandler!(
+      settingsWin.webContents,
+      'clipboard-sanitized-write',
+      reqCb,
+      { requestingUrl: settingsFileUrl }
+    )
+    expect(reqCb).toHaveBeenLastCalledWith(true)
+
+    // Reject wrong webContents, wrong permission, and UNC/disallowed origins
+    defaultSession.permissionRequestHandler!(
+      spotifyWin.webContents,
+      'clipboard-sanitized-write',
+      reqCb,
+      { requestingUrl: settingsFileUrl }
+    )
+    expect(reqCb).toHaveBeenLastCalledWith(false)
+
+    defaultSession.permissionRequestHandler!(settingsWin.webContents, 'geolocation', reqCb, {
+      requestingUrl: settingsFileUrl
+    })
+    expect(reqCb).toHaveBeenLastCalledWith(false)
+
+    defaultSession.permissionRequestHandler!(
+      settingsWin.webContents,
+      'clipboard-sanitized-write',
+      reqCb,
+      { requestingUrl: 'file://evil-host/index.html' }
+    )
+    expect(reqCb).toHaveBeenLastCalledWith(false)
+
+    expect(
+      defaultSession.permissionCheckHandler!(
+        settingsWin.webContents,
+        'clipboard-sanitized-write',
+        'file://',
+        { requestingUrl: settingsFileUrl }
+      )
+    ).toBe(true)
+    expect(
+      defaultSession.permissionCheckHandler!(
+        spotifyWin.webContents,
+        'clipboard-sanitized-write',
+        'file://',
+        { requestingUrl: settingsFileUrl }
+      )
+    ).toBe(false)
+    expect(
+      defaultSession.permissionCheckHandler!(
+        settingsWin.webContents,
+        'clipboard-sanitized-write',
+        'https://evil.example',
+        {}
+      )
+    ).toBe(false)
+
+    // 2. onHeadersReceived ignores responses from other webContentsIds
+    applicationStore.setState({ isLoggedIn: null })
+    const cb = vi.fn()
+    spotifySession.webRequest.headersReceivedListener!(
+      {
+        webContentsId: spotifyWin.webContents.id + 999,
+        resourceType: 'mainFrame',
+        url: 'https://accounts.spotify.com/login',
+        statusCode: 302,
+        responseHeaders: { Location: ['https://open.spotify.com/'] }
+      },
+      cb
+    )
+    expect(cb).toHaveBeenCalledTimes(1)
+    expect(applicationStore.getState().isLoggedIn).toBeNull()
+
+    spotifySession.webRequest.headersReceivedListener!(
+      {
+        webContentsId: spotifyWin.webContents.id,
+        resourceType: 'mainFrame',
+        url: 'https://accounts.spotify.com/login',
+        statusCode: 302,
+        responseHeaders: { Location: ['https://open.spotify.com/'] }
+      },
+      cb
+    )
+    expect(applicationStore.getState().isLoggedIn).toBe(true)
+
+    // 3. set-system-clock-offset strictly requires typeof drift === 'number'
+    applicationStore.setState({ systemClockOffset: 42 })
+    for (const invalid of [null, '', '100', true, false, Number.NaN, Number.POSITIVE_INFINITY]) {
+      ipcMainEmitter.emit('set-system-clock-offset', makeSpotifyIpcEvent(spotifyWin), invalid)
+      expect(applicationStore.getState().systemClockOffset).toBe(42)
+    }
+    ipcMainEmitter.emit('set-system-clock-offset', makeSpotifyIpcEvent(spotifyWin), -250)
+    expect(applicationStore.getState().systemClockOffset).toBe(-250)
+  })
+})

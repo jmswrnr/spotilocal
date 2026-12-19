@@ -322,27 +322,48 @@ const isGzipEncodedHeaders = (headers: unknown): boolean => {
   return false
 }
 
-const decompressBase64GzipJson = async (base64Payload: string): Promise<unknown> => {
+const decompressBase64GzipJson = async (
+  base64Payload: string,
+  maxBytes: number = MAX_PASSIVE_EXTENDED_METADATA_BYTES
+): Promise<unknown> => {
   if (typeof DecompressionStream !== 'function' || typeof atob !== 'function') {
     return null
   }
-  const binary = atob(base64Payload)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i)
+  const maxEncodedLength = Math.ceil(((maxBytes + 65_536) * 4) / 3)
+  if (base64Payload.length > maxEncodedLength) {
+    return null
   }
-  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))
-  const text = await new Response(stream).text()
-  return JSON.parse(text)
+  try {
+    const binary = atob(base64Payload)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))
+    const decompressed = await readBoundedStreamBytes(stream, maxBytes)
+    if (!decompressed) {
+      return null
+    }
+    const text = new TextDecoder().decode(decompressed)
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
 }
 
 let dealerDispatchChain: Promise<void> = Promise.resolve()
-let inFlightGzipPayloads = 0
+let pendingDispatchCount = 0
 
 const enqueueDealerDispatch = (task: () => Promise<void> | void) => {
-  dealerDispatchChain = dealerDispatchChain.then(task).catch(() => {
-    // Never poison the dispatch queue if a single payload fails decompression or parsing.
-  })
+  pendingDispatchCount += 1
+  dealerDispatchChain = dealerDispatchChain
+    .then(task)
+    .catch(() => {
+      // Never poison the dispatch queue if a single payload fails decompression or parsing.
+    })
+    .finally(() => {
+      pendingDispatchCount = Math.max(0, pendingDispatchCount - 1)
+    })
 }
 
 export const handleDealerMessageData = (data: unknown, ipc: PreloadIpcSender): void => {
@@ -362,23 +383,18 @@ export const handleDealerMessageData = (data: unknown, ipc: PreloadIpcSender): v
 
     for (const payload of payloads) {
       if (isRecord(payload)) {
-        if (inFlightGzipPayloads > 0) {
+        if (pendingDispatchCount > 0) {
           enqueueDealerDispatch(() => dispatchDealerClusterPayload(payload, ipc))
         } else {
           dispatchDealerClusterPayload(payload, ipc)
         }
       } else if (typeof payload === 'string') {
         if (isGzip) {
-          inFlightGzipPayloads += 1
           // Start decompression immediately while serializing IPC emission in strict arrival order.
           const decodedPromise = decompressBase64GzipJson(payload)
           enqueueDealerDispatch(async () => {
-            try {
-              const decoded = await decodedPromise
-              dispatchDealerClusterPayload(decoded, ipc)
-            } finally {
-              inFlightGzipPayloads = Math.max(0, inFlightGzipPayloads - 1)
-            }
+            const decoded = await decodedPromise
+            dispatchDealerClusterPayload(decoded, ipc)
           })
         } else {
           let parsed: unknown
@@ -388,7 +404,7 @@ export const handleDealerMessageData = (data: unknown, ipc: PreloadIpcSender): v
             // Ignore non-JSON string payloads.
             continue
           }
-          if (inFlightGzipPayloads > 0) {
+          if (pendingDispatchCount > 0) {
             enqueueDealerDispatch(() => dispatchDealerClusterPayload(parsed, ipc))
           } else {
             dispatchDealerClusterPayload(parsed, ipc)

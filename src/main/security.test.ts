@@ -2,10 +2,13 @@ import { describe, expect, it } from 'vitest'
 import {
   classifySpotifyLoginResponse,
   extractBearerToken,
+  isAllowedSettingsUrl,
   isAllowedSpotifyNavigationUrl,
   isAllowedSpotifyPermission,
   isAllowedSpotifyTokenHost,
   isSpotifyPlayerOrigin,
+  isValidSystemClockOffset,
+  MAX_SYSTEM_CLOCK_OFFSET_MS,
   resolveSafeExternalReleaseUrl
 } from './security'
 import { DEFAULT_RELEASES_URL } from './update-check'
@@ -224,5 +227,101 @@ describe('main process security boundaries', () => {
     expect(extractBearerToken({ Authorization: 'Basic abc123456789' })).toBeNull()
     expect(extractBearerToken({ Authorization: 'Bearer ' })).toBeNull()
     expect(extractBearerToken({})).toBeNull()
+  })
+
+  it('M7: validates settings URLs strictly and blocks Windows UNC file://host/ paths', () => {
+    const posixExpected =
+      'file:///Applications/Spotilocal/resources/renderer/preferences/index.html'
+    expect(
+      isAllowedSettingsUrl(posixExpected, { expectedFileUrl: posixExpected, platform: 'darwin' })
+    ).toBe(true)
+    expect(
+      isAllowedSettingsUrl(
+        'file:///Applications/Spotilocal/resources/renderer/preferences/index.html?foo=1',
+        { expectedFileUrl: posixExpected, platform: 'darwin' }
+      )
+    ).toBe(true)
+    expect(
+      isAllowedSettingsUrl(
+        'file://evil-host/Applications/Spotilocal/resources/renderer/preferences/index.html',
+        {
+          expectedFileUrl: posixExpected,
+          platform: 'darwin'
+        }
+      )
+    ).toBe(false)
+    expect(
+      isAllowedSettingsUrl('file:///etc/passwd', {
+        expectedFileUrl: posixExpected,
+        platform: 'darwin'
+      })
+    ).toBe(false)
+
+    // Windows case-insensitive path, still blocks UNC hostnames
+    const winExpected = 'file:///C:/Program%20Files/Spotilocal/renderer/preferences/index.html'
+    expect(
+      isAllowedSettingsUrl(
+        'file:///c:/program%20files/spotilocal/renderer/preferences/index.html',
+        {
+          expectedFileUrl: winExpected,
+          platform: 'win32'
+        }
+      )
+    ).toBe(true)
+    expect(
+      isAllowedSettingsUrl(
+        'file://attacker-smb/c:/program%20files/spotilocal/renderer/preferences/index.html',
+        { expectedFileUrl: winExpected, platform: 'win32' }
+      )
+    ).toBe(false)
+    expect(
+      isAllowedSettingsUrl('file://user@localhost/c:/index.html', {
+        expectedFileUrl: winExpected,
+        platform: 'win32'
+      })
+    ).toBe(false)
+
+    // Dev mode origin matching
+    expect(
+      isAllowedSettingsUrl('http://localhost:5173/preferences/index.html', {
+        expectedFileUrl: posixExpected,
+        devRendererUrl: 'http://localhost:5173',
+        isDev: true
+      })
+    ).toBe(true)
+    expect(
+      isAllowedSettingsUrl('http://evil.example/preferences/index.html', {
+        expectedFileUrl: posixExpected,
+        devRendererUrl: 'http://localhost:5173',
+        isDev: true
+      })
+    ).toBe(false)
+    expect(
+      isAllowedSettingsUrl('http://user:pass@localhost:5173/preferences/index.html', {
+        expectedFileUrl: posixExpected,
+        devRendererUrl: 'http://localhost:5173',
+        isDev: true
+      })
+    ).toBe(false)
+    expect(isAllowedSettingsUrl('', { expectedFileUrl: posixExpected })).toBe(false)
+  })
+
+  it('M7: validates system clock offset strictly as a bounded finite number', () => {
+    expect(isValidSystemClockOffset(0)).toBe(true)
+    expect(isValidSystemClockOffset(-1500)).toBe(true)
+    expect(isValidSystemClockOffset(MAX_SYSTEM_CLOCK_OFFSET_MS)).toBe(true)
+    expect(isValidSystemClockOffset(-MAX_SYSTEM_CLOCK_OFFSET_MS)).toBe(true)
+
+    expect(isValidSystemClockOffset(MAX_SYSTEM_CLOCK_OFFSET_MS + 1)).toBe(false)
+    expect(isValidSystemClockOffset(null)).toBe(false)
+    expect(isValidSystemClockOffset(undefined)).toBe(false)
+    expect(isValidSystemClockOffset('')).toBe(false)
+    expect(isValidSystemClockOffset('123')).toBe(false)
+    expect(isValidSystemClockOffset(true)).toBe(false)
+    expect(isValidSystemClockOffset(false)).toBe(false)
+    expect(isValidSystemClockOffset(Number.NaN)).toBe(false)
+    expect(isValidSystemClockOffset(Number.POSITIVE_INFINITY)).toBe(false)
+    expect(isValidSystemClockOffset(Number.NEGATIVE_INFINITY)).toBe(false)
+    expect(isValidSystemClockOffset({})).toBe(false)
   })
 })

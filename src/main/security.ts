@@ -88,6 +88,59 @@ export const isSpotifyPlayerOrigin = (
   }
 }
 
+export const MAX_SYSTEM_CLOCK_OFFSET_MS = 365 * 24 * 60 * 60 * 1_000
+
+export const isValidSystemClockOffset = (drift: unknown): drift is number =>
+  typeof drift === 'number' &&
+  Number.isFinite(drift) &&
+  Math.abs(drift) <= MAX_SYSTEM_CLOCK_OFFSET_MS
+
+export const isAllowedSettingsUrl = (
+  rawUrl: string,
+  options: {
+    expectedFileUrl: string
+    devRendererUrl?: string
+    isDev?: boolean
+    platform?: NodeJS.Platform
+  }
+): boolean => {
+  if (typeof rawUrl !== 'string' || !rawUrl) {
+    return false
+  }
+  if (options.isDev && options.devRendererUrl) {
+    try {
+      const parsed = new URL(rawUrl)
+      const expected = new URL(options.devRendererUrl)
+      return !parsed.username && !parsed.password && parsed.origin === expected.origin
+    } catch {
+      return false
+    }
+  }
+  try {
+    const parsed = new URL(rawUrl)
+    const expected = new URL(options.expectedFileUrl)
+    if (parsed.protocol !== 'file:' || expected.protocol !== 'file:') {
+      return false
+    }
+    if (
+      parsed.hostname.toLowerCase() !== expected.hostname.toLowerCase() ||
+      parsed.username !== '' ||
+      parsed.password !== '' ||
+      parsed.port !== ''
+    ) {
+      return false
+    }
+    const parsedPath = decodeURIComponent(parsed.pathname)
+    const expectedPath = decodeURIComponent(expected.pathname)
+    const platform = options.platform ?? process.platform
+    return platform === 'win32'
+      ? parsedPath.toLowerCase() === expectedPath.toLowerCase()
+      : parsedPath === expectedPath
+  } catch {
+    return false
+  }
+}
+
 export const isAllowedSpotifyPermission = (
   origin: string | undefined,
   permission: string,

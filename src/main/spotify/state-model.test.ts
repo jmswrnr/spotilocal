@@ -2619,4 +2619,92 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
       })
     }
   )
+
+  spotiTest(
+    '[M2] pausePlaybackOnCrash broadcasts paused frozen position to healthy subscribers while preserving preview flags to avoid history/OBS leakage',
+    async ({ trackData, state1337TrackPlaying }) => {
+      await import('./index')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV1 } = await import('./api-handlers')
+      const { pausePlaybackOnCrash } = await import('./resolver')
+      const { applicationStore } = await import('../state')
+
+      applicationStore.setState((s) => ({
+        userSettings: { ...s.userSettings, enableHistory: true }
+      }))
+
+      // Track healthy snapshots seen by subscribers like web-widget.ts
+      const healthySnapshots: Array<{
+        isPlaying: boolean
+        playbackSpeed: number
+        positionMs: number
+        isTransitionPreview: boolean
+      }> = []
+      const unsub = applicationStore.subscribe((state) => {
+        if (state.isStateHealthy) {
+          healthySnapshots.push({
+            isPlaying: state.isPlaying,
+            playbackSpeed: state.playbackSpeed,
+            positionMs: state.positionMs,
+            isTransitionPreview: state.isTransitionPreview
+          })
+        }
+      })
+
+      try {
+        handleSpotifyTrackDataV1(trackData)
+        const startedAt = Date.now() - 4_000
+        handleSpotifyPlayerState({
+          ...state1337TrackPlaying,
+          timestamp: String(startedAt),
+          position_as_of_timestamp: '10000',
+          duration: '200000',
+          playback_id: 'pb-crash-1'
+        })
+        expect(applicationStore.getState().isPlaying).toBe(true)
+        expect(applicationStore.getState().isStateHealthy).toBe(true)
+
+        healthySnapshots.length = 0
+        pausePlaybackOnCrash()
+
+        // Step 1 published a healthy paused snapshot with frozen extrapolated position
+        expect(healthySnapshots.length).toBeGreaterThanOrEqual(1)
+        const pausedBroadcast = healthySnapshots[healthySnapshots.length - 1]
+        expect(pausedBroadcast.isPlaying).toBe(false)
+        expect(pausedBroadcast.playbackSpeed).toBe(0)
+        expect(pausedBroadcast.positionMs).toBeGreaterThanOrEqual(13_500)
+        expect(pausedBroadcast.positionMs).toBeLessThanOrEqual(200_000)
+
+        // Step 2 immediately re-armed unhealthy gate
+        expect(applicationStore.getState().isStateHealthy).toBe(false)
+        expect(applicationStore.getState().serverLastUpdatedAt).toBeUndefined()
+        expect(applicationStore.getState().isPlaying).toBe(false)
+
+        // Crash during Mix Editor transition preview: MUST keep preview flags intact so
+        // preview track is neither recorded into playbackHistory nor leaked to OBS files.
+        const historyBeforePreview = applicationStore.getState().playbackHistory.length
+        applicationStore.setState({
+          currentTrackUri: 'spotify:track:1337',
+          currentPlaybackId: 'pb-preview-audition-unique',
+          isPlaying: true,
+          rawIsPlaying: true,
+          playbackSpeed: 1,
+          rawPlaybackSpeed: 1,
+          isTransitionPreview: true,
+          rawIsTransitionPreview: true,
+          isStateHealthy: true,
+          lastUpdatedAt: Date.now()
+        })
+        healthySnapshots.length = 0
+        pausePlaybackOnCrash()
+
+        expect(applicationStore.getState().isTransitionPreview).toBe(true)
+        expect(applicationStore.getState().rawIsTransitionPreview).toBe(true)
+        expect(applicationStore.getState().playbackHistory.length).toBe(historyBeforePreview)
+        expect(healthySnapshots[healthySnapshots.length - 1]?.isPlaying).toBe(false)
+        expect(healthySnapshots[healthySnapshots.length - 1]?.isTransitionPreview).toBe(true)
+      } finally {
+        unsub()
+      }
+    }
+  )
 })
