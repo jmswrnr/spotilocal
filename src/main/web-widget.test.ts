@@ -264,17 +264,22 @@ describe('web-widget HTTP & WebSocket server', () => {
       await import('./web-widget')
     const { applicationStore } = await import('./state')
 
-    // Allowed WS origins: omitted (native/Node), 'null' (file:// OBS), loopback hosts
+    // Allowed WS origins: omitted (native/Node), 'null' (file://), 'http://absolute' (OBS Local file), loopback hosts
     expect(isAllowedWebSocketOrigin(undefined)).toBe(true)
     expect(isAllowedWebSocketOrigin('null')).toBe(true)
+    expect(isAllowedWebSocketOrigin('http://absolute')).toBe(true)
+    expect(isAllowedWebSocketOrigin('HTTP://ABSOLUTE')).toBe(true)
     expect(isAllowedWebSocketOrigin('http://localhost:24872')).toBe(true)
     expect(isAllowedWebSocketOrigin('http://127.0.0.1:24872')).toBe(true)
     expect(isAllowedWebSocketOrigin('http://[::1]:24872')).toBe(true)
 
-    // Blocked external origins
+    // Blocked external origins (including lookalikes of http://absolute)
     expect(isAllowedWebSocketOrigin('https://evil.com')).toBe(false)
     expect(isAllowedWebSocketOrigin('http://localhost.evil.com')).toBe(false)
     expect(isAllowedWebSocketOrigin('https://127.0.0.1.attacker.test')).toBe(false)
+    expect(isAllowedWebSocketOrigin('http://absolute.evil.com')).toBe(false)
+    expect(isAllowedWebSocketOrigin('http://absolute:8080')).toBe(false)
+    expect(isAllowedWebSocketOrigin('https://absolute')).toBe(false)
 
     // Verify wss verifyClient rejects external Origin with 403 and accepts loopback Origin
     const wss = getWebWidgetWss()
@@ -299,6 +304,7 @@ describe('web-widget HTTP & WebSocket server', () => {
         )
       })
     expect(await verifyOrigin('https://evil.com')).toEqual({ ok: false, code: 403 })
+    expect(await verifyOrigin('http://absolute')).toEqual({ ok: true, code: undefined })
     expect(await verifyOrigin('http://127.0.0.1:24872')).toEqual({ ok: true, code: undefined })
     expect(await verifyOrigin(undefined)).toEqual({ ok: true, code: undefined })
 

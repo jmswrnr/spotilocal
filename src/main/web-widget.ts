@@ -1153,11 +1153,12 @@ export const isAllowedLocalHostHeader = (hostHeader: string | undefined): boolea
 }
 
 export const isAllowedWebSocketOrigin = (originHeader: string | undefined): boolean => {
-  // Native/Node clients omit Origin; local file:// OBS browser sources send "null".
-  if (!originHeader || originHeader === 'null') {
+  const trimmed = originHeader?.trim()
+  // Native/Node clients omit Origin; file:// sources send "null";
+  // OBS Studio "Local file" Browser Sources use CEF's internal http://absolute/ scheme.
+  if (!trimmed || trimmed === 'null' || trimmed.toLowerCase() === 'http://absolute') {
     return true
   }
-  const trimmed = originHeader.trim()
   if (LOCAL_WS_ORIGIN_RE.test(trimmed)) {
     return true
   }
