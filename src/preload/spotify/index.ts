@@ -4,9 +4,11 @@ import {
   DEALER_ACTIVITY_THROTTLE_MS,
   ensureRightSidebarNowPlayingView,
   extractLyricsTrackUri,
+  extractRequestMethod,
   extractRequestUrl,
   handleDealerMessageData,
   handleSpotifyJsonByPath,
+  isAbortError,
   isSpotifyPlayerLocation,
   MAX_PASSIVE_EXTENDED_METADATA_BYTES,
   MAX_PASSIVE_LYRICS_BYTES,
@@ -87,15 +89,43 @@ if (isSpotifyPlayerLocation(window.location?.href)) {
       const parsedUrl = rawUrl ? parseSpotifyHttpsUrl(rawUrl, window.location.href) : null
       const pathname = parsedUrl?.pathname
       if (pathname) {
-        if (
-          pathname.includes('/pathfinder/v2/query') ||
-          pathname.includes('/v1/tracks') ||
-          pathname.includes('/connect-state/v1')
-        ) {
+        if (pathname.includes('/pathfinder/v2/query') || pathname.includes('/v1/tracks')) {
           const response = await superFetch(...args)
           tapResponseJson(response, (json) => {
             handleSpotifyJsonByPath(pathname, json, ipcRenderer)
           })
+          return response
+        }
+
+        if (pathname.includes('/connect-state/v1')) {
+          const method = extractRequestMethod(args?.[0], args?.[1])
+          let response: Response
+          try {
+            response = await superFetch(...args)
+          } catch (error) {
+            if (method !== 'DELETE' && !isAbortError(error)) {
+              ipcRenderer.send('spotify-connect-state-error', { status: 0, method })
+            }
+            throw error
+          }
+          if (!response.ok) {
+            if (method !== 'DELETE') {
+              ipcRenderer.send('spotify-connect-state-error', {
+                status: response.status,
+                method
+              })
+            }
+          } else {
+            tapResponseJson(response, (json) => {
+              const emitted = handleSpotifyJsonByPath(pathname, json, ipcRenderer)
+              if (!emitted && method !== 'DELETE' && response.status !== 204) {
+                ipcRenderer.send('spotify-connect-state-unexpected', {
+                  status: response.status,
+                  method
+                })
+              }
+            })
+          }
           return response
         }
 
@@ -208,12 +238,24 @@ if (isSpotifyPlayerLocation(window.location?.href)) {
           })
           this.addEventListener(
             'close',
-            () => {
+            (event: CloseEvent) => {
               activeDealerSockets.delete(this)
-              ipcRenderer.send('spotify-dealer-status', {
+              const payload: {
+                event: 'close'
+                openCount: number
+                code?: number
+                wasClean?: boolean
+              } = {
                 event: 'close',
                 openCount: activeDealerSockets.size
-              })
+              }
+              if (typeof event?.code === 'number' && Number.isFinite(event.code)) {
+                payload.code = event.code
+              }
+              if (typeof event?.wasClean === 'boolean') {
+                payload.wasClean = event.wasClean
+              }
+              ipcRenderer.send('spotify-dealer-status', payload)
             },
             { once: true }
           )

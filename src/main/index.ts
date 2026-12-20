@@ -131,20 +131,22 @@ const isFromSpotifyWindow = (event: Electron.IpcMainEvent): boolean =>
     isSpotifyPlayerOrigin(event.senderFrame.url)
   )
 
-const safeLoadSpotifyLogin = async () => {
+const safeLoadSpotifyUrl = async (url: string, label: string) => {
   if (isQuitting || !spotifyWindow || spotifyWindow.isDestroyed()) {
     return
   }
   try {
-    await spotifyWindow.loadURL(__LOGIN_URL__)
+    await spotifyWindow.loadURL(url)
   } catch (error) {
     // ERR_ABORTED is expected when Spotify immediately redirects during OAuth/session restore.
     const code = (error as { code?: string })?.code
     if (code !== 'ERR_ABORTED') {
-      logger.warn('spotify', 'Failed to load Spotify login URL', error)
+      logger.warn('spotify', `Failed to load ${label}`, error)
     }
   }
 }
+
+const safeLoadSpotifyLogin = () => safeLoadSpotifyUrl(__LOGIN_URL__, 'Spotify login URL')
 
 const TRAY_BLUR_DEBOUNCE_MS = 250
 const RENDER_CRASH_BACKOFF_MS = [0, 1_000, 5_000, 15_000, 60_000] as const
@@ -767,27 +769,6 @@ if (!gotTheLock) {
       }
     )
 
-    spotifyWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
-      if (
-        !isQuitting &&
-        !isLoggingOut &&
-        spotifyWindow &&
-        !spotifyWindow.isDestroyed() &&
-        details.webContentsId === spotifyWindow.webContents.id
-      ) {
-        const loginClassification = classifySpotifyLoginResponse(details)
-        if (loginClassification !== null) {
-          const wasLoggedIn = applicationStore.getState().isLoggedIn
-          if (loginClassification === false && wasLoggedIn === true) {
-            resetPlaybackState()
-          } else if (wasLoggedIn !== loginClassification) {
-            applicationStore.setState({ isLoggedIn: loginClassification })
-          }
-        }
-      }
-      callback({ cancel: false, responseHeaders: details.responseHeaders })
-    })
-
     const spotifyCrashRecovery = createCrashRecoveryScheduler(() => {
       if (!isQuitting && !isLoggingOut && spotifyWindow && !spotifyWindow.isDestroyed()) {
         void safeLoadSpotifyLogin()
@@ -826,13 +807,37 @@ if (!gotTheLock) {
         spotifyCrashRecovery.isPending() ||
         !spotifyWindow ||
         spotifyWindow.isDestroyed(),
-      recover: async (mode) => {
+      recover: async (mode, reason) => {
         if (isQuitting || isLoggingOut || !spotifyWindow || spotifyWindow.isDestroyed()) {
           return
         }
         spotifyCrashRecovery.clear()
-        if (mode === 'reload' && isSpotifyPlayerOrigin(spotifyWindow.webContents.getURL())) {
-          spotifyWindow.webContents.reload()
+        const currentUrl = spotifyWindow.webContents.getURL()
+        if (mode === 'reload' && isSpotifyPlayerOrigin(currentUrl)) {
+          let pathname = '/'
+          try {
+            pathname = new URL(currentUrl).pathname
+          } catch {
+            // Fall through to reload.
+          }
+          if (pathname !== '/' && pathname !== '') {
+            await safeLoadSpotifyUrl(__PLAYER_URL__, 'Spotify player URL')
+            return
+          }
+          const isErrorDriven =
+            reason === 'dealer-disconnected' ||
+            reason === 'dealer-silent' ||
+            reason === 'connect-state-error' ||
+            reason === 'connect-bootstrap-timeout' ||
+            reason === 'playing-overrun'
+          if (
+            isErrorDriven &&
+            typeof spotifyWindow.webContents.reloadIgnoringCache === 'function'
+          ) {
+            spotifyWindow.webContents.reloadIgnoringCache()
+          } else {
+            spotifyWindow.webContents.reload()
+          }
           return
         }
         await safeLoadSpotifyLogin()
@@ -841,6 +846,39 @@ if (!gotTheLock) {
         info: (message, detail) => logger.info('spotify', message, detail),
         warn: (message, detail) => logger.warn('spotify', message, detail)
       }
+    })
+
+    spotifyWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+      if (
+        !isQuitting &&
+        !isLoggingOut &&
+        spotifyWindow &&
+        !spotifyWindow.isDestroyed() &&
+        details.webContentsId === spotifyWindow.webContents.id
+      ) {
+        const loginClassification = classifySpotifyLoginResponse(details)
+        if (loginClassification !== null) {
+          const wasLoggedIn = applicationStore.getState().isLoggedIn
+          if (wasLoggedIn !== loginClassification) {
+            logger.info('spotify', 'Spotify login state changed', {
+              from: wasLoggedIn,
+              to: loginClassification
+            })
+          }
+          if (loginClassification === false && wasLoggedIn === true) {
+            resetPlaybackState()
+          } else if (wasLoggedIn !== loginClassification) {
+            applicationStore.setState({ isLoggedIn: loginClassification })
+          }
+        } else if (
+          details.resourceType === 'mainFrame' &&
+          details.statusCode >= 400 &&
+          isSpotifyPlayerOrigin(details.url)
+        ) {
+          spotifyWatchdog.onMainFrameHttpError(details.statusCode, details.url)
+        }
+      }
+      callback({ cancel: false, responseHeaders: details.responseHeaders })
     })
 
     const handleSystemSuspend = () => spotifyWatchdog.onSuspend()
@@ -855,6 +893,13 @@ if (!gotTheLock) {
     spotifyWatchdog.start()
 
     void safeLoadSpotifyLogin()
+
+    spotifyWindow.webContents.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
+      if (!spotifyWindow || spotifyWindow.isDestroyed()) {
+        return
+      }
+      spotifyWatchdog.onDidStartNavigation(isSpotifyPlayerOrigin(url), isMainFrame, isInPlace)
+    })
 
     spotifyWindow.webContents.on(
       'did-fail-load',
@@ -871,6 +916,20 @@ if (!gotTheLock) {
         isAllowedSpotifyNavigationUrl(spotifyWindow.webContents.getURL()),
         true
       )
+    })
+
+    spotifyWindow.on('unresponsive', () => {
+      if (isQuitting || isLoggingOut || !spotifyWindow || spotifyWindow.isDestroyed()) {
+        return
+      }
+      spotifyWatchdog.onUnresponsive()
+    })
+
+    spotifyWindow.on('responsive', () => {
+      if (isQuitting || !spotifyWindow || spotifyWindow.isDestroyed()) {
+        return
+      }
+      spotifyWatchdog.onResponsive()
     })
 
     spotifyWindow.webContents.on('render-process-gone', (_event, details) => {
@@ -1142,7 +1201,12 @@ if (!gotTheLock) {
       if (!isFromSpotifyWindow(event) || !payload || typeof payload !== 'object') {
         return
       }
-      const status = payload as { event?: unknown; openCount?: unknown }
+      const status = payload as {
+        event?: unknown
+        openCount?: unknown
+        code?: unknown
+        wasClean?: unknown
+      }
       const openCount =
         typeof status.openCount === 'number' &&
         Number.isFinite(status.openCount) &&
@@ -1154,8 +1218,41 @@ if (!gotTheLock) {
       } else if (status.event === 'activity') {
         spotifyWatchdog.onDealerActivity(openCount)
       } else if (status.event === 'close') {
-        spotifyWatchdog.onDealerClose(openCount)
+        const code =
+          typeof status.code === 'number' && Number.isFinite(status.code)
+            ? Math.floor(status.code)
+            : undefined
+        const wasClean = typeof status.wasClean === 'boolean' ? status.wasClean : undefined
+        spotifyWatchdog.onDealerClose(openCount, { code, wasClean })
       }
+    })
+
+    ipcMain.on('spotify-connect-state-error', (event, payload) => {
+      if (!isFromSpotifyWindow(event) || !payload || typeof payload !== 'object') {
+        return
+      }
+      const rec = payload as { status?: unknown; method?: unknown }
+      const status =
+        typeof rec.status === 'number' && Number.isFinite(rec.status) && rec.status >= 0
+          ? Math.floor(rec.status)
+          : 0
+      const method =
+        typeof rec.method === 'string' && rec.method.length <= 16 ? rec.method : undefined
+      spotifyWatchdog.onConnectStateError(status, method)
+    })
+
+    ipcMain.on('spotify-connect-state-unexpected', (event, payload) => {
+      if (!isFromSpotifyWindow(event) || !payload || typeof payload !== 'object') {
+        return
+      }
+      const rec = payload as { status?: unknown; method?: unknown }
+      const status =
+        typeof rec.status === 'number' && Number.isFinite(rec.status) && rec.status >= 0
+          ? Math.floor(rec.status)
+          : 200
+      const method =
+        typeof rec.method === 'string' && rec.method.length <= 16 ? rec.method : undefined
+      spotifyWatchdog.onConnectStateUnexpected(status, method)
     })
 
     ipcMain.on('spotify-network-online', (event) => {
@@ -1170,8 +1267,8 @@ if (!gotTheLock) {
         return
       }
       const resolvedSource = source === 'http' ? 'http' : 'ws'
-      spotifyWatchdog.onConnectStateReceived(resolvedSource)
       handleSpotifyPlayerState(player_state, cluster, resolvedSource)
+      spotifyWatchdog.onConnectStateReceived(resolvedSource)
     })
 
     ipcMain.on('spotify-cluster-data', (event, cluster, source) => {
@@ -1179,8 +1276,8 @@ if (!gotTheLock) {
         return
       }
       const resolvedSource = source === 'http' ? 'http' : 'ws'
-      spotifyWatchdog.onConnectStateReceived(resolvedSource)
       handleSpotifyClusterData(cluster, resolvedSource)
+      spotifyWatchdog.onConnectStateReceived(resolvedSource)
     })
 
     ipcMain.on('set-system-clock-offset', (event, drift) => {

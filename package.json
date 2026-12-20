@@ -32,7 +32,8 @@
     "release:minor": "pnpm run build:client && pnpm run test && pnpm run typecheck && release-it minor",
     "release:major": "pnpm run build:client && pnpm run test && pnpm run typecheck && release-it major",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "e2e:watchdog": "node scripts/e2e-watchdog.mjs"
   },
   "dependencies": {
     "@electron-toolkit/utils": "^4.0.0",

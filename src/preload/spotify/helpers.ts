@@ -141,6 +141,13 @@ export type DealerStatusEvent = 'open' | 'activity' | 'close'
 export type DealerStatusPayload = {
   event: DealerStatusEvent
   openCount: number
+  code?: number
+  wasClean?: boolean
+}
+
+export type ConnectStateErrorPayload = {
+  status: number
+  method?: string
 }
 
 export type PreloadIpcSender = {
@@ -177,6 +184,33 @@ export const extractRequestUrl = (input: RequestInfo | URL | undefined): string 
     return input.url
   }
   return undefined
+}
+
+export const extractRequestMethod = (
+  input: RequestInfo | URL | undefined,
+  init?: RequestInit
+): string => {
+  if (typeof init?.method === 'string' && init.method.trim()) {
+    return init.method.trim().toUpperCase()
+  }
+  if (
+    typeof Request !== 'undefined' &&
+    input instanceof Request &&
+    typeof input.method === 'string'
+  ) {
+    const trimmed = input.method.trim()
+    if (trimmed) {
+      return trimmed.toUpperCase()
+    }
+  }
+  return 'GET'
+}
+
+export const isAbortError = (error: unknown): boolean => {
+  if (!error || typeof error !== 'object') {
+    return false
+  }
+  return (error as { name?: unknown }).name === 'AbortError'
 }
 
 export const parseSpotifyHttpsUrl = (
@@ -224,37 +258,43 @@ export const handleSpotifyJsonByPath = (
   json: unknown,
   ipc: PreloadIpcSender,
   timing?: { startTimestamp: number; requestDuration: number }
-): void => {
+): boolean => {
   if (!isRecord(json)) {
-    return
+    return false
   }
 
   if (pathname.includes('/pathfinder/v2/query')) {
+    let emitted = false
     const data = json.data
     if (isRecord(data)) {
       if ('tracks' in data && Array.isArray(data.tracks)) {
         ipc.send('spotify-track-data-v2', data.tracks)
+        emitted = true
       }
       if ('episodes' in data && Array.isArray(data.episodes)) {
         ipc.send('spotify-episode-data-v2', data.episodes)
+        emitted = true
       }
       const trackUnion = data.trackUnion
       if (isRecord(trackUnion) && typeof trackUnion.uri === 'string' && 'canvas' in trackUnion) {
         if (isRecord(trackUnion.canvas)) {
           ipc.send('spotify-canvas-data', trackUnion)
+          emitted = true
         } else if (trackUnion.canvas === null) {
           ipc.send('spotify-canvas-data', { uri: trackUnion.uri, canvas: null })
+          emitted = true
         }
       }
     }
-    return
+    return emitted
   }
 
   if (pathname.includes('/v1/tracks')) {
     if (json.tracks) {
       ipc.send('spotify-track-data', json.tracks)
+      return true
     }
-    return
+    return false
   }
 
   if (pathname.includes('/connect-state/v1')) {
@@ -266,10 +306,12 @@ export const handleSpotifyJsonByPath = (
     const playerState = json.player_state ?? cluster?.player_state
     if (playerState) {
       ipc.send('spotify-player-state', playerState, cluster, 'http')
+      return true
     } else if (cluster) {
       ipc.send('spotify-cluster-data', cluster, 'http')
+      return true
     }
-    return
+    return false
   }
 
   if (pathname.includes('/melody/v1/time') && timing) {
@@ -287,9 +329,11 @@ export const handleSpotifyJsonByPath = (
       const timestampDrift = Math.round(expectedServerTimestamp - serverTimestamp)
       if (Number.isFinite(timestampDrift)) {
         ipc.send('set-system-clock-offset', timestampDrift)
+        return true
       }
     }
   }
+  return false
 }
 
 const dispatchDealerClusterPayload = (payload: unknown, ipc: PreloadIpcSender): void => {

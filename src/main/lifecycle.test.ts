@@ -38,6 +38,7 @@ class FakeWebContents extends EventEmitter {
   setUserAgent = vi.fn()
   getURL = vi.fn(() => this.url)
   reload = vi.fn()
+  reloadIgnoringCache = vi.fn()
   send = vi.fn()
   isDevToolsOpened = vi.fn(() => false)
   openDevTools = vi.fn()
@@ -427,6 +428,7 @@ describe('main lifecycle, security, and crash recovery integration', () => {
     vi.resetModules()
     vi.stubGlobal('__VERSION__', '1.0.0')
     vi.stubGlobal('__LOGIN_URL__', 'https://accounts.spotify.com/login')
+    vi.stubGlobal('__PLAYER_URL__', 'https://open.spotify.com/')
     vi.stubGlobal('__PLAYER_HOSTNAME__', 'open.spotify.com')
   })
 
@@ -950,5 +952,123 @@ describe('main lifecycle, security, and crash recovery integration', () => {
     // At 5000ms, crash recovery runs once
     await vi.advanceTimersByTimeAsync(1_500)
     expect(spotifyWin.loadURL).toHaveBeenCalledTimes(1)
+  })
+
+  it('escalates sustained /connect-state/v1 401 via login, uses reloadIgnoringCache on error recovery, resets drifted player sub-paths, and recovers unresponsive renderers', async () => {
+    const { applicationStore, spotifyWin } = await bootMain()
+    applicationStore.setState({ isLoggedIn: true })
+    spotifyWin.webContents.url = 'https://open.spotify.com/'
+    spotifyWin.loadURL.mockClear()
+    spotifyWin.webContents.reload.mockClear()
+    spotifyWin.webContents.reloadIgnoringCache.mockClear()
+
+    // Establish healthy baseline
+    ipcMainEmitter.emit('spotify-dealer-status', makeSpotifyIpcEvent(spotifyWin), {
+      event: 'open',
+      openCount: 1
+    })
+    ipcMainEmitter.emit(
+      'spotify-player-state',
+      makeSpotifyIpcEvent(spotifyWin),
+      { is_playing: false, timestamp: '1000' },
+      undefined,
+      'http'
+    )
+
+    // 1. Error-driven recovery on root open.spotify.com uses reloadIgnoringCache()
+    ipcMainEmitter.emit('spotify-connect-state-error', makeSpotifyIpcEvent(spotifyWin), {
+      status: 503,
+      method: 'PUT'
+    })
+    await vi.advanceTimersByTimeAsync(35_000)
+    expect(spotifyWin.webContents.reloadIgnoringCache).toHaveBeenCalledTimes(1)
+    expect(spotifyWin.loadURL).not.toHaveBeenCalled()
+
+    // Simulate clean reload completing
+    spotifyWin.webContents.emit(
+      'did-start-navigation',
+      {},
+      'https://open.spotify.com/',
+      false,
+      true
+    )
+    ipcMainEmitter.emit('spotify-dealer-status', makeSpotifyIpcEvent(spotifyWin), {
+      event: 'open',
+      openCount: 1
+    })
+    ipcMainEmitter.emit(
+      'spotify-player-state',
+      makeSpotifyIpcEvent(spotifyWin),
+      { is_playing: false, timestamp: '2000' },
+      undefined,
+      'http'
+    )
+
+    // 2. Sustained HTTP 401 escalates directly to safeLoadSpotifyLogin()
+    ipcMainEmitter.emit('spotify-connect-state-error', makeSpotifyIpcEvent(spotifyWin), {
+      status: 401,
+      method: 'PUT'
+    })
+    await vi.advanceTimersByTimeAsync(35_000)
+    expect(spotifyWin.loadURL).toHaveBeenCalledWith('https://accounts.spotify.com/login')
+
+    // 3. Reload recovery from a drifted sub-path resets cleanly to __PLAYER_URL__
+    spotifyWin.loadURL.mockClear()
+    spotifyWin.webContents.url = 'https://open.spotify.com/error-route'
+    spotifyWin.webContents.emit(
+      'did-start-navigation',
+      {},
+      'https://open.spotify.com/error-route',
+      false,
+      true
+    )
+    ipcMainEmitter.emit('spotify-dealer-status', makeSpotifyIpcEvent(spotifyWin), {
+      event: 'open',
+      openCount: 1
+    })
+    ipcMainEmitter.emit(
+      'spotify-player-state',
+      makeSpotifyIpcEvent(spotifyWin),
+      { is_playing: false, timestamp: '3000' },
+      undefined,
+      'http'
+    )
+    ipcMainEmitter.emit('spotify-connect-state-error', makeSpotifyIpcEvent(spotifyWin), {
+      status: 503,
+      method: 'PUT'
+    })
+    await vi.advanceTimersByTimeAsync(35_000)
+    expect(spotifyWin.loadURL).toHaveBeenCalledWith('https://open.spotify.com/')
+
+    // 4. Unresponsive renderer escalates to login after 20s unless responsive returns first
+    spotifyWin.loadURL.mockClear()
+    spotifyWin.webContents.url = 'https://open.spotify.com/'
+    spotifyWin.webContents.emit(
+      'did-start-navigation',
+      {},
+      'https://open.spotify.com/',
+      false,
+      true
+    )
+    ipcMainEmitter.emit('spotify-dealer-status', makeSpotifyIpcEvent(spotifyWin), {
+      event: 'open',
+      openCount: 1
+    })
+    ipcMainEmitter.emit(
+      'spotify-player-state',
+      makeSpotifyIpcEvent(spotifyWin),
+      { is_playing: false, timestamp: '4000' },
+      undefined,
+      'http'
+    )
+    spotifyWin.emit('unresponsive')
+    await vi.advanceTimersByTimeAsync(10_000)
+    spotifyWin.emit('responsive')
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(spotifyWin.loadURL).not.toHaveBeenCalled()
+
+    spotifyWin.emit('unresponsive')
+    await vi.advanceTimersByTimeAsync(25_000)
+    expect(spotifyWin.loadURL).toHaveBeenCalledWith('https://accounts.spotify.com/login')
   })
 })

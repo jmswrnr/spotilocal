@@ -2027,6 +2027,10 @@ const startHeartbeatInterval = () => {
     let terminatedAny = false
     for (const client of wss.clients) {
       if (aliveSockets.get(client) === false) {
+        logger.warn(
+          'web-widget',
+          'Terminating unresponsive WebSocket client (missed heartbeat pong)'
+        )
         initializedClients.delete(client)
         clientSubscriptions.delete(client)
         client.terminate()

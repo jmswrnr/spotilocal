@@ -7,10 +7,13 @@ export type SpotifyRecoveryReason =
   | 'idle-return'
   | 'dealer-disconnected'
   | 'dealer-silent'
+  | 'connect-state-error'
+  | 'connect-bootstrap-timeout'
   | 'playing-overrun'
   | 'paused-idle-refresh'
   | 'load-failed'
   | 'pending-online'
+  | 'renderer-unresponsive'
 
 export interface SpotifyPlaybackSnapshot {
   isLoggedIn: boolean | null
@@ -37,20 +40,20 @@ export interface SpotifyConnectionWatchdogDeps {
 }
 
 export const WATCHDOG_TICK_MS = 15_000
-export const TIMER_STALL_THRESHOLD_MS = 60_000
-export const POST_WAKE_DELAY_MS = 3_000
-export const POST_UNLOCK_DELAY_MS = 2_000
-export const LOCK_RELOAD_THRESHOLD_MS = 60_000
-export const LONG_IDLE_THRESHOLD_SEC = 10 * 60
-export const IDLE_RETURN_STATE_STALE_MS = 2 * 60_000
-export const DEALER_DISCONNECT_GRACE_MS = 30_000
-export const DEALER_SILENT_TIMEOUT_MS = 120_000
+export const POST_EVENT_SETTLE_MS = 2_500
+export const CONNECT_ERROR_GRACE_MS = 8_000
+export const CONNECTION_GRACE_MS = 20_000
 export const STALE_PLAYING_OVERRUN_MS = 30_000
-export const PAUSED_SILENCE_REFRESH_MS = 60 * 60_000
-export const MIN_RECOVERY_DEBOUNCE_MS = 10_000
 export const RECENT_RECOVERY_DEDUPE_MS = 30_000
-export const RECOVERY_BACKOFF_MS = [10_000, 60_000, 180_000, 300_000, 900_000] as const
+export const TIMER_STALL_THRESHOLD_MS = 60_000
+export const LOCK_RELOAD_THRESHOLD_MS = 60_000
+export const DEALER_SILENT_TIMEOUT_MS = 120_000
+export const IDLE_RETURN_STATE_STALE_MS = 120_000
+export const LONG_IDLE_THRESHOLD_SEC = 10 * 60
+export const PAUSED_SILENCE_REFRESH_MS = 60 * 60_000
+export const RECOVERY_BACKOFF_MS = [10_000, 30_000, 90_000, 300_000, 900_000] as const
 
+const DIAGNOSTIC_LOG_THROTTLE_MS = 15_000
 const CHROMIUM_ERR_ABORTED = -3
 
 export class SpotifyConnectionWatchdog {
@@ -62,6 +65,8 @@ export class SpotifyConnectionWatchdog {
   private lastTickAt: number
   private lastTickMonoAt: number
   private intervalHandle: ReturnType<typeof setInterval> | null = null
+  private healthCheckTimer: ReturnType<typeof setTimeout> | null = null
+  private healthCheckDueAt: number | null = null
   private delayedTimer: ReturnType<typeof setTimeout> | null = null
   private delayedReason: SpotifyRecoveryReason | null = null
   private delayedScheduledAt: number | null = null
@@ -79,12 +84,19 @@ export class SpotifyConnectionWatchdog {
   private dealerDisconnectedSince: number | null = null
   private lastDealerActivityAt: number | null = null
   private lastConnectStateAt: number | null = null
+  private awaitingConnectStateSince: number | null = null
+  private awaitingRecoveryVerify = false
+  private connectStateErrorSince: number | null = null
+  private lastConnectStateErrorStatus: number | null = null
+  private lastConnectStateErrorLogAt: number | null = null
+  private lastConnectStateUnexpectedLogAt: number | null = null
 
   private hasMainFrameLoadFailed = false
   private pendingRecoveryReason: SpotifyRecoveryReason | null = null
   private loggedOfflineDeferral = false
   private lastRecoveryAt: number | null = null
   private consecutiveRecoveries = 0
+  private pendingOverrunAnchorAt: number | null = null
   private overrunRecoveredAnchorAt: number | null = null
 
   constructor(deps: SpotifyConnectionWatchdogDeps) {
@@ -137,11 +149,13 @@ export class SpotifyConnectionWatchdog {
       clearInterval(this.intervalHandle)
       this.intervalHandle = null
     }
+    this.clearHealthCheckTimer()
     this.clearDelayedTimer()
   }
 
   onSuspend(): void {
     this.isSuspended = true
+    this.clearHealthCheckTimer()
     this.clearDelayedTimer()
     const wallNow = this.now()
     const monoNow = this.monotonicNow()
@@ -165,8 +179,9 @@ export class SpotifyConnectionWatchdog {
     this.lockedAt = null
     this.wasLongIdle = false
     this.consecutiveRecoveries = 0
+    this.pendingOverrunAnchorAt = null
     this.overrunRecoveredAnchorAt = null
-    this.scheduleDelayedRecovery(POST_WAKE_DELAY_MS, 'system-resume')
+    this.scheduleDelayedRecovery(POST_EVENT_SETTLE_MS, 'system-resume')
   }
 
   onLockScreen(): void {
@@ -204,8 +219,9 @@ export class SpotifyConnectionWatchdog {
 
     if (lockDurationMs === null || lockDurationMs >= LOCK_RELOAD_THRESHOLD_MS) {
       this.consecutiveRecoveries = 0
+      this.pendingOverrunAnchorAt = null
       this.overrunRecoveredAnchorAt = null
-      this.scheduleDelayedRecovery(POST_UNLOCK_DELAY_MS, 'screen-unlock')
+      this.scheduleDelayedRecovery(POST_EVENT_SETTLE_MS, 'screen-unlock')
       return
     }
 
@@ -216,7 +232,7 @@ export class SpotifyConnectionWatchdog {
       this.delayedReason = null
       this.delayedScheduledAt = null
       this.evaluateHealth()
-    }, POST_UNLOCK_DELAY_MS)
+    }, POST_EVENT_SETTLE_MS)
     this.delayedTimer.unref?.()
   }
 
@@ -227,7 +243,7 @@ export class SpotifyConnectionWatchdog {
         (this.hasMainFrameLoadFailed ? 'load-failed' : 'pending-online')
       this.consecutiveRecoveries = 0
       this.loggedOfflineDeferral = false
-      this.scheduleDelayedRecovery(POST_UNLOCK_DELAY_MS, reason)
+      this.scheduleDelayedRecovery(POST_EVENT_SETTLE_MS, reason)
     }
   }
 
@@ -243,30 +259,88 @@ export class SpotifyConnectionWatchdog {
     )
   }
 
+  onMainFrameHttpError(statusCode: number, url?: string): void {
+    if (!Number.isFinite(statusCode) || statusCode < 400) {
+      return
+    }
+    this.deps.log?.warn(`Spotify main frame returned HTTP ${statusCode}${url ? `: ${url}` : ''}`)
+    if (statusCode >= 500 || statusCode === 429) {
+      this.hasMainFrameLoadFailed = true
+      this.dealerOpenCount = 0
+      this.pendingRecoveryReason = 'load-failed'
+    }
+  }
+
+  onDidStartNavigation(isSpotifyPlayerPage: boolean, isMainFrame = true, isInPlace = false): void {
+    if (!isMainFrame || isInPlace) {
+      return
+    }
+    const now = this.effectiveNow()
+    this.dealerOpenCount = 0
+    this.dealerDisconnectedSince = null
+    this.connectStateErrorSince = null
+    this.lastConnectStateErrorStatus = null
+    if (isSpotifyPlayerPage) {
+      this.dealerWindowStartAt = now
+      if (this.awaitingConnectStateSince === null) {
+        this.awaitingConnectStateSince = now
+      }
+    }
+    this.syncNextHealthCheck()
+  }
+
   onDidFinishLoad(isSpotifyPage: boolean, isMainFrame = true): void {
     if (!isMainFrame) {
       return
     }
-    this.dealerOpenCount = 0
-    this.dealerDisconnectedSince = null
     if (isSpotifyPage) {
+      const now = this.effectiveNow()
       this.hasMainFrameLoadFailed = false
-      this.dealerWindowStartAt = this.effectiveNow()
+      // Preserve live dealerOpenCount / dealerDisconnectedSince if Spotify's SPA already opened
+      // or failed a Dealer WebSocket before window.onload completed.
+      if (this.dealerOpenCount === 0 && this.dealerDisconnectedSince === null) {
+        this.dealerWindowStartAt = now
+      }
+      if (this.awaitingConnectStateSince === null && this.lastConnectStateAt === null) {
+        this.awaitingConnectStateSince = now
+      }
+      this.syncNextHealthCheck()
     }
   }
 
   onRenderProcessGone(): void {
+    this.clearHealthCheckTimer()
     this.clearDelayedTimer()
     this.dealerOpenCount = 0
     this.dealerWindowStartAt = this.effectiveNow()
     this.dealerDisconnectedSince = null
     this.lastDealerActivityAt = null
+    this.awaitingConnectStateSince = null
+    this.awaitingRecoveryVerify = false
+    this.connectStateErrorSince = null
+    this.lastConnectStateErrorStatus = null
+    this.pendingOverrunAnchorAt = null
     this.hasMainFrameLoadFailed = false
     this.pendingRecoveryReason = null
     this.loggedOfflineDeferral = false
   }
 
+  onUnresponsive(): void {
+    this.deps.log?.warn('Spotify renderer became unresponsive')
+    if (this.delayedTimer === null) {
+      this.scheduleDelayedRecovery(CONNECTION_GRACE_MS, 'renderer-unresponsive')
+    }
+  }
+
+  onResponsive(): void {
+    this.deps.log?.info('Spotify renderer became responsive again')
+    if (this.delayedReason === 'renderer-unresponsive') {
+      this.clearDelayedTimer()
+    }
+  }
+
   onLogoutStart(): void {
+    this.clearHealthCheckTimer()
     this.clearDelayedTimer()
     this.resetSessionTracking()
   }
@@ -276,10 +350,16 @@ export class SpotifyConnectionWatchdog {
   }
 
   onDealerOpen(openCount: number): void {
+    const prevOpenCount = this.dealerOpenCount
     const now = this.effectiveNow()
     this.dealerOpenCount = Math.max(1, Math.floor(openCount) || 1)
     this.dealerDisconnectedSince = null
     this.lastDealerActivityAt = now
+    if (prevOpenCount === 0 && this.awaitingConnectStateSince === null) {
+      // Fresh Dealer WS connection (initial boot, reload, or in-page reconnect after a brief drop)
+      // must re-register /connect-state/v1; track bootstrap completion so Dealer pongs cannot hide a dead Connect binding.
+      this.awaitingConnectStateSince = now
+    }
     if (
       this.pendingRecoveryReason === 'dealer-disconnected' ||
       this.pendingRecoveryReason === 'dealer-silent'
@@ -287,6 +367,7 @@ export class SpotifyConnectionWatchdog {
       this.pendingRecoveryReason = null
       this.loggedOfflineDeferral = false
     }
+    this.syncNextHealthCheck()
   }
 
   private clearSuspendOnLiveTraffic(): void {
@@ -312,7 +393,9 @@ export class SpotifyConnectionWatchdog {
     this.dealerOpenCount = normalized > 0 ? normalized : Math.max(1, this.dealerOpenCount)
     this.dealerDisconnectedSince = null
     this.lastDealerActivityAt = now
-    this.consecutiveRecoveries = 0
+    if (this.awaitingConnectStateSince === null && this.connectStateErrorSince === null) {
+      this.consecutiveRecoveries = 0
+    }
     this.loggedOfflineDeferral = false
     if (
       this.pendingRecoveryReason === 'dealer-disconnected' ||
@@ -322,21 +405,91 @@ export class SpotifyConnectionWatchdog {
     }
   }
 
-  onDealerClose(openCount: number): void {
+  onDealerClose(openCount: number, details?: { code?: number; wasClean?: boolean }): void {
+    const prevOpenCount = this.dealerOpenCount
     const now = this.effectiveNow()
     const normalized = Number.isFinite(openCount) ? Math.max(0, Math.floor(openCount)) : 0
     this.dealerOpenCount = normalized
     if (this.dealerOpenCount === 0 && this.dealerDisconnectedSince === null) {
       this.dealerDisconnectedSince = now
+      this.syncNextHealthCheck()
+      if (prevOpenCount > 0 || details?.code !== undefined) {
+        const detailSummary =
+          details && (details.code !== undefined || details.wasClean !== undefined)
+            ? {
+                ...(details.code !== undefined ? { code: details.code } : {}),
+                ...(details.wasClean !== undefined ? { wasClean: details.wasClean } : {})
+              }
+            : undefined
+        this.deps.log?.info('Spotify Dealer WebSocket closed', detailSummary)
+      }
+    }
+  }
+
+  onConnectStateError(status: number, method?: string): void {
+    this.clearSuspendOnLiveTraffic()
+    const now = this.effectiveNow()
+    const normalizedStatus = Number.isFinite(status) && status >= 0 ? Math.floor(status) : 0
+    if (this.connectStateErrorSince === null) {
+      this.connectStateErrorSince = now
+      this.syncNextHealthCheck()
+    }
+    if (
+      normalizedStatus === 401 ||
+      normalizedStatus === 403 ||
+      (this.lastConnectStateErrorStatus !== 401 && this.lastConnectStateErrorStatus !== 403)
+    ) {
+      this.lastConnectStateErrorStatus = normalizedStatus
+    }
+    if (
+      this.lastConnectStateErrorLogAt === null ||
+      now - this.lastConnectStateErrorLogAt >= DIAGNOSTIC_LOG_THROTTLE_MS
+    ) {
+      this.lastConnectStateErrorLogAt = now
+      const label = normalizedStatus > 0 ? `HTTP ${normalizedStatus}` : 'network error'
+      this.deps.log?.warn(
+        `Spotify /connect-state/v1 request failed (${label}${method ? `, ${method}` : ''})`
+      )
+    }
+  }
+
+  onConnectStateUnexpected(status: number, method?: string): void {
+    const now = this.effectiveNow()
+    if (
+      this.lastConnectStateUnexpectedLogAt === null ||
+      now - this.lastConnectStateUnexpectedLogAt >= DIAGNOSTIC_LOG_THROTTLE_MS
+    ) {
+      this.lastConnectStateUnexpectedLogAt = now
+      this.deps.log?.warn(
+        `Spotify /connect-state/v1 returned unexpected body (HTTP ${status}${method ? `, ${method}` : ''})`
+      )
     }
   }
 
   onConnectStateReceived(source: 'ws' | 'http'): void {
     this.clearSuspendOnLiveTraffic()
     const now = this.effectiveNow()
+    const wasVerifyingRecovery = this.awaitingRecoveryVerify
     this.lastConnectStateAt = now
+    this.awaitingConnectStateSince = null
+    this.awaitingRecoveryVerify = false
+    this.connectStateErrorSince = null
+    this.lastConnectStateErrorStatus = null
     this.hasMainFrameLoadFailed = false
     this.loggedOfflineDeferral = false
+    if (
+      this.pendingRecoveryReason === 'connect-state-error' ||
+      this.pendingRecoveryReason === 'connect-bootstrap-timeout'
+    ) {
+      this.pendingRecoveryReason = null
+    }
+    if (this.pendingOverrunAnchorAt !== null) {
+      const currentAnchor = this.deps.getPlaybackSnapshot().lastUpdatedAt
+      if (currentAnchor === this.pendingOverrunAnchorAt) {
+        this.overrunRecoveredAnchorAt = this.pendingOverrunAnchorAt
+      }
+      this.pendingOverrunAnchorAt = null
+    }
     if (source === 'ws') {
       this.consecutiveRecoveries = 0
       this.lastDealerActivityAt = now
@@ -348,6 +501,10 @@ export class SpotifyConnectionWatchdog {
     ) {
       this.consecutiveRecoveries = 0
     }
+    if (wasVerifyingRecovery) {
+      this.deps.log?.info(`Spotify recovery verified (connect-state received via ${source})`)
+    }
+    this.syncNextHealthCheck()
 
     // If Spotify already completed a fresh sync after a wake/unlock event before our grace timer
     // fired, skip the redundant reload.
@@ -359,7 +516,11 @@ export class SpotifyConnectionWatchdog {
           this.delayedReason === 'screen-unlock')
       const canCancelUnlockWs = source === 'ws' && this.delayedReason === 'screen-unlock'
       if (canCancelWake || canCancelUnlockWs) {
+        const skippedReason = this.delayedReason
         this.clearDelayedTimer()
+        this.deps.log?.info(
+          `Skipped scheduled ${skippedReason} reload (fresh connect-state via ${source})`
+        )
       }
     }
   }
@@ -387,8 +548,9 @@ export class SpotifyConnectionWatchdog {
         this.suspendedMonoAt = null
         this.wasLongIdle = false
         this.consecutiveRecoveries = 0
+        this.pendingOverrunAnchorAt = null
         this.overrunRecoveredAnchorAt = null
-        this.scheduleDelayedRecovery(POST_WAKE_DELAY_MS, 'timer-stall')
+        this.scheduleDelayedRecovery(POST_EVENT_SETTLE_MS, 'timer-stall')
       }
       return
     }
@@ -397,8 +559,9 @@ export class SpotifyConnectionWatchdog {
       this.absorbUncountedSleep(prevTickWall, prevTickMono, wallNow, monoNow)
       this.wasLongIdle = false
       this.consecutiveRecoveries = 0
+      this.pendingOverrunAnchorAt = null
       this.overrunRecoveredAnchorAt = null
-      this.scheduleDelayedRecovery(POST_WAKE_DELAY_MS, 'timer-stall')
+      this.scheduleDelayedRecovery(POST_EVENT_SETTLE_MS, 'timer-stall')
       return
     }
 
@@ -423,12 +586,91 @@ export class SpotifyConnectionWatchdog {
     this.dealerDisconnectedSince = null
     this.lastDealerActivityAt = null
     this.lastConnectStateAt = null
+    this.awaitingConnectStateSince = null
+    this.awaitingRecoveryVerify = false
+    this.connectStateErrorSince = null
+    this.lastConnectStateErrorStatus = null
+    this.lastConnectStateErrorLogAt = null
+    this.lastConnectStateUnexpectedLogAt = null
     this.hasMainFrameLoadFailed = false
     this.pendingRecoveryReason = null
     this.loggedOfflineDeferral = false
     this.lastRecoveryAt = null
     this.consecutiveRecoveries = 0
+    this.pendingOverrunAnchorAt = null
     this.overrunRecoveredAnchorAt = null
+  }
+
+  private clearHealthCheckTimer(): void {
+    if (this.healthCheckTimer !== null) {
+      clearTimeout(this.healthCheckTimer)
+      this.healthCheckTimer = null
+    }
+    this.healthCheckDueAt = null
+  }
+
+  private syncNextHealthCheck(): void {
+    if (
+      this.intervalHandle === null ||
+      this.isSuspended ||
+      this.delayedTimer !== null ||
+      this.deps.isBusy()
+    ) {
+      this.clearHealthCheckTimer()
+      return
+    }
+    const snapshot = this.deps.getPlaybackSnapshot()
+    if (snapshot.isLoggedIn !== true || !this.deps.isOnline()) {
+      this.clearHealthCheckTimer()
+      return
+    }
+    const now = this.effectiveNow()
+    let earliestDueAt: number | null = null
+    const consider = (dueAt: number) => {
+      if (earliestDueAt === null || dueAt < earliestDueAt) {
+        earliestDueAt = dueAt
+      }
+    }
+
+    if (this.dealerDisconnectedSince !== null && this.dealerOpenCount === 0) {
+      consider(this.dealerDisconnectedSince + CONNECTION_GRACE_MS)
+    }
+    if (this.connectStateErrorSince !== null) {
+      consider(this.connectStateErrorSince + CONNECT_ERROR_GRACE_MS)
+    }
+    if (this.awaitingConnectStateSince !== null) {
+      consider(this.awaitingConnectStateSince + CONNECTION_GRACE_MS)
+    }
+
+    if (earliestDueAt === null) {
+      this.clearHealthCheckTimer()
+      return
+    }
+
+    if (this.lastRecoveryAt !== null) {
+      const backoffIndex = Math.min(this.consecutiveRecoveries, RECOVERY_BACKOFF_MS.length - 1)
+      const backoffReadyAt = this.lastRecoveryAt + RECOVERY_BACKOFF_MS[backoffIndex]
+      if (backoffReadyAt > earliestDueAt) {
+        earliestDueAt = backoffReadyAt
+      }
+    }
+
+    const delayMs = Math.ceil(earliestDueAt - now)
+    if (delayMs <= 0) {
+      this.clearHealthCheckTimer()
+      return
+    }
+    if (this.healthCheckDueAt !== null && Math.abs(this.healthCheckDueAt - earliestDueAt) < 1) {
+      return
+    }
+    this.clearHealthCheckTimer()
+    this.healthCheckDueAt = earliestDueAt
+    this.healthCheckTimer = setTimeout(() => {
+      this.healthCheckTimer = null
+      this.healthCheckDueAt = null
+      this.evaluateHealth()
+    }, delayMs)
+    this.healthCheckTimer.unref?.()
   }
 
   private clearDelayedTimer(): void {
@@ -477,6 +719,7 @@ export class SpotifyConnectionWatchdog {
         t - this.lastConnectStateAt >= IDLE_RETURN_STATE_STALE_MS
       if (snapshot.isLoggedIn === true && !recentlyRecovered && !this.delayedTimer && stateQuiet) {
         this.consecutiveRecoveries = 0
+        this.pendingOverrunAnchorAt = null
         this.overrunRecoveredAnchorAt = null
         this.tryRecover('idle-return')
       }
@@ -520,7 +763,7 @@ export class SpotifyConnectionWatchdog {
     if (
       this.dealerDisconnectedSince !== null &&
       this.dealerOpenCount === 0 &&
-      now - this.dealerDisconnectedSince >= DEALER_DISCONNECT_GRACE_MS
+      now - this.dealerDisconnectedSince >= CONNECTION_GRACE_MS
     ) {
       this.tryRecover('dealer-disconnected')
       return
@@ -533,6 +776,31 @@ export class SpotifyConnectionWatchdog {
         : this.dealerWindowStartAt
     if (now - dealerRef >= DEALER_SILENT_TIMEOUT_MS) {
       this.tryRecover('dealer-silent')
+      return
+    }
+
+    // 2b. Sustained /connect-state/v1 HTTP or network failure (e.g. 401/403/5xx while Dealer pongs).
+    if (
+      this.connectStateErrorSince !== null &&
+      now - this.connectStateErrorSince >= CONNECT_ERROR_GRACE_MS
+    ) {
+      const forceLogin =
+        this.lastConnectStateErrorStatus === 401 || this.lastConnectStateErrorStatus === 403
+      this.tryRecover('connect-state-error', { forceLogin })
+      return
+    }
+
+    // 2c. Reloaded or freshly connected player never delivered an initial connect-state snapshot
+    //     (zombie Connect registration while Dealer WS stays open and ponging, or failed Dealer handshakes).
+    if (
+      this.awaitingConnectStateSince !== null &&
+      now - this.awaitingConnectStateSince >= CONNECTION_GRACE_MS
+    ) {
+      const reason =
+        this.dealerOpenCount === 0 && this.dealerDisconnectedSince !== null
+          ? 'dealer-disconnected'
+          : 'connect-bootstrap-timeout'
+      this.tryRecover(reason)
       return
     }
 
@@ -553,7 +821,7 @@ export class SpotifyConnectionWatchdog {
         sinceLastConnect >= STALE_PLAYING_OVERRUN_MS
       ) {
         if (this.tryRecover('playing-overrun')) {
-          this.overrunRecoveredAnchorAt = snapshot.lastUpdatedAt
+          this.pendingOverrunAnchorAt = snapshot.lastUpdatedAt
         }
         return
       }
@@ -568,7 +836,7 @@ export class SpotifyConnectionWatchdog {
     }
   }
 
-  private tryRecover(reason: SpotifyRecoveryReason): boolean {
+  private tryRecover(reason: SpotifyRecoveryReason, options?: { forceLogin?: boolean }): boolean {
     if (this.isSuspended || this.deps.isBusy()) {
       return false
     }
@@ -595,29 +863,50 @@ export class SpotifyConnectionWatchdog {
 
     const now = this.effectiveNow()
     const backoffIndex = Math.min(this.consecutiveRecoveries, RECOVERY_BACKOFF_MS.length - 1)
-    const minWaitMs = Math.max(MIN_RECOVERY_DEBOUNCE_MS, RECOVERY_BACKOFF_MS[backoffIndex])
-    if (this.lastRecoveryAt !== null && now - this.lastRecoveryAt < minWaitMs) {
+    if (
+      this.lastRecoveryAt !== null &&
+      now - this.lastRecoveryAt < RECOVERY_BACKOFF_MS[backoffIndex]
+    ) {
+      this.syncNextHealthCheck()
       return false
     }
 
+    const forceLogin = Boolean(options?.forceLogin) || reason === 'renderer-unresponsive'
     const mode: SpotifyRecoveryMode =
+      forceLogin ||
       !this.deps.isSpotifyPlayerPage() ||
       this.hasMainFrameLoadFailed ||
       this.consecutiveRecoveries >= 1
         ? 'login'
         : 'reload'
 
+    const prevDealerOpenCount = this.dealerOpenCount
+    const prevConnectErrorStatus = this.lastConnectStateErrorStatus
+
+    this.clearHealthCheckTimer()
     this.pendingRecoveryReason = null
     this.loggedOfflineDeferral = false
     this.hasMainFrameLoadFailed = false
     this.lastRecoveryAt = now
     this.dealerWindowStartAt = now
+    this.awaitingConnectStateSince = now
+    this.awaitingRecoveryVerify = true
+    this.connectStateErrorSince = null
+    this.lastConnectStateErrorStatus = null
     this.consecutiveRecoveries += 1
     this.dealerOpenCount = 0
     this.dealerDisconnectedSince = null
     this.lastDealerActivityAt = null
+    this.syncNextHealthCheck()
 
-    this.deps.log?.info(`Recovering Spotify player via ${mode} (reason: ${reason})`)
+    const detail =
+      reason === 'connect-state-error' || reason === 'connect-bootstrap-timeout'
+        ? {
+            dealerOpenCount: prevDealerOpenCount,
+            ...(prevConnectErrorStatus !== null ? { lastStatus: prevConnectErrorStatus } : {})
+          }
+        : undefined
+    this.deps.log?.info(`Recovering Spotify player via ${mode} (reason: ${reason})`, detail)
     void Promise.resolve(this.deps.recover(mode, reason)).catch((error) => {
       this.deps.log?.warn(`Spotify recovery (${mode}/${reason}) failed`, error)
     })

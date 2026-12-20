@@ -794,4 +794,117 @@ describe('spotify preload window.fetch and window.WebSocket runtime hooks', () =
       parseSpy.mockRestore()
     }
   })
+
+  it('reports /connect-state/v1 HTTP/network errors and unexpected 200 bodies (ignoring DELETE and AbortError) and forwards Dealer close metadata', async () => {
+    const abortErr = Object.assign(new Error('Aborted'), { name: 'AbortError' })
+    const netErr = new TypeError('Failed to fetch')
+
+    const nativeLikeFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = extractRequestUrl(input) ?? ''
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.includes('/connect-state/v1/devices/abort')) {
+        throw abortErr
+      }
+      if (url.includes('/connect-state/v1/devices/netfail')) {
+        throw netErr
+      }
+      if (url.includes('/connect-state/v1/devices/del503') && method === 'DELETE') {
+        return new Response('', { status: 503 })
+      }
+      if (url.includes('/connect-state/v1/devices/auth401')) {
+        return new Response('', { status: 401 })
+      }
+      if (url.includes('/connect-state/v1/cluster/empty200')) {
+        return new Response('{}', {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+      if (url.includes('/connect-state/v1/cluster/nocontent')) {
+        return new Response(null, { status: 204 })
+      }
+      return new Response('{}', { status: 200 })
+    })
+    Object.defineProperty(nativeLikeFetch, 'toString', {
+      value: () => 'function fetch() { [native code] }'
+    })
+
+    class FakeWebSocket extends EventTarget {
+      url: string
+      constructor(url: string | URL) {
+        super()
+        this.url = String(url)
+      }
+    }
+    Object.defineProperty(FakeWebSocket, 'toString', {
+      value: () => 'function WebSocket() { [native code] }'
+    })
+
+    const mockWindow = {
+      location: { href: 'https://open.spotify.com/' },
+      fetch: nativeLikeFetch as unknown as typeof fetch,
+      WebSocket: FakeWebSocket as unknown as typeof WebSocket,
+      addEventListener: vi.fn()
+    }
+    ;(globalThis as Record<string, unknown>).window = mockWindow
+    ;(globalThis as Record<string, unknown>).WebSocket = FakeWebSocket
+
+    await import('./index')
+
+    // 1. DELETE 503 and AbortError must NOT emit spotify-connect-state-error
+    await mockWindow.fetch('https://gew1-spclient.spotify.com/connect-state/v1/devices/del503', {
+      method: 'DELETE'
+    })
+    await expect(
+      mockWindow.fetch('https://gew1-spclient.spotify.com/connect-state/v1/devices/abort', {
+        method: 'PUT'
+      })
+    ).rejects.toThrow('Aborted')
+    expect(mockIpcSend).not.toHaveBeenCalled()
+
+    // 2. Network rejection emits { status: 0, method: 'PUT' } and still rethrows
+    await expect(
+      mockWindow.fetch('https://gew1-spclient.spotify.com/connect-state/v1/devices/netfail', {
+        method: 'PUT'
+      })
+    ).rejects.toThrow('Failed to fetch')
+    expect(mockIpcSend).toHaveBeenCalledWith('spotify-connect-state-error', {
+      status: 0,
+      method: 'PUT'
+    })
+
+    // 3. HTTP 401 emits { status: 401, method: 'PUT' }
+    mockIpcSend.mockClear()
+    await mockWindow.fetch('https://gew1-spclient.spotify.com/connect-state/v1/devices/auth401', {
+      method: 'PUT'
+    })
+    expect(mockIpcSend).toHaveBeenCalledWith('spotify-connect-state-error', {
+      status: 401,
+      method: 'PUT'
+    })
+
+    // 4. Empty 200 {} emits spotify-connect-state-unexpected; 204 does not
+    mockIpcSend.mockClear()
+    await mockWindow.fetch('https://gew1-spclient.spotify.com/connect-state/v1/cluster/nocontent')
+    await mockWindow.fetch('https://gew1-spclient.spotify.com/connect-state/v1/cluster/empty200')
+    await vi.waitFor(() => {
+      expect(mockIpcSend).toHaveBeenCalledWith('spotify-connect-state-unexpected', {
+        status: 200,
+        method: 'GET'
+      })
+    })
+    expect(mockIpcSend).toHaveBeenCalledTimes(1)
+
+    // 5. Dealer WS close event forwards code & wasClean metadata
+    mockIpcSend.mockClear()
+    const dealerWs = new mockWindow.WebSocket('wss://gew1-dealer.spotify.com/?access_token=abc')
+    dealerWs.dispatchEvent(new Event('open'))
+    dealerWs.dispatchEvent(Object.assign(new Event('close'), { code: 1006, wasClean: false }))
+    expect(mockIpcSend).toHaveBeenCalledWith('spotify-dealer-status', {
+      event: 'close',
+      openCount: 0,
+      code: 1006,
+      wasClean: false
+    })
+  })
 })
