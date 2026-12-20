@@ -746,4 +746,49 @@ describe('SpotifyConnectionWatchdog', () => {
 
     watchdog.stop()
   })
+
+  it('unlatches isSuspended on timer stall or live traffic when OS drops powerMonitor resume', () => {
+    // 1. Long sleep (> TIMER_STALL_THRESHOLD_MS) without powerMonitor resume or unlock-screen
+    {
+      const { watchdog, recover } = createHarness()
+      watchdog.start()
+      watchdog.onDealerOpen(1)
+      watchdog.onDealerActivity(1)
+
+      watchdog.onSuspend()
+      vi.setSystemTime(Date.now() + TIMER_STALL_THRESHOLD_MS + 15_000)
+      watchdog.tick()
+      vi.advanceTimersByTime(POST_WAKE_DELAY_MS)
+
+      expect(recover).toHaveBeenCalledTimes(1)
+      expect(recover).toHaveBeenLastCalledWith('reload', 'timer-stall')
+
+      // Subsequent health checks remain active (watchdog is no longer permanently suspended)
+      watchdog.onDealerClose(0)
+      vi.advanceTimersByTime(RECOVERY_BACKOFF_MS[1] + WATCHDOG_TICK_MS)
+      expect(recover).toHaveBeenCalledTimes(2)
+      expect(recover).toHaveBeenLastCalledWith('login', 'dealer-disconnected')
+
+      watchdog.stop()
+    }
+
+    // 2. Short/cancelled sleep without resume: live Dealer activity clears isSuspended
+    {
+      const { watchdog, recover } = createHarness()
+      watchdog.start()
+      watchdog.onDealerOpen(1)
+      watchdog.onDealerActivity(1)
+
+      watchdog.onSuspend()
+      vi.advanceTimersByTime(10_000)
+      watchdog.onDealerActivity(1)
+
+      watchdog.onDealerClose(0)
+      vi.advanceTimersByTime(DEALER_DISCONNECT_GRACE_MS + WATCHDOG_TICK_MS)
+      expect(recover).toHaveBeenCalledTimes(1)
+      expect(recover).toHaveBeenLastCalledWith('reload', 'dealer-disconnected')
+
+      watchdog.stop()
+    }
+  })
 })

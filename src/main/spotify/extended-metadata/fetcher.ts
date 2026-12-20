@@ -370,8 +370,10 @@ export class ExtendedMetadataFetcher {
     this.accessToken = normalized
     if (normalized) {
       // Clear 401/403 auth backoff immediately when a new distinct token is observed.
+      // Always clear any armed backoffTimer so a longer 30s auth backoff timer cannot mask
+      // a shorter active errorBackoffUntil window; scheduleLanes() will re-arm if needed.
       this.authBackoffUntil = 0
-      if (this.backoffTimer !== null && this.errorBackoffUntil <= monotonicNow()) {
+      if (this.backoffTimer !== null) {
         clearTimeout(this.backoffTimer)
         this.backoffTimer = null
       }

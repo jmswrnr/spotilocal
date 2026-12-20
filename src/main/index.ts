@@ -110,6 +110,7 @@ const isAllowedSettingsWindowUrl = (rawUrl: string): boolean =>
 
 const isFromSettingsWindow = (event: Electron.IpcMainEvent): boolean =>
   Boolean(
+    !isQuitting &&
     settingsWindow &&
     !settingsWindow.isDestroyed() &&
     event.sender === settingsWindow.webContents &&
@@ -120,6 +121,7 @@ const isFromSettingsWindow = (event: Electron.IpcMainEvent): boolean =>
 
 const isFromSpotifyWindow = (event: Electron.IpcMainEvent): boolean =>
   Boolean(
+    !isQuitting &&
     !isLoggingOut &&
     spotifyWindow &&
     !spotifyWindow.isDestroyed() &&
@@ -130,7 +132,7 @@ const isFromSpotifyWindow = (event: Electron.IpcMainEvent): boolean =>
   )
 
 const safeLoadSpotifyLogin = async () => {
-  if (!spotifyWindow || spotifyWindow.isDestroyed()) {
+  if (isQuitting || !spotifyWindow || spotifyWindow.isDestroyed()) {
     return
   }
   try {
@@ -184,7 +186,9 @@ const createCrashRecoveryScheduler = (recover: () => void) => {
     timer.unref?.()
   }
 
-  return { schedule, clear }
+  const isPending = () => timer !== null
+
+  return { schedule, clear, isPending }
 }
 
 const getCursorAnchorBounds = (): Electron.Rectangle => {
@@ -329,7 +333,7 @@ const updateLinuxTrayMenu = () => {
 }
 
 const showSettingsWindow = async () => {
-  if (isTogglingSettings || !settingsWindow || settingsWindow.isDestroyed()) {
+  if (isQuitting || isTogglingSettings || !settingsWindow || settingsWindow.isDestroyed()) {
     return
   }
   isTogglingSettings = true
@@ -343,7 +347,7 @@ const showSettingsWindow = async () => {
         settingsWindow.center()
         hasPositionedWindowedSettings = true
       }
-      if (!settingsWindow || settingsWindow.isDestroyed()) {
+      if (isQuitting || !settingsWindow || settingsWindow.isDestroyed()) {
         return
       }
       settingsWindow.show()
@@ -356,7 +360,7 @@ const showSettingsWindow = async () => {
       rawBounds.width > 0 || rawBounds.height > 0 ? rawBounds : getCursorAnchorBounds()
     applyClampedSettingsSize(desiredSettingsSize.width, desiredSettingsSize.height)
     await positionWindowToTray(settingsWindow)
-    if (!settingsWindow || settingsWindow.isDestroyed()) {
+    if (isQuitting || !settingsWindow || settingsWindow.isDestroyed()) {
       return
     }
     settingsWindow.show()
@@ -366,7 +370,7 @@ const showSettingsWindow = async () => {
 }
 
 const toggleSettingsWindow = async () => {
-  if (isTogglingSettings || !settingsWindow || settingsWindow.isDestroyed()) {
+  if (isQuitting || isTogglingSettings || !settingsWindow || settingsWindow.isDestroyed()) {
     return
   }
   if (settingsWindowMode === 'windowed') {
@@ -744,6 +748,7 @@ if (!gotTheLock) {
       (details, callback) => {
         try {
           if (
+            !isQuitting &&
             !isLoggingOut &&
             spotifyWindow &&
             !spotifyWindow.isDestroyed() &&
@@ -764,6 +769,7 @@ if (!gotTheLock) {
 
     spotifyWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
       if (
+        !isQuitting &&
         !isLoggingOut &&
         spotifyWindow &&
         !spotifyWindow.isDestroyed() &&
@@ -780,6 +786,12 @@ if (!gotTheLock) {
         }
       }
       callback({ cancel: false, responseHeaders: details.responseHeaders })
+    })
+
+    const spotifyCrashRecovery = createCrashRecoveryScheduler(() => {
+      if (!isQuitting && !isLoggingOut && spotifyWindow && !spotifyWindow.isDestroyed()) {
+        void safeLoadSpotifyLogin()
+      }
     })
 
     const spotifyWatchdog = new SpotifyConnectionWatchdog({
@@ -808,11 +820,17 @@ if (!gotTheLock) {
           !spotifyWindow.isDestroyed() &&
           isSpotifyPlayerOrigin(spotifyWindow.webContents.getURL())
         ),
-      isBusy: () => isQuitting || isLoggingOut || !spotifyWindow || spotifyWindow.isDestroyed(),
+      isBusy: () =>
+        isQuitting ||
+        isLoggingOut ||
+        spotifyCrashRecovery.isPending() ||
+        !spotifyWindow ||
+        spotifyWindow.isDestroyed(),
       recover: async (mode) => {
         if (isQuitting || isLoggingOut || !spotifyWindow || spotifyWindow.isDestroyed()) {
           return
         }
+        spotifyCrashRecovery.clear()
         if (mode === 'reload' && isSpotifyPlayerOrigin(spotifyWindow.webContents.getURL())) {
           spotifyWindow.webContents.reload()
           return
@@ -844,12 +862,6 @@ if (!gotTheLock) {
         spotifyWatchdog.onDidFailLoad(errorCode, isMainFrame, validatedURL)
       }
     )
-
-    const spotifyCrashRecovery = createCrashRecoveryScheduler(() => {
-      if (!isQuitting && !isLoggingOut && spotifyWindow && !spotifyWindow.isDestroyed()) {
-        void safeLoadSpotifyLogin()
-      }
-    })
 
     spotifyWindow.webContents.on('did-finish-load', () => {
       if (!spotifyWindow || spotifyWindow.isDestroyed()) {
@@ -893,7 +905,7 @@ if (!gotTheLock) {
     })
 
     const showAndFocusSpotifyWindow = () => {
-      if (!spotifyWindow || spotifyWindow.isDestroyed()) {
+      if (isQuitting || !spotifyWindow || spotifyWindow.isDestroyed()) {
         return
       }
       if (spotifyWindow.isMinimized()) {
@@ -911,7 +923,7 @@ if (!gotTheLock) {
       isLoggedIn: boolean | null
       dev_showSpotifyPlayer?: boolean
     }) => {
-      if (isLoggingOut || !spotifyWindow || spotifyWindow.isDestroyed()) {
+      if (isQuitting || isLoggingOut || !spotifyWindow || spotifyWindow.isDestroyed()) {
         return
       }
       const shouldShow = (is.dev && Boolean(dev_showSpotifyPlayer)) || isLoggedIn === false
@@ -1048,10 +1060,10 @@ if (!gotTheLock) {
           spotifyWatchdog.onLogoutEnd()
         }
       }
-      if (applicationStore.getState().isLoggedIn !== true) {
+      if (!isQuitting && applicationStore.getState().isLoggedIn !== true) {
         showAndFocusSpotifyWindow()
       }
-      if (settingsWindow && !settingsWindow.isDestroyed()) {
+      if (!isQuitting && settingsWindow && !settingsWindow.isDestroyed()) {
         settingsWindow.blur()
       }
     })
@@ -1064,7 +1076,7 @@ if (!gotTheLock) {
         return
       }
       await safeLoadSpotifyLogin()
-      if (applicationStore.getState().isLoggedIn !== true) {
+      if (!isQuitting && applicationStore.getState().isLoggedIn !== true) {
         showAndFocusSpotifyWindow()
       }
     })
@@ -1210,14 +1222,14 @@ if (!gotTheLock) {
           defaultId: 0,
           cancelId: 0
         })
-        if (response === 1) {
+        if (!isQuitting && response === 1) {
           await clearHistory()
         }
       } catch (error) {
         logger.warn('history', 'Failed to confirm or clear history', error)
       } finally {
         isModalDialogOpen = false
-        if (settingsWindow && !settingsWindow.isDestroyed()) {
+        if (!isQuitting && settingsWindow && !settingsWindow.isDestroyed()) {
           if (settingsWindowMode === 'popover') {
             settingsWindow.setAlwaysOnTop(true)
           }

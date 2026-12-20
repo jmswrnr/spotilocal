@@ -2345,7 +2345,7 @@ const hydrateTracksFromV4Entries = (
   if (batch.length > 0) {
     handleSpotifyTrackDataV1(batch)
   }
-  if (!fromCachedRehydration && discoveredCanonicalToPin) {
+  if (!fromCachedRehydration && (discoveredCanonicalToPin || batch.length > 0)) {
     recomputeMetaDemand()
   }
 }

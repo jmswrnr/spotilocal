@@ -96,6 +96,7 @@ const setPlatform = (platform: NodeJS.Platform) => {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  electronAutoUpdaterEmitter.removeAllListeners()
   mockCheckForGithubUpdate.mockReset()
   mockCheckHasStableRelease.mockReset()
   mockCheckForUpdates.mockReset()
@@ -563,18 +564,24 @@ describe('auto-update orchestration', () => {
     })
 
     // User opts out of beta while beta download 1 is in flight -> cancels download 1 and starts stable download 2
+    // once download 1 settles (avoiding AppUpdater.downloadPromise singleton collision)
     applicationStore.setState((s) => ({
       userSettings: { ...s.userSettings, receiveBetaUpdates: false }
     }))
 
     await vi.waitFor(() => {
       expect(mockCheckForUpdates).toHaveBeenCalledTimes(2)
+    })
+    // Download 2 waits for download 1 to settle before invoking autoUpdater.downloadUpdate
+    expect(mockDownloadUpdate).toHaveBeenCalledTimes(1)
+
+    // Download 1 rejects (cancelled/failed) -> download 2 starts immediately
+    rejectDownload1(new Error('cancelled'))
+    await vi.waitFor(() => {
       expect(mockDownloadUpdate).toHaveBeenCalledTimes(2)
     })
 
-    // Simulate download 1 finishing cancellation/failure AFTER download 2 is active,
-    // plus a delayed 'error' event from electron-updater.
-    rejectDownload1(new Error('cancelled'))
+    // A delayed 'error' event from electron-updater after download 2 is active must not disarm download 2
     fakeAutoUpdater.emit('error', new Error('delayed abort from cancelled download 1'))
     await new Promise((r) => setTimeout(r, 10))
 
@@ -633,19 +640,25 @@ describe('auto-update orchestration', () => {
       expect(mockDownloadUpdate).toHaveBeenCalledTimes(1)
     })
 
-    // Opt out of beta -> cancels download 1 and starts download 2
+    // Opt out of beta -> cancels download 1 and waits for download 1 to settle before starting download 2
     applicationStore.setState((s) => ({
       userSettings: { ...s.userSettings, receiveBetaUpdates: false }
     }))
     expect(cancelSpy1).toHaveBeenCalledTimes(1)
 
     await vi.waitFor(() => {
+      expect(mockCheckForUpdates).toHaveBeenCalledTimes(2)
+    })
+    expect(mockDownloadUpdate).toHaveBeenCalledTimes(1)
+
+    // Download 1 rejects as cancelled -> download 2 starts cleanly
+    rejectDownload1(new Error('cancelled'))
+    await vi.waitFor(() => {
       expect(mockDownloadUpdate).toHaveBeenCalledTimes(2)
     })
 
-    // Delayed error + rejection from download 1 arrive while download 2 is in flight
+    // Delayed error event from download 1 arrives while download 2 is in flight
     fakeAutoUpdater.emit('error', new Error('aborted'))
-    rejectDownload1(new Error('cancelled'))
     await new Promise((r) => setTimeout(r, 10))
 
     // Stale disallowed beta event arriving late while stable download 2 is in flight must be ignored
@@ -697,5 +710,113 @@ describe('auto-update orchestration', () => {
     expect(fakeAutoUpdater.autoInstallOnAppQuit).toBe(false)
     expect(isSelfUpdateReady()).toBe(false)
     expect(applicationStore.getState().isUpdateDownloaded).toBe(false)
+  })
+
+  it('guards quitAndInstallUpdate against double invocation so NSIS installer is only launched once', async () => {
+    setPlatform('win32')
+    const { initAutoUpdate, quitAndInstallUpdate } = await import('./auto-update')
+    const onBeforeQuit = vi.fn()
+    initAutoUpdate({ onBeforeQuitForUpdate: onBeforeQuit })
+
+    quitAndInstallUpdate()
+    quitAndInstallUpdate()
+
+    expect(onBeforeQuit).toHaveBeenCalledTimes(1)
+    expect(mockQuitAndInstall).toHaveBeenCalledTimes(1)
+    expect(mockQuitAndInstall).toHaveBeenCalledWith(false, true)
+  })
+
+  it('awaits AppUpdater downloadPromise singleton settlement on channel flip and handles rapid double-flip without collision', async () => {
+    setPlatform('win32')
+    let activeUpdaterPromise: Promise<string[]> | null = null
+    let rejectDownload1!: (err: Error) => void
+    let resolveDownload2!: (files: string[]) => void
+    let startedCount = 0
+
+    // Mirror real AppUpdater.js:442: returning the existing downloadPromise if called before settlement
+    mockDownloadUpdate.mockImplementation(() => {
+      if (activeUpdaterPromise !== null) {
+        return activeUpdaterPromise
+      }
+      startedCount += 1
+      if (startedCount === 1) {
+        const p = new Promise<string[]>((_resolve, reject) => {
+          rejectDownload1 = reject
+        }).finally(() => {
+          activeUpdaterPromise = null
+        })
+        activeUpdaterPromise = p
+        return p
+      }
+      const p = new Promise<string[]>((resolve) => {
+        resolveDownload2 = resolve
+      }).finally(() => {
+        activeUpdaterPromise = null
+      })
+      activeUpdaterPromise = p
+      return p
+    })
+
+    const cancel1 = vi.fn()
+    const cancel2 = vi.fn()
+    mockCheckForUpdates
+      .mockResolvedValueOnce({
+        isUpdateAvailable: true,
+        updateInfo: { version: '2.1.0-beta.1' },
+        cancellationToken: { cancel: cancel1 }
+      })
+      .mockResolvedValueOnce({
+        isUpdateAvailable: true,
+        updateInfo: { version: '2.0.0' },
+        cancellationToken: { cancel: cancel2 }
+      })
+      .mockResolvedValueOnce({
+        isUpdateAvailable: true,
+        updateInfo: { version: '2.1.0-beta.2' },
+        cancellationToken: { cancel: vi.fn() }
+      })
+
+    const { initAutoUpdate, isSelfUpdateReady } = await import('./auto-update')
+    const { applicationStore } = await import('./state')
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, receiveBetaUpdates: true }
+    }))
+    initAutoUpdate()
+
+    await vi.waitFor(() => {
+      expect(startedCount).toBe(1)
+    })
+
+    // Flip Beta OFF -> cancels download 1, checks for 2.0.0, queues behind download 1 settlement
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, receiveBetaUpdates: false }
+    }))
+    expect(cancel1).toHaveBeenCalledTimes(1)
+    await vi.waitFor(() => {
+      expect(mockCheckForUpdates).toHaveBeenCalledTimes(2)
+    })
+    expect(startedCount).toBe(1)
+
+    // Flip Beta back ON BEFORE download 1 settles -> supersedes queued 2.0.0 and checks for 2.1.0-beta.2
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, receiveBetaUpdates: true }
+    }))
+    await vi.waitFor(() => {
+      expect(mockCheckForUpdates).toHaveBeenCalledTimes(3)
+    })
+    expect(startedCount).toBe(1)
+
+    // Download 1 finishes cancelling -> ONLY 2.1.0-beta.2 starts (never the superseded 2.0.0!)
+    rejectDownload1(new Error('cancelled'))
+    await vi.waitFor(() => {
+      expect(startedCount).toBe(2)
+    })
+    expect(mockDownloadUpdate).toHaveBeenCalledTimes(2)
+
+    fakeAutoUpdater.emit('update-downloaded', { version: '2.1.0-beta.2' })
+    resolveDownload2(['beta2.exe'])
+    await new Promise((r) => setTimeout(r, 10))
+    expect(isSelfUpdateReady()).toBe(true)
+    expect(fakeAutoUpdater.autoInstallOnAppQuit).toBe(true)
   })
 })

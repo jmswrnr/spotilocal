@@ -289,7 +289,24 @@ export class SpotifyConnectionWatchdog {
     }
   }
 
+  private clearSuspendOnLiveTraffic(): void {
+    if (!this.isSuspended) {
+      return
+    }
+    const wallNow = this.now()
+    const monoNow = this.monotonicNow()
+    const refWall = this.suspendedWallAt ?? this.lastTickAt
+    const refMono = this.suspendedMonoAt ?? this.lastTickMonoAt
+    this.isSuspended = false
+    this.absorbUncountedSleep(refWall, refMono, wallNow, monoNow)
+    this.suspendedWallAt = null
+    this.suspendedMonoAt = null
+    this.lastTickAt = wallNow
+    this.lastTickMonoAt = monoNow
+  }
+
   onDealerActivity(openCount: number): void {
+    this.clearSuspendOnLiveTraffic()
     const now = this.effectiveNow()
     const normalized = Number.isFinite(openCount) ? Math.max(0, Math.floor(openCount)) : 1
     this.dealerOpenCount = normalized > 0 ? normalized : Math.max(1, this.dealerOpenCount)
@@ -315,6 +332,7 @@ export class SpotifyConnectionWatchdog {
   }
 
   onConnectStateReceived(source: 'ws' | 'http'): void {
+    this.clearSuspendOnLiveTraffic()
     const now = this.effectiveNow()
     this.lastConnectStateAt = now
     this.hasMainFrameLoadFailed = false
@@ -355,7 +373,23 @@ export class SpotifyConnectionWatchdog {
     this.lastTickAt = wallNow
     this.lastTickMonoAt = monoNow
 
-    if (this.isSuspended || this.deps.isBusy()) {
+    if (this.deps.isBusy()) {
+      return
+    }
+
+    if (this.isSuspended) {
+      if (elapsedSinceLastTick > TIMER_STALL_THRESHOLD_MS) {
+        this.isSuspended = false
+        const refWall = this.suspendedWallAt ?? prevTickWall
+        const refMono = this.suspendedMonoAt ?? prevTickMono
+        this.absorbUncountedSleep(refWall, refMono, wallNow, monoNow)
+        this.suspendedWallAt = null
+        this.suspendedMonoAt = null
+        this.wasLongIdle = false
+        this.consecutiveRecoveries = 0
+        this.overrunRecoveredAnchorAt = null
+        this.scheduleDelayedRecovery(POST_WAKE_DELAY_MS, 'timer-stall')
+      }
       return
     }
 

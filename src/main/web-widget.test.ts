@@ -3277,12 +3277,21 @@ describe('web-widget HTTP & WebSocket server', () => {
     extendedMetadataFetcher.setAccessToken('wf-prewarm-token')
 
     // Connect a waveform-overlay-style client (`?meta=colors,waveform,beats`, default `current` scope)
+    // and an album/artist client so we also verify Hop 2 canonical album/artist pre-warming!
+    const prewarmDemandSpy = vi.spyOn(extendedMetadataFetcher, 'setDemand')
     const wsWaveform = new FakeClientSocket()
     wss.clients.add(wsWaveform as unknown as WebSocket)
     wss.emit(
       'connection',
       wsWaveform as unknown as WebSocket,
       { url: '/?meta=colors,waveform,beats' } as http.IncomingMessage
+    )
+    const wsAlbumArtist = new FakeClientSocket()
+    wss.clients.add(wsAlbumArtist as unknown as WebSocket)
+    wss.emit(
+      'connection',
+      wsAlbumArtist as unknown as WebSocket,
+      { url: '/?meta=album,artist' } as http.IncomingMessage
     )
 
     handleSpotifyPlayerState({
@@ -3295,13 +3304,19 @@ describe('web-widget HTTP & WebSocket server', () => {
       next_tracks: [{ uri: qReq }]
     })
 
-    // Wait for background pre-warming of qCanon's trackMap + waveform + beats + colors!
+    // Wait for background pre-warming of qCanon's trackMap + waveform + beats + colors
+    // AND canonical album/artist demand triggered immediately after Hop 2 populates trackMap[qCanon]!
     await vi.waitFor(() => {
-      expect(applicationStore.getState().trackMap[qCanon]).toBeDefined()
+      const canonTrack = applicationStore.getState().trackMap[qCanon]
+      expect(canonTrack).toBeDefined()
       expect(extendedMetadataCache.getTrackWaveformWire(qCanon, null)).toBeDefined()
       expect(extendedMetadataCache.getTrackBeatsWire(qCanon)).toBeDefined()
       expect(extendedMetadataCache.getTrackColors(qCanon)?.accent).toBe('#112233')
+      const latestDemand = prewarmDemandSpy.mock.calls.at(-1)?.[0]
+      expect(latestDemand?.albums.some((a) => a.uri === canonTrack!.albumUri)).toBe(true)
+      expect(latestDemand?.artists.some((a) => canonTrack!.artistUris.includes(a.uri))).toBe(true)
     })
+    prewarmDemandSpy.mockRestore()
 
     // Switching to qCanon (relinked from qReq) MUST deliver Release B artwork, colors, waveform,
     // AND beats atomically in ONE single 0ms WS patch — ZERO flash!
@@ -3347,6 +3362,7 @@ describe('web-widget HTTP & WebSocket server', () => {
     expect(Array.from(coldTarget?.fields ?? []).sort()).toEqual(['beats', 'colors', 'waveform'])
 
     wsWaveform.emit('close')
+    wsAlbumArtist.emit('close')
     wss.clients.clear()
     extendedMetadataFetcher.resetSession({ wipeToken: true })
   })

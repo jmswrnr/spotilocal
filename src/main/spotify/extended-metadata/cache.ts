@@ -592,12 +592,15 @@ export class ExtendedMetadataCache {
 
   getTrackCanvas(uri: string): SpotilocalCanvasMeta | null | undefined {
     const activeRec = this.lightMap.get(uri)?.kinds.get(EXT_CANVAS_V1)
-    if (activeRec) {
-      return activeRec.value as SpotilocalCanvasMeta | null
+    if (activeRec && activeRec.value !== null) {
+      return activeRec.value as SpotilocalCanvasMeta
     }
     const passive = this.passiveCanvasMap.get(uri)
-    if (passive) {
+    if (passive && passive.value !== null) {
       return passive.value
+    }
+    if (activeRec || passive) {
+      return null
     }
     return undefined
   }

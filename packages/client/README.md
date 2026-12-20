@@ -694,7 +694,7 @@ requestAnimationFrame(draw)
 
 ## Client options & lifecycle
 
-`createSpotilocalClient(options?)` connects to `ws://127.0.0.1:24872`, merges `patch` updates, validates `schemaVersion`, and reconnects with exponential backoff.
+`createSpotilocalClient(options?)` connects to `ws://127.0.0.1:24872`, merges `patch` updates, validates `schemaVersion`, and reconnects with jittered exponential backoff.
 
 | Option                | Default                | Description                                                                                                                                                                      |
 | --------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -709,8 +709,9 @@ requestAnimationFrame(draw)
 | `waveformBins`        | -                      | Downsample `waveform` and `vocals` to `1..4096` max-pooled bins on the server.                                                                                                   |
 | `WebSocket`           | `globalThis.WebSocket` | Custom WebSocket constructor (pass `ws` on Node.js 18 / 20).                                                                                                                     |
 | `reconnect`           | `true`                 | Reconnect automatically when the socket closes.                                                                                                                                  |
-| `reconnectMinDelayMs` | `1000`                 | Initial reconnect delay in ms.                                                                                                                                                   |
+| `reconnectMinDelayMs` | `1000`                 | Initial reconnect delay in ms (jittered between 50% and 100%).                                                                                                                   |
 | `reconnectMaxDelayMs` | `15000`                | Maximum reconnect delay in ms.                                                                                                                                                   |
+| `connectTimeoutMs`    | `10000`                | Opening handshake timeout in ms before closing and retrying (`0` disables).                                                                                                      |
 | `onState`             | -                      | Initial state listener.                                                                                                                                                          |
 | `onStatusChange`      | -                      | Initial connection status listener.                                                                                                                                              |
 | `onError`             | -                      | Initial `SpotilocalClientError` listener.                                                                                                                                        |

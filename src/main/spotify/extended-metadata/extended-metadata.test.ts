@@ -56,6 +56,7 @@ import {
   decodeVocalActivity,
   encodeBeatsWire,
   EXT_AUDIO_ATTRIBUTES_V2,
+  EXT_CANVAS_V1,
   EXT_IDENTITY_TRAIT,
   EXT_MIX_STATE,
   EXT_ON_PLATFORM_REPUTATION_TRAIT,
@@ -2864,5 +2865,138 @@ describe('ExtendedMetadataFetcher', () => {
     await vi.advanceTimersByTimeAsync(1_500)
     expect(mockNetFetch).toHaveBeenCalledTimes(4)
     expect(cache.getTrackAudio(track2Uri)?.bpm).toBe(130)
+  })
+
+  it('re-arms shorter errorBackoffUntil timer on setAccessToken instead of staying stuck on 30s auth backoff timer', async () => {
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+    const cache = new ExtendedMetadataCache()
+    const fetcher = new ExtendedMetadataFetcher(cache)
+    fetcher.setAccessToken('token-auth-old')
+
+    const trackA = 'spotify:track:AuthRaceTrackA1'
+    const trackB = 'spotify:track:AuthRaceTrackB2'
+
+    let resolveBatch1!: (res: Response) => void
+    let resolveBatch2!: (res: Response) => void
+    mockNetFetch
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveBatch1 = resolve
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveBatch2 = resolve
+          })
+      )
+      .mockResolvedValueOnce(
+        makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_AUDIO_ATTRIBUTES_V2,
+              entityUri: trackA,
+              statusCode: 200,
+              value: pbFloat64(1, 126)
+            }
+          ])
+        )
+      )
+
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: trackA,
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: [trackA]
+    })
+    await vi.advanceTimersByTimeAsync(30)
+    expect(mockNetFetch).toHaveBeenCalledTimes(1)
+
+    // Launch a second concurrent batch before Batch 1 returns
+    fetcher.setDemand({
+      tracks: [
+        {
+          exposedUri: trackA,
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio']),
+          priority: 'high'
+        },
+        {
+          exposedUri: trackB,
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: [trackA, trackB]
+    })
+    await vi.advanceTimersByTimeAsync(30)
+    expect(mockNetFetch).toHaveBeenCalledTimes(2)
+
+    // Batch 1 returns 401 (30s authBackoffUntil), then Batch 2 returns 429 (5s errorBackoffUntil)
+    // which calls scheduleLanes() and arms backoffTimer for the max (30s)!
+    resolveBatch1(makeBinaryResponse(new Uint8Array(0), { status: 401 }))
+    await Promise.resolve()
+    resolveBatch2(
+      makeBinaryResponse(new Uint8Array(0), { status: 429, headers: { 'retry-after': '5' } })
+    )
+    await vi.advanceTimersByTimeAsync(1_000)
+
+    // Fresh token arrives at +1s -> authBackoffUntil clears, and backoffTimer MUST be re-armed
+    // for the remaining 4s of errorBackoffUntil (NOT stuck on the 30s auth timer!)
+    fetcher.setAccessToken('token-auth-fresh')
+    await vi.advanceTimersByTimeAsync(4_200)
+    expect(mockNetFetch).toHaveBeenCalledTimes(3)
+    expect(cache.getTrackAudio(trackA)?.bpm).toBeCloseTo(126)
+  })
+
+  it('preserves valid passive Canvas when active EXT_CANVAS_V1 returns 404/null', () => {
+    const cache = new ExtendedMetadataCache()
+    const uri = 'spotify:track:canvas-passive-preserve'
+    const passiveCanvas = {
+      url: 'https://canvaz.scdn.co/passive.mp4',
+      poster: null,
+      type: 'video_looping' as const,
+      artist: null,
+      uploadedBy: null
+    }
+    const activeCanvas = {
+      url: 'https://canvaz.scdn.co/active.mp4',
+      poster: 'https://i.scdn.co/image/poster',
+      type: 'video_looping' as const,
+      artist: null,
+      uploadedBy: null
+    }
+
+    cache.setPassiveCanvas(uri, passiveCanvas, 1_000)
+    cache.setLightKind(uri, EXT_CANVAS_V1, null, { source: 'active', now: 2_000 })
+    expect(cache.getTrackCanvas(uri)).toEqual(passiveCanvas)
+
+    // Non-null active Canvas still takes precedence over passive Canvas
+    cache.setLightKind(uri, EXT_CANVAS_V1, activeCanvas, { source: 'active', now: 3_000 })
+    expect(cache.getTrackCanvas(uri)).toEqual(activeCanvas)
+
+    // Without passive Canvas, active null still reports confirmed null
+    const noPassiveUri = 'spotify:track:canvas-only-null'
+    cache.setLightKind(noPassiveUri, EXT_CANVAS_V1, null, { source: 'active', now: 3_000 })
+    expect(cache.getTrackCanvas(noPassiveUri)).toBeNull()
   })
 })

@@ -1196,4 +1196,119 @@ describe('player_state source ordering and proto3 edge cases', () => {
       expect(state.device?.name).toBe('Mac')
     }
   )
+
+  spotiTest(
+    'pins newly activating duration and link aliases against the active Immer draft during cache pruning and bulk-hydrates clearTrackLinkAliases without redundant rescans',
+    async () => {
+      await import('./index')
+      const {
+        clearTrackLinkAliases,
+        getRequestedTrackUris,
+        getTrackDurationMs,
+        handleSpotifyPlayerState,
+        recordTrackDuration
+      } = await import('./api-handlers')
+      const { applicationStore } = await import('../state')
+
+      // 1. Seed trackDurationMap to threshold (4,250) with trackA at the oldest FIFO head
+      const trackA = 'spotify:track:draft-pin-a'
+      recordTrackDuration(trackA, 200_000)
+      for (let i = 0; i < 4_249; i++) {
+        recordTrackDuration(`spotify:track:dur-fill-${i}`, 180_000 + (i % 100))
+      }
+
+      // Deliver a player_state activating trackA (same 200_000ms duration) alongside a new
+      // next_tracks[0] that pushes trackDurationMap to 4,251 inside the same Immer produce()
+      handleSpotifyPlayerState({
+        timestamp: '1000',
+        is_paused: false,
+        position_as_of_timestamp: '0',
+        duration: '200000',
+        playback_id: 'pb-draft-pin-dur',
+        track: {
+          uri: trackA,
+          metadata: { duration: '200000' }
+        },
+        next_tracks: [
+          {
+            uri: 'spotify:track:dur-push-over',
+            metadata: { duration: '185000' }
+          }
+        ]
+      })
+
+      expect(getTrackDurationMs(trackA)).toBe(200_000)
+      expect(getTrackDurationMs('spotify:track:dur-push-over')).toBe(185_000)
+
+      // 2. Seed link maps past threshold (2,250) via bulk clearTrackLinkAliases with dual-keyed entries
+      const retainedTrackMap: Record<
+        string,
+        {
+          uri: string
+          name: string
+          albumUri: string
+          artistUris: string[]
+          linkedFromUri?: string
+        }
+      > = {}
+      const historyEntries: Array<{ trackUri: string; timestamp: number }> = []
+      for (let i = 0; i < 2_600; i++) {
+        const playUri = `spotify:track:bulk-play-${i}`
+        const reqUri = `spotify:track:bulk-req-${i}`
+        const trackRec = {
+          uri: playUri,
+          name: `Track ${i}`,
+          albumUri: `spotify:album:bulk-${i}`,
+          artistUris: ['spotify:artist:bulk'],
+          linkedFromUri: reqUri
+        }
+        // Dual-keyed under both playUri and reqUri (as real V1/V2 relink cache stores them)
+        retainedTrackMap[playUri] = trackRec
+        retainedTrackMap[reqUri] = trackRec
+        historyEntries.push({ trackUri: playUri, timestamp: 1_000 + i })
+      }
+      applicationStore.setState({ playbackHistory: historyEntries })
+      clearTrackLinkAliases(retainedTrackMap)
+
+      // Every history-pinned relink alias survives bulk rehydration intact
+      expect(getRequestedTrackUris('spotify:track:bulk-play-0')).toEqual([
+        'spotify:track:bulk-req-0'
+      ])
+      expect(getRequestedTrackUris('spotify:track:bulk-play-2599')).toEqual([
+        'spotify:track:bulk-req-2599'
+      ])
+
+      // 3. Also verify link map pruning inside produce() pins a newly activating link alias
+      applicationStore.setState({ playbackHistory: [] })
+      clearTrackLinkAliases()
+      const playPin = 'spotify:track:link-pin-play'
+      const reqPin = 'spotify:track:link-pin-req'
+      handleSpotifyPlayerState({
+        timestamp: '2000',
+        is_paused: true,
+        track: { uri: 'spotify:track:idle-anchor' },
+        next_tracks: [
+          { uri: playPin, metadata: { requested_uri: reqPin } },
+          ...Array.from({ length: 2_249 }, (_, i) => ({
+            uri: `spotify:track:link-fill-play-${i}`,
+            metadata: { requested_uri: `spotify:track:link-fill-req-${i}` }
+          }))
+        ]
+      })
+      // Activate playPin via currentTrackUri while replacing next_tracks with one new relinked entry
+      // pushing requestedUrisByPlayingUri past 2,250 inside produce()
+      handleSpotifyPlayerState({
+        timestamp: '2100',
+        is_paused: false,
+        track: { uri: playPin },
+        next_tracks: [
+          {
+            uri: 'spotify:track:link-push-play',
+            metadata: { requested_uri: 'spotify:track:link-push-req' }
+          }
+        ]
+      })
+      expect(getRequestedTrackUris(playPin)).toEqual([reqPin])
+    }
+  )
 })

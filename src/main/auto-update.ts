@@ -75,6 +75,8 @@ let isDownloading = false
 let downloadSeq = 0
 let activeDownloadSeq = 0
 let activeDownloadToken: { cancel: () => void } | null = null
+let pendingDownloadSettlement: Promise<void> | null = null
+let isQuitAndInstallTriggered = false
 
 const runNotifyOnlyUpdateCheck = () => {
   const seq = ++notifyCheckSeq
@@ -151,11 +153,7 @@ const startExplicitDownload = (
   if (isDownloading || stagedVersion === version || !isVersionAllowedForChannel(version)) {
     return
   }
-  const downloadPromise =
-    typeof autoUpdater.downloadUpdate === 'function'
-      ? autoUpdater.downloadUpdate(cancellationToken as Parameters<AppUpdater['downloadUpdate']>[0])
-      : undefined
-  if (!downloadPromise) {
+  if (typeof autoUpdater.downloadUpdate !== 'function') {
     return
   }
   const seq = ++downloadSeq
@@ -164,23 +162,75 @@ const startExplicitDownload = (
   activeDownloadToken = token
   downloadingVersion = version
   isDownloading = true
-  downloadPromise
-    .catch((error) => {
+
+  const clearIfActive = () => {
+    if (activeDownloadSeq === seq) {
+      activeDownloadSeq = 0
+      activeDownloadToken = null
+      downloadingVersion = null
+      isDownloading = false
+    }
+  }
+
+  const beginDownload = () => {
+    if (
+      activeDownloadSeq !== seq ||
+      stagedVersion === version ||
+      !isVersionAllowedForChannel(version)
+    ) {
+      clearIfActive()
+      return
+    }
+    let downloadPromise: Promise<string[]> | undefined
+    try {
+      downloadPromise = autoUpdater.downloadUpdate(
+        cancellationToken as Parameters<AppUpdater['downloadUpdate']>[0]
+      )
+    } catch (error) {
       logger.error('auto-update', 'download failed', error)
-      if (activeDownloadSeq === seq && stagedVersion !== version) {
-        stagedVersion = null
-        autoUpdater.autoInstallOnAppQuit = false
-        applicationStore.setState({ isUpdateDownloaded: false })
+      clearIfActive()
+      return
+    }
+    if (!downloadPromise) {
+      clearIfActive()
+      return
+    }
+    const settled = downloadPromise
+      .catch((error) => {
+        logger.error('auto-update', 'download failed', error)
+        if (activeDownloadSeq === seq && stagedVersion !== version) {
+          stagedVersion = null
+          autoUpdater.autoInstallOnAppQuit = false
+          applicationStore.setState({ isUpdateDownloaded: false })
+        }
+      })
+      .then(() => undefined)
+      .finally(() => {
+        if (pendingDownloadSettlement === settled) {
+          pendingDownloadSettlement = null
+        }
+        clearIfActive()
+      })
+    pendingDownloadSettlement = settled
+  }
+
+  if (pendingDownloadSettlement === null) {
+    beginDownload()
+    return
+  }
+
+  // Wait for any cancelled electron-updater downloadPromise to settle before starting a new
+  // download, because AppUpdater.downloadUpdate returns the existing downloadPromise singleton
+  // if called while cleanup is still running.
+  void (async () => {
+    while (pendingDownloadSettlement !== null) {
+      await pendingDownloadSettlement
+      if (activeDownloadSeq !== seq) {
+        return
       }
-    })
-    .finally(() => {
-      if (activeDownloadSeq === seq) {
-        activeDownloadSeq = 0
-        activeDownloadToken = null
-        downloadingVersion = null
-        isDownloading = false
-      }
-    })
+    }
+    beginDownload()
+  })()
 }
 
 const triggerSelfUpdateCheck = (autoUpdater: AppUpdater) => {
@@ -394,11 +444,17 @@ export const isSelfUpdateReady = (): boolean =>
   canSelfUpdate() && applicationStore.getState().isUpdateDownloaded === true
 
 export const quitAndInstallUpdate = () => {
-  if (!canSelfUpdate()) {
+  if (!canSelfUpdate() || isQuitAndInstallTriggered) {
     return
   }
+  isQuitAndInstallTriggered = true
   // Ensure close-prevention & beforeunload guards don't block electron-updater from quitting.
   onBeforeQuitForUpdateCallback?.()
-  // isSilent=false shows installer UI, isForceRunAfter=true relaunches after install.
-  getAutoUpdater().quitAndInstall(false, true)
+  try {
+    // isSilent=false shows installer UI, isForceRunAfter=true relaunches after install.
+    getAutoUpdater().quitAndInstall(false, true)
+  } catch (error) {
+    isQuitAndInstallTriggered = false
+    throw error
+  }
 }

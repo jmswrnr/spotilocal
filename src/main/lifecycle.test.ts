@@ -803,4 +803,107 @@ describe('main lifecycle, security, and crash recovery integration', () => {
     ipcMainEmitter.emit('set-system-clock-offset', makeSpotifyIpcEvent(spotifyWin), -250)
     expect(applicationStore.getState().systemClockOffset).toBe(-250)
   })
+
+  it('ignores renderer IPCs, webRequest state/token mutations, and window shows during async before-quit flush', async () => {
+    const { applicationStore, settingsWin, spotifyWin } = await bootMain()
+    const { handleSpotifyPlayerState } = await import('./spotify/api-handlers')
+    const { extendedMetadataFetcher } = await import('./spotify/extended-metadata')
+    const { dialog } = await import('electron')
+
+    applicationStore.setState({ isLoggedIn: true })
+    spotifyWin.hide()
+
+    let resolveFlush!: () => void
+    vi.mocked(mockFlushPendingHistoryWrite).mockImplementationOnce(
+      () =>
+        new Promise<void>((r) => {
+          resolveFlush = r
+        })
+    )
+
+    ipcMainEmitter.emit('quit', makeSettingsIpcEvent(settingsWin))
+    vi.mocked(handleSpotifyPlayerState).mockClear()
+    vi.mocked(extendedMetadataFetcher.setAccessToken).mockClear()
+    vi.mocked(dialog.showMessageBox).mockClear()
+    spotifyWin.show.mockClear()
+
+    // Emit late settings/Spotify IPCs during the async quit flush window
+    const prevPort = applicationStore.getState().userSettings.webWidgetPort
+    ipcMainEmitter.emit('set-user-settings', makeSettingsIpcEvent(settingsWin), {
+      webWidgetPort: prevPort + 1
+    })
+    ipcMainEmitter.emit('clear-history', makeSettingsIpcEvent(settingsWin))
+    ipcMainEmitter.emit(
+      'spotify-player-state',
+      makeSpotifyIpcEvent(spotifyWin),
+      { is_playing: true, track: { uri: 'spotify:track:late' } },
+      undefined,
+      'ws'
+    )
+
+    // Emit late webRequest hooks -> callbacks MUST still fire, but token/login state must not mutate
+    const beforeSendCb = vi.fn()
+    spotifySession.webRequest.beforeSendHeadersListener!(
+      {
+        webContentsId: spotifyWin.webContents.id,
+        url: 'https://api.spotify.com/v1/me',
+        requestHeaders: { Authorization: 'Bearer late-quit-token' }
+      },
+      beforeSendCb
+    )
+    const headersReceivedCb = vi.fn()
+    spotifySession.webRequest.headersReceivedListener!(
+      {
+        webContentsId: spotifyWin.webContents.id,
+        resourceType: 'mainFrame',
+        url: 'https://accounts.spotify.com/login',
+        statusCode: 200,
+        responseHeaders: {}
+      },
+      headersReceivedCb
+    )
+
+    expect(beforeSendCb).toHaveBeenCalledTimes(1)
+    expect(headersReceivedCb).toHaveBeenCalledTimes(1)
+    expect(applicationStore.getState().userSettings.webWidgetPort).toBe(prevPort)
+    expect(dialog.showMessageBox).not.toHaveBeenCalled()
+    expect(handleSpotifyPlayerState).not.toHaveBeenCalled()
+    expect(extendedMetadataFetcher.setAccessToken).not.toHaveBeenCalled()
+    expect(applicationStore.getState().isLoggedIn).toBe(true)
+    expect(spotifyWin.show).not.toHaveBeenCalled()
+
+    resolveFlush()
+    await vi.waitFor(() => {
+      expect(spotifyWin.isDestroyed()).toBe(true)
+    })
+  })
+
+  it('defers watchdog recovery while spotifyCrashRecovery backoff timer is pending so crash loops do not double-reload', async () => {
+    const { applicationStore, spotifyWin } = await bootMain()
+    applicationStore.setState({
+      isLoggedIn: true,
+      isPlaying: true,
+      rawIsPlaying: true,
+      isStateHealthy: true
+    })
+
+    // Crash 1 (0ms), Crash 2 (1000ms), Crash 3 (5000ms backoff active)
+    spotifyWin.webContents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 })
+    spotifyWin.webContents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 })
+    await vi.advanceTimersByTimeAsync(1_000)
+    spotifyWin.loadURL.mockClear()
+    spotifyWin.webContents.reload.mockClear()
+
+    spotifyWin.webContents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 })
+
+    // System resume during the 5000ms crash backoff must NOT bypass backoff or double-load
+    powerMonitorEmitter.emit('resume')
+    await vi.advanceTimersByTimeAsync(3_500)
+    expect(spotifyWin.loadURL).not.toHaveBeenCalled()
+    expect(spotifyWin.webContents.reload).not.toHaveBeenCalled()
+
+    // At 5000ms, crash recovery runs once
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(spotifyWin.loadURL).toHaveBeenCalledTimes(1)
+  })
 })

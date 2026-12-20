@@ -194,10 +194,16 @@ const buildScopedHistoryPayload = (slice: {
     const fallback = fallbackHistoryMetadata.get(entry.trackUri)
     if (fallback) {
       trackMap[entry.trackUri] = fallback.track
-      albumMap[fallback.album.uri] = fallback.album
+      const existingAlbum = ownGet(albumMap, fallback.album.uri)
+      if (!existingAlbum || (!existingAlbum.name && fallback.album.name)) {
+        albumMap[fallback.album.uri] = fallback.album
+      }
       for (const artist of fallback.artists) {
         if (artist.uri) {
-          artistMap[artist.uri] = artist
+          const existingArtist = ownGet(artistMap, artist.uri)
+          if (!existingArtist || (!existingArtist.name && artist.name)) {
+            artistMap[artist.uri] = artist
+          }
         }
       }
     }

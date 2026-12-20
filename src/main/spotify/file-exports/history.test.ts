@@ -1064,4 +1064,66 @@ describe('History Updater', () => {
       }
     }
   )
+
+  spotiTest(
+    'preserves resolved albumMap and artistMap entries when a later unresolved track on the same album enters fallbackHistoryMetadata',
+    async () => {
+      vi.setSystemTime(new Date(TS_13))
+      await import('../index')
+      const { applicationStore } = await import('../../state')
+      const { handleSpotifyPlayerState, handleSpotifyTrackDataV1 } = await import('../api-handlers')
+      const { flushPendingHistoryWrite } = await import('./history')
+
+      applicationStore.setState({
+        userSettings: { ...DEFAULT_USER_SETTINGS, enableHistory: true }
+      })
+      await vi.advanceTimersByTimeAsync(300)
+
+      // 1. Resolved track populates albumMap['spotify:album:shared-alb'] and artistMap['spotify:artist:shared-art']
+      handleSpotifyTrackDataV1([
+        {
+          uri: 'spotify:track:resolved-shared-1',
+          name: 'Resolved Track',
+          album: {
+            uri: 'spotify:album:shared-alb',
+            name: 'Resolved Shared Album',
+            images: [{ url: 'https://i.scdn.co/image/shared', width: 640, height: 640 }]
+          },
+          artists: [{ uri: 'spotify:artist:shared-art', name: 'Resolved Shared Artist' }]
+        }
+      ])
+      handleSpotifyPlayerState({
+        timestamp: '1719432114603',
+        is_paused: false,
+        playback_id: 'pb-shared-1',
+        track: { uri: 'spotify:track:resolved-shared-1' }
+      })
+
+      // 2. Unresolved second track on the exact same album_uri (missing album_title) + artist_uri (missing artist_name)
+      handleSpotifyPlayerState({
+        timestamp: '1719432115603',
+        is_paused: false,
+        playback_id: 'pb-shared-2',
+        track: {
+          uri: 'spotify:track:unresolved-shared-2',
+          metadata: {
+            title: 'Unresolved Track',
+            album_uri: 'spotify:album:shared-alb',
+            artist_uri: 'spotify:artist:shared-art'
+          }
+        }
+      })
+
+      vi.clearAllMocks()
+      await flushPendingHistoryWrite()
+
+      const jsonCall = vi
+        .mocked(fs.writeFile)
+        .mock.calls.find(([filePath]) => String(filePath).includes('Spotilocal_History.json'))
+      expect(jsonCall).toBeDefined()
+      const written = JSON.parse(String(jsonCall![1]))
+      expect(written.albumMap['spotify:album:shared-alb']?.name).toBe('Resolved Shared Album')
+      expect(written.artistMap['spotify:artist:shared-art']?.name).toBe('Resolved Shared Artist')
+    }
+  )
 })

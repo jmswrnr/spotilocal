@@ -381,8 +381,9 @@ const collectActivePlaybackPinRoots = (state: ApplicationState): Set<string> => 
   return roots
 }
 
-const collectActiveDurationPins = (): Set<string> => {
-  const state = applicationStore.getState()
+const collectActiveDurationPins = (
+  state: ApplicationState = applicationStore.getState()
+): Set<string> => {
   const roots = collectActivePlaybackPinRoots(state)
   const pinned = new Set<string>()
   const visit = (uri: string | undefined) => {
@@ -403,7 +404,11 @@ const collectActiveDurationPins = (): Set<string> => {
   return pinned
 }
 
-export const recordTrackDuration = (uri: string | undefined, durationMs: unknown): void => {
+export const recordTrackDuration = (
+  uri: string | undefined,
+  durationMs: unknown,
+  state: ApplicationState = applicationStore.getState()
+): void => {
   if (!isSafeSpotifyKey(uri)) {
     return
   }
@@ -418,12 +423,15 @@ export const recordTrackDuration = (uri: string | undefined, durationMs: unknown
   }
   const rounded = Math.round(parsed)
   if (trackDurationMap.get(uri) === rounded) {
+    // Refresh insertion recency so active tracks are not left at the FIFO head for eviction.
+    trackDurationMap.delete(uri)
+    trackDurationMap.set(uri, rounded)
     return
   }
   trackDurationMap.delete(uri)
   trackDurationMap.set(uri, rounded)
   if (trackDurationMap.size > MAX_DURATION_CACHE + CACHE_PRUNE_HYSTERESIS) {
-    const pinned = collectActiveDurationPins()
+    const pinned = collectActiveDurationPins(state)
     let remaining = trackDurationMap.size
     for (const key of trackDurationMap.keys()) {
       if (remaining <= MAX_DURATION_CACHE) break
@@ -450,8 +458,9 @@ const playingUrisByRequestedUri = new Map<string, Set<string>>()
 // V2-inferred fallback aliases can still be upgraded by fresh V2 metadata with live artwork.
 const explicitV1AliasUris = new Set<string>()
 
-const collectActiveLinkPins = (): Set<string> => {
-  const state = applicationStore.getState()
+const collectActiveLinkPins = (
+  state: ApplicationState = applicationStore.getState()
+): Set<string> => {
   const pinned = collectActivePlaybackPinRoots(state)
   for (const entry of state.playbackHistory) {
     pinned.add(entry.trackUri)
@@ -459,13 +468,13 @@ const collectActiveLinkPins = (): Set<string> => {
   return pinned
 }
 
-const pruneLinkMaps = (): void => {
-  const historyLen = applicationStore.getState().playbackHistory.length
+const pruneLinkMaps = (state: ApplicationState = applicationStore.getState()): void => {
+  const historyLen = state.playbackHistory.length
   syncHistoryPruneThresholds(historyLen)
   if (requestedUrisByPlayingUri.size <= linkMapPruneAt) {
     return
   }
-  const pinned = collectActiveLinkPins()
+  const pinned = collectActiveLinkPins(state)
   let remaining = requestedUrisByPlayingUri.size
   for (const [playingUri, requestedSet] of requestedUrisByPlayingUri) {
     if (remaining <= MAX_TRACK_CACHE) {
@@ -499,7 +508,11 @@ const pruneLinkMaps = (): void => {
     Math.max(MAX_TRACK_CACHE, requestedUrisByPlayingUri.size) + CACHE_PRUNE_HYSTERESIS
 }
 
-const recordTrackLinkAlias = (playingUri: string, requestedUri: string): void => {
+const recordTrackLinkAlias = (
+  playingUri: string,
+  requestedUri: string,
+  options?: { state?: ApplicationState; skipPrune?: boolean }
+): void => {
   if (
     !isSafeSpotifyKey(playingUri) ||
     !isSafeSpotifyKey(requestedUri) ||
@@ -529,7 +542,9 @@ const recordTrackLinkAlias = (playingUri: string, requestedUri: string): void =>
     playingSet = new Set<string>([playingUri])
   }
   playingUrisByRequestedUri.set(requestedUri, playingSet)
-  pruneLinkMaps()
+  if (!options?.skipPrune) {
+    pruneLinkMaps(options?.state)
+  }
 }
 
 const getMostRecentRequestedUri = (playingUri: string): string | undefined => {
@@ -617,11 +632,18 @@ export const clearTrackLinkAliases = (retainedTrackMap?: ApplicationState['track
   activeTransitionRawTrackUris = null
   resetPruneThresholds()
   if (retainedTrackMap) {
+    const seenPairs = new Set<string>()
     for (const track of Object.values(retainedTrackMap)) {
       if (track && track.linkedFromUri && track.linkedFromUri !== track.uri) {
-        recordTrackLinkAlias(track.uri, track.linkedFromUri)
+        const pairKey = `${track.uri}\0${track.linkedFromUri}`
+        if (seenPairs.has(pairKey)) {
+          continue
+        }
+        seenPairs.add(pairKey)
+        recordTrackLinkAlias(track.uri, track.linkedFromUri, { skipPrune: true })
       }
     }
+    pruneLinkMaps()
   }
 }
 
@@ -903,13 +925,13 @@ export const handleSpotifyTrackDataV1 = (tracks: TrackDataV1[] | undefined) => {
               ? inferredLinkedFromUri
               : undefined)
           if (typeof track.duration_ms === 'number' && track.duration_ms > 0) {
-            recordTrackDuration(track.uri, track.duration_ms)
+            recordTrackDuration(track.uri, track.duration_ms, state)
           }
           if (linkedFromUri) {
             cleanTrack.linkedFromUri = linkedFromUri
-            recordTrackLinkAlias(cleanTrack.uri, linkedFromUri)
+            recordTrackLinkAlias(cleanTrack.uri, linkedFromUri, { state })
             if (typeof track.duration_ms === 'number' && track.duration_ms > 0) {
-              recordTrackDuration(linkedFromUri, track.duration_ms)
+              recordTrackDuration(linkedFromUri, track.duration_ms, state)
             }
           }
 
@@ -1097,7 +1119,7 @@ export const handleSpotifyEpisodeDataV2 = (episodes: unknown[] | undefined) => {
             ? Math.round(rawDur)
             : undefined
         if (durationMs !== undefined) {
-          recordTrackDuration(uri, durationMs)
+          recordTrackDuration(uri, durationMs, state)
         }
         const contentRating = isRecord(entry.contentRating) ? entry.contentRating : undefined
         const explicit = parseV2ContentRatingExplicit(contentRating?.label)
@@ -1465,12 +1487,12 @@ export const handleSpotifyPlayerState = (
             : undefined
         state.rawIsTransitionPreview = meta?.is_transition_preview === 'true'
         if (state.currentTrackMetaDurationMs) {
-          recordTrackDuration(nextTrackUri, state.currentTrackMetaDurationMs)
+          recordTrackDuration(nextTrackUri, state.currentTrackMetaDurationMs, state)
           if (
             isSafeSpotifyKey(meta?.requested_uri) &&
             meta!.requested_uri.startsWith('spotify:track:')
           ) {
-            recordTrackDuration(meta!.requested_uri, state.currentTrackMetaDurationMs)
+            recordTrackDuration(meta!.requested_uri, state.currentTrackMetaDurationMs, state)
           }
         }
       } else if (
@@ -1512,16 +1534,16 @@ export const handleSpotifyPlayerState = (
         for (const nextItem of state.queueNextTracks) {
           const nextRequestedUri = nextItem.metadata?.requested_uri
           if (typeof nextRequestedUri === 'string') {
-            recordTrackLinkAlias(nextItem.uri, nextRequestedUri)
+            recordTrackLinkAlias(nextItem.uri, nextRequestedUri, { state })
           }
           const nextMetaDur = nextItem.metadata?.duration
           if (nextMetaDur) {
-            recordTrackDuration(nextItem.uri, nextMetaDur)
+            recordTrackDuration(nextItem.uri, nextMetaDur, state)
             if (
               isSafeSpotifyKey(nextRequestedUri) &&
               nextRequestedUri.startsWith('spotify:track:')
             ) {
-              recordTrackDuration(nextRequestedUri, nextMetaDur)
+              recordTrackDuration(nextRequestedUri, nextMetaDur, state)
             }
           }
         }
@@ -1538,7 +1560,7 @@ export const handleSpotifyPlayerState = (
         requestedUri.startsWith('spotify:track:') &&
         requestedUri !== nextTrackUri
       ) {
-        recordTrackLinkAlias(nextTrackUri, requestedUri)
+        recordTrackLinkAlias(nextTrackUri, requestedUri, { state })
         const existingPlaying = Object.hasOwn(state.trackMap, nextTrackUri)
           ? state.trackMap[nextTrackUri]
           : undefined
