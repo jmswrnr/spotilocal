@@ -406,8 +406,22 @@ const makeSpotifyIpcEvent = (spotifyWin: FakeBrowserWindow, url = 'https://open.
   senderFrame: { parent: null, url }
 })
 
+const originalPlatform = process.platform
+const setPlatform = (platform: NodeJS.Platform) => {
+  Object.defineProperty(process, 'platform', { value: platform, configurable: true })
+}
+
 describe('main lifecycle, security, and crash recovery integration', () => {
+  let prevUncaughtListeners: Array<(...args: unknown[]) => void> = []
+  let prevRejectionListeners: Array<(...args: unknown[]) => void> = []
+
   beforeEach(() => {
+    prevUncaughtListeners = process.listeners('uncaughtException') as Array<
+      (...args: unknown[]) => void
+    >
+    prevRejectionListeners = process.listeners('unhandledRejection') as Array<
+      (...args: unknown[]) => void
+    >
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-19T12:00:00.000Z'))
     vi.resetModules()
@@ -417,9 +431,24 @@ describe('main lifecycle, security, and crash recovery integration', () => {
   })
 
   afterEach(() => {
+    setPlatform(originalPlatform)
     vi.unstubAllGlobals()
     vi.useRealTimers()
     vi.doUnmock('electron')
+    for (const listener of process.listeners('uncaughtException') as Array<
+      (...args: unknown[]) => void
+    >) {
+      if (!prevUncaughtListeners.includes(listener)) {
+        process.off('uncaughtException', listener)
+      }
+    }
+    for (const listener of process.listeners('unhandledRejection') as Array<
+      (...args: unknown[]) => void
+    >) {
+      if (!prevRejectionListeners.includes(listener)) {
+        process.off('unhandledRejection', listener)
+      }
+    }
   })
 
   it('H1: quitApplication waits for flushPendingHistoryWrite, flushAtomicWrites, and closeWebWidget before allowing quit even with re-entrant quit/window-all-closed', async () => {
@@ -545,6 +574,8 @@ describe('main lifecycle, security, and crash recovery integration', () => {
   })
 
   it('H3: tray blur debounce uses monotonic performance.now() and resists backward Date.now() jumps', async () => {
+    // Popover blur-hide debounce applies on macOS/Windows (Linux intentionally uses windowed mode).
+    setPlatform('darwin')
     const { settingsWin, tray } = await bootMain()
 
     // Advance monotonic clock past startup and show settings window
@@ -570,6 +601,20 @@ describe('main lifecycle, security, and crash recovery integration', () => {
     await vi.waitFor(() => {
       expect(settingsWin.isVisible()).toBe(true)
     })
+  })
+
+  it('uses windowed settings mode on Linux so blur does not auto-hide the settings window', async () => {
+    setPlatform('linux')
+    const { settingsWin, tray } = await bootMain()
+
+    await vi.advanceTimersByTimeAsync(1_000)
+    tray.emit('click')
+    await vi.waitFor(() => {
+      expect(settingsWin.isVisible()).toBe(true)
+    })
+
+    settingsWin.blur()
+    expect(settingsWin.isVisible()).toBe(true)
   })
 
   it('M3: will-prevent-unload prevents beforeunload blocking when hidden, logging out, or quitting, but allows it when visible & active', async () => {
