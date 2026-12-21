@@ -147,7 +147,7 @@ describe('Preferences App', () => {
     )
     expect(collapsedOffHtml).not.toContain('Allow fetching extra metadata')
     expect(collapsedOffHtml).not.toContain('Allow playback control')
-    expect(collapsedOffHtml).not.toContain('Allow catalogue search')
+    expect(collapsedOffHtml).not.toContain('Allow catalog search')
     expect(collapsedOffHtml).not.toContain('API playground')
 
     storeState.current = makeSettingsState({
@@ -170,7 +170,7 @@ describe('Preferences App', () => {
       /role="switch"[^>]*aria-checked="true"[^>]*>.*Allow playback control/
     )
     expect(expandedPartialHtml).toMatch(
-      /role="switch"[^>]*aria-checked="false"[^>]*>.*Allow catalogue search/
+      /role="switch"[^>]*aria-checked="false"[^>]*>.*Allow catalog search/
     )
     expect(expandedPartialHtml).toContain('API playground')
     expect(expandedPartialHtml).not.toMatch(/disabled=""[^>]*>.*API playground/)
@@ -185,7 +185,7 @@ describe('Preferences App', () => {
       /role="switch"[^>]*aria-checked="false"[^>]*>.*Allow playback control/
     )
     expect(portErrorHtml).toMatch(
-      /role="switch"[^>]*aria-checked="false"[^>]*>.*Allow catalogue search/
+      /role="switch"[^>]*aria-checked="false"[^>]*>.*Allow catalog search/
     )
   })
 })

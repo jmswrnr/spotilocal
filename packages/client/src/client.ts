@@ -274,7 +274,7 @@ export interface SpotilocalClient {
   transfer(deviceId: string, options?: SpotilocalTransferOptions): Promise<void>
   /** Queue management methods (`add`, `move`, `remove`, `clear`). */
   readonly queue: SpotilocalQueueController
-  /** Search Spotify's track catalogue (requires *Allow catalogue search* in Preferences). */
+  /** Search Spotify's track catalog (requires *Allow catalog search* in Preferences). */
   search(query: string, options?: SpotilocalSearchOptions): Promise<SpotilocalSearchResponse>
   /** Send a raw `SpotilocalCommand` payload to `POST /api/command`. */
   sendCommand(command: SpotilocalCommand, options?: SpotilocalRequestOptions): Promise<void>

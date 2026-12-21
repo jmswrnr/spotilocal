@@ -244,7 +244,8 @@ describe('SpotifySearchClient', () => {
     )
     await expect(client.search({ q: 'rotated' })).rejects.toMatchObject({
       status: 502,
-      code: 'search_unavailable'
+      code: 'search_unavailable',
+      message: 'Spotify catalog search query hash is no longer accepted by Spotify'
     })
 
     // Ref-counted deduplication: aborting caller #1 does NOT abort caller #2's shared fetch
@@ -299,13 +300,23 @@ describe('SpotifySearchClient', () => {
       () => fakeNow
     )
 
+    // 0. allowSearch === false rejects immediately before issuing a fetch
+    allowSearch = false
+    await expect(client.search({ q: 'disabled-preflight' })).rejects.toMatchObject({
+      status: 403,
+      code: 'feature_disabled',
+      message: 'Catalog search is disabled in Spotilocal Preferences'
+    })
+    allowSearch = true
+
     // 1. reset() after disabling allowSearch rejects connected caller with 403 feature_disabled (NOT AbortError)
     const pDisabled = client.search({ q: 'in-flight-disable' })
     allowSearch = false
     client.reset()
     await expect(pDisabled).rejects.toMatchObject({
       status: 403,
-      code: 'feature_disabled'
+      code: 'feature_disabled',
+      message: 'Catalog search is disabled in Spotilocal Preferences'
     })
     allowSearch = true
 
@@ -323,7 +334,8 @@ describe('SpotifySearchClient', () => {
     resolveLate500(makeJsonResponse('err', 500))
     await expect(pLate500).rejects.toMatchObject({
       status: 403,
-      code: 'feature_disabled'
+      code: 'feature_disabled',
+      message: 'Catalog search is disabled in Spotilocal Preferences'
     })
     allowSearch = true
 
@@ -391,6 +403,7 @@ describe('SpotifySearchClient', () => {
     await expect(client.search({ q: 'redir' })).rejects.toMatchObject({
       status: 502,
       code: 'upstream_error',
+      message: 'Spotify catalog search returned unexpected redirect (302)',
       upstreamStatus: 302
     })
 
@@ -399,6 +412,7 @@ describe('SpotifySearchClient', () => {
     await expect(client.search({ q: 'auth' })).rejects.toMatchObject({
       status: 502,
       code: 'upstream_auth_error',
+      message: 'Spotify rejected catalog search authorization (HTTP 401)',
       upstreamStatus: 401
     })
 
@@ -407,7 +421,37 @@ describe('SpotifySearchClient', () => {
     await expect(client.search({ q: 'err500' })).rejects.toMatchObject({
       status: 502,
       code: 'upstream_error',
+      message: 'Spotify catalog search returned HTTP 500',
       upstreamStatus: 500
+    })
+
+    // Network error, invalid JSON, non-object JSON, and missing tracksV2 -> 502 upstream_error
+    fetchMock.mockRejectedValueOnce(new Error('ECONNRESET'))
+    await expect(client.search({ q: 'net-err' })).rejects.toMatchObject({
+      status: 502,
+      code: 'upstream_error',
+      message: 'Failed to reach Spotify catalog search'
+    })
+
+    fetchMock.mockResolvedValueOnce(makeJsonResponse('{not-json', 200))
+    await expect(client.search({ q: 'bad-json' })).rejects.toMatchObject({
+      status: 502,
+      code: 'upstream_error',
+      message: 'Spotify catalog search returned invalid JSON'
+    })
+
+    fetchMock.mockResolvedValueOnce(makeJsonResponse([], 200))
+    await expect(client.search({ q: 'bad-shape' })).rejects.toMatchObject({
+      status: 502,
+      code: 'upstream_error',
+      message: 'Spotify catalog search returned unexpected response shape'
+    })
+
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ data: {} }, 200))
+    await expect(client.search({ q: 'no-tracks' })).rejects.toMatchObject({
+      status: 502,
+      code: 'upstream_error',
+      message: 'Spotify catalog search response did not include tracksV2'
     })
 
     // >2 MB response -> 502 upstream_error
@@ -416,7 +460,8 @@ describe('SpotifySearchClient', () => {
     )
     await expect(client.search({ q: 'huge' })).rejects.toMatchObject({
       status: 502,
-      code: 'upstream_error'
+      code: 'upstream_error',
+      message: 'Spotify catalog search response exceeded size limit'
     })
 
     // 429 cooldown blocks subsequent requests until retryAfterUntil expires
@@ -424,6 +469,7 @@ describe('SpotifySearchClient', () => {
     await expect(client.search({ q: 'rl-1' })).rejects.toMatchObject({
       status: 429,
       code: 'rate_limited',
+      message: 'Spotify rate limited catalog search',
       retryAfterMs: 15_000,
       upstreamStatus: 429
     })
@@ -463,7 +509,8 @@ describe('SpotifySearchClient', () => {
       const slowPromise = client.search({ q: 'slow-body' })
       const slowAssertion = expect(slowPromise).rejects.toMatchObject({
         status: 504,
-        code: 'upstream_timeout'
+        code: 'upstream_timeout',
+        message: 'Spotify catalog search timed out'
       })
       await vi.advanceTimersByTimeAsync(10_500)
       await slowAssertion
@@ -485,7 +532,8 @@ describe('SpotifySearchClient', () => {
     }
     await expect(client.search({ q: 'fanout-overflow' })).rejects.toMatchObject({
       status: 429,
-      code: 'rate_limited'
+      code: 'rate_limited',
+      message: 'Too many concurrent catalog searches'
     })
     for (const resolve of resolvers) {
       resolve(makeJsonResponse(makePathfinderResponse()))

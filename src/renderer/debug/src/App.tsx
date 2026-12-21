@@ -179,7 +179,7 @@ export const deriveDebugControlState = (
     : !isLoggedIn
       ? 'Not logged in to Spotify'
       : !hasSearchCap
-        ? 'Enable "Allow catalogue search" in Preferences'
+        ? 'Enable "Allow catalog search" in Preferences'
         : null
 
   return {
@@ -490,7 +490,7 @@ export default function App({
           <span
             className="cap-pill"
             title={
-              hasSearchCap ? 'Catalogue search enabled' : 'Catalogue search disabled in Preferences'
+              hasSearchCap ? 'Catalog search enabled' : 'Catalog search disabled in Preferences'
             }
           >
             <span className={`dot ${hasSearchCap ? 'on' : 'off'}`} />

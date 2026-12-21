@@ -1094,7 +1094,7 @@ export const App = ({ initialAdvancedOpen = false }: { initialAdvancedOpen?: boo
                         }
                       />
                       <ToggleRow
-                        label="Allow catalogue search"
+                        label="Allow catalog search"
                         title="Enables local HTTP track search (GET /api/search)"
                         checked={allowSearch}
                         onToggle={() =>

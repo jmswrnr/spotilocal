@@ -4193,6 +4193,20 @@ describe('web-widget HTTP & WebSocket server', () => {
       }
     })
 
+    // 3b. GET /api/search rejects feature_disabled with ACAO for allowed origins
+    const disabledSearch = await invokeExpress(app, '/api/search?q=test', {
+      origin: 'http://absolute'
+    })
+    expect(disabledSearch.status).toBe(403)
+    expect(disabledSearch.headers['access-control-allow-origin']).toBe('http://absolute')
+    expect(JSON.parse(disabledSearch.body)).toEqual({
+      ok: false,
+      error: {
+        code: 'feature_disabled',
+        message: 'Catalog search is disabled in Spotilocal Preferences'
+      }
+    })
+
     // 4. GET /api/search rejects cross-site missing-Origin probes with 403 forbidden_origin
     const crossSiteSearch = await invokeExpress(app, '/api/search?q=test', {
       'sec-fetch-site': 'cross-site'
@@ -4315,6 +4329,21 @@ describe('web-widget HTTP & WebSocket server', () => {
     expect(okSearch.headers['access-control-allow-origin']).toBe('http://localhost:5173')
     expect(JSON.parse(okSearch.body).query).toBe('daft punk')
     searchSpy.mockRestore()
+
+    // 11. Unexpected non-SpotifyApiError from GET /api/search maps to 502 upstream_error
+    const searchErrSpy = vi
+      .spyOn(spotifySearchClient, 'search')
+      .mockRejectedValueOnce(new Error('unexpected failure'))
+    const errSearch = await invokeExpress(app, '/api/search?q=boom')
+    expect(errSearch.status).toBe(502)
+    expect(JSON.parse(errSearch.body)).toEqual({
+      ok: false,
+      error: {
+        code: 'upstream_error',
+        message: 'Unexpected error executing catalog search'
+      }
+    })
+    searchErrSpy.mockRestore()
   })
 
   it('supports opt-in ?devices=true on HTTP/WS gated on allowPlaybackControl, excludes localDeviceId via hobs_ prefix, clears immediately when disabled, and accepts transfer via /api/command', async () => {
@@ -4651,7 +4680,10 @@ describe('web-widget HTTP & WebSocket server', () => {
     }))
     const searchRes = await inFlightSearch
     expect(searchRes.status).toBe(403)
-    expect(JSON.parse(searchRes.body).error.code).toBe('feature_disabled')
+    expect(JSON.parse(searchRes.body).error).toEqual({
+      code: 'feature_disabled',
+      message: 'Catalog search is disabled in Spotilocal Preferences'
+    })
 
     // 2. POST /api/command rejects with 403 feature_disabled if allowPlaybackControl flips OFF before body finishes streaming
     const execSpy = vi.spyOn(spotifyCommandController, 'execute')

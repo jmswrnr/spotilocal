@@ -272,7 +272,7 @@ export class SpotifySearchClient {
       throw new SpotifyApiError(
         403,
         'feature_disabled',
-        'Catalogue search is disabled in Spotilocal Preferences'
+        'Catalog search is disabled in Spotilocal Preferences'
       )
     }
     if (state.isLoggedIn === false) {
@@ -305,7 +305,7 @@ export class SpotifySearchClient {
       throw new SpotifyApiError(
         403,
         'feature_disabled',
-        'Catalogue search is disabled in Spotilocal Preferences'
+        'Catalog search is disabled in Spotilocal Preferences'
       )
     }
     if (state.isLoggedIn === false) {
@@ -352,7 +352,7 @@ export class SpotifySearchClient {
         this.inFlight.delete(cacheKey)
       }
       if (this.inFlight.size >= MAX_IN_FLIGHT_SEARCHES) {
-        throw new SpotifyApiError(429, 'rate_limited', 'Too many concurrent catalogue searches', {
+        throw new SpotifyApiError(429, 'rate_limited', 'Too many concurrent catalog searches', {
           retryAfterMs: 1_000
         })
       }
@@ -457,7 +457,7 @@ export class SpotifySearchClient {
         throw new SpotifyApiError(
           502,
           'upstream_error',
-          `Spotify catalogue search returned unexpected redirect (${response.status})`,
+          `Spotify catalog search returned unexpected redirect (${response.status})`,
           { upstreamStatus: response.status }
         )
       }
@@ -470,7 +470,7 @@ export class SpotifySearchClient {
         if (this.generation === expectedGen) {
           this.retryAfterUntil = this.nowMs() + retryAfterMs
         }
-        throw new SpotifyApiError(429, 'rate_limited', 'Spotify rate limited catalogue search', {
+        throw new SpotifyApiError(429, 'rate_limited', 'Spotify rate limited catalog search', {
           retryAfterMs,
           upstreamStatus: 429
         })
@@ -487,7 +487,7 @@ export class SpotifySearchClient {
         throw new SpotifyApiError(
           502,
           'upstream_auth_error',
-          `Spotify rejected catalogue search authorization (HTTP ${response.status})`,
+          `Spotify rejected catalog search authorization (HTTP ${response.status})`,
           { upstreamStatus: response.status }
         )
       }
@@ -497,7 +497,7 @@ export class SpotifySearchClient {
         throw new SpotifyApiError(
           502,
           'upstream_error',
-          `Spotify catalogue search returned HTTP ${response.status}`,
+          `Spotify catalog search returned HTTP ${response.status}`,
           { upstreamStatus: response.status }
         )
       }
@@ -508,7 +508,7 @@ export class SpotifySearchClient {
         throw error
       }
       if (timedOut) {
-        throw new SpotifyApiError(504, 'upstream_timeout', 'Spotify catalogue search timed out')
+        throw new SpotifyApiError(504, 'upstream_timeout', 'Spotify catalog search timed out')
       }
       if (this.generation !== expectedGen) {
         this.throwResetError()
@@ -519,7 +519,7 @@ export class SpotifySearchClient {
         throw abortErr
       }
       logger.warn('spotify-search', 'Pathfinder search network error', error)
-      throw new SpotifyApiError(502, 'upstream_error', 'Failed to reach Spotify catalogue search')
+      throw new SpotifyApiError(502, 'upstream_error', 'Failed to reach Spotify catalog search')
     } finally {
       clearTimeout(timer)
     }
@@ -532,7 +532,7 @@ export class SpotifySearchClient {
       throw new SpotifyApiError(
         502,
         'upstream_error',
-        'Spotify catalogue search response exceeded size limit'
+        'Spotify catalog search response exceeded size limit'
       )
     }
 
@@ -543,7 +543,7 @@ export class SpotifySearchClient {
       throw new SpotifyApiError(
         502,
         'upstream_error',
-        'Spotify catalogue search returned invalid JSON'
+        'Spotify catalog search returned invalid JSON'
       )
     }
 
@@ -551,7 +551,7 @@ export class SpotifySearchClient {
       throw new SpotifyApiError(
         502,
         'upstream_error',
-        'Spotify catalogue search returned unexpected response shape'
+        'Spotify catalog search returned unexpected response shape'
       )
     }
 
@@ -564,7 +564,7 @@ export class SpotifySearchClient {
       throw new SpotifyApiError(
         502,
         'search_unavailable',
-        'Spotify catalogue search query hash is no longer accepted by Spotify'
+        'Spotify catalog search query hash is no longer accepted by Spotify'
       )
     }
 
@@ -575,7 +575,7 @@ export class SpotifySearchClient {
       throw new SpotifyApiError(
         502,
         'upstream_error',
-        'Spotify catalogue search response did not include tracksV2'
+        'Spotify catalog search response did not include tracksV2'
       )
     }
 

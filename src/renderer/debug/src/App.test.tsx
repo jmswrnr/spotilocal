@@ -126,6 +126,7 @@ describe('Debug widget device picker & control gates', () => {
     expect(disabledDerived.canControlDevices).toBe(false)
     expect(disabledDerived.effectiveTargetDevice).toBeNull()
     expect(disabledDerived.deviceLockReason).toBe('Enable "Allow playback control" in Preferences')
+    expect(disabledDerived.searchLockReason).toBe('Enable "Allow catalog search" in Preferences')
 
     const loggedOutDerived = deriveDebugControlState(
       idleState,
@@ -144,6 +145,7 @@ describe('Debug widget device picker & control gates', () => {
     const health = makeHealth()
 
     const html = renderToStaticMarkup(<App initialState={idleState} initialHealth={health} />)
+    expect(html).toContain('title="Catalog search enabled"')
     expect(html).toContain('Devices (3)')
     expect(html).toContain('Living Room')
     expect(html).toContain('Vol 40%')
@@ -198,6 +200,7 @@ describe('Debug widget device picker & control gates', () => {
       />
     )
     expect(lockedHtml).toContain('Enable &quot;Allow playback control&quot; in Preferences')
+    expect(lockedHtml).toContain('title="Catalog search disabled in Preferences"')
     expect(lockedHtml).not.toContain('device-list')
   })
 

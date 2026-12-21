@@ -1771,7 +1771,7 @@ app.all('/api/command', applyStrictControlCors, (_req, res) => {
   sendApiError(res, 405, 'method_not_allowed', 'Use POST /api/command')
 })
 
-// --- Catalogue track search (`GET /api/search`) ---
+// --- Catalog track search (`GET /api/search`) ---
 
 app.options('/api/search', applyStrictControlCors, (_req, res) => {
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS')
@@ -1791,7 +1791,7 @@ app.get('/api/search', applyStrictControlCors, async (req, res) => {
       res,
       403,
       'feature_disabled',
-      'Catalogue search is disabled in Spotilocal Preferences'
+      'Catalog search is disabled in Spotilocal Preferences'
     )
     return
   }
@@ -1852,7 +1852,7 @@ app.get('/api/search', applyStrictControlCors, async (req, res) => {
       return
     }
     logger.warn('web-widget', 'Unexpected error executing /api/search', error)
-    sendApiError(res, 502, 'upstream_error', 'Unexpected error executing catalogue search')
+    sendApiError(res, 502, 'upstream_error', 'Unexpected error executing catalog search')
   }
 })
 
