@@ -3,7 +3,10 @@ import {
   SPOTILOCAL_DEFAULT_PORT,
   SPOTILOCAL_SCHEMA_VERSION,
   SpotilocalAlbumMeta,
+  SpotilocalApiErrorCode,
+  SpotilocalApiErrorResponse,
   SpotilocalArtistMeta,
+  SpotilocalConnectDevice,
   SpotilocalContextMeta,
   SpotilocalCurrent,
   SpotilocalHealthResponse,
@@ -17,6 +20,7 @@ import {
   UserExposedState
 } from '@shared/types/state'
 import { applicationStore, userStateSlice } from './state'
+import { app as electronApp } from 'electron'
 import express from 'express'
 import http from 'node:http'
 import getPort from 'get-port'
@@ -26,6 +30,7 @@ import { is } from '@electron-toolkit/utils'
 import { join } from 'node:path'
 import { shallow } from 'zustand/shallow'
 import { logger } from './logger'
+import { resolveSafeDevRendererOrigin } from './security'
 import {
   getActiveTransitionRawTrackUris,
   getPlayingTrackUris,
@@ -44,6 +49,10 @@ import {
   SpotilocalWaveformWire,
   TrackDemandTarget
 } from './spotify/extended-metadata'
+import { SpotifyApiError } from './spotify/api-error'
+import { spotifyCommandController } from './spotify/commands'
+import { spotifySearchClient } from './spotify/search'
+import { spotifySession } from './spotify/session'
 
 const BIND_HOST = '127.0.0.1'
 const WS_PING_INTERVAL_MS = 30_000
@@ -61,6 +70,7 @@ const COLD_HTTP_META_WAIT_MS = 1_500
 
 const EMPTY_QUEUE: SpotilocalQueueItem[] = []
 const EMPTY_PREVIOUS: SpotilocalHistoryItem[] = []
+const EMPTY_DEVICES: SpotilocalConnectDevice[] = []
 const strippedQueueItemCache = new WeakMap<SpotilocalQueueItem, SpotilocalQueueItem>()
 
 const ALL_META_FIELDS: readonly SpotilocalMetaField[] = [
@@ -129,7 +139,25 @@ export type WireMetaPatch = {
   }
 }
 
-type WireStateWithMeta = UserExposedState & { meta?: WireMeta }
+type WireStateWithMeta = UserExposedState & {
+  devices?: SpotilocalConnectDevice[]
+  meta?: WireMeta
+}
+
+const buildWireState = (
+  projected: UserExposedState,
+  devices: SpotilocalConnectDevice[] | undefined,
+  meta: WireMeta | undefined
+): WireStateWithMeta => {
+  if (devices === undefined && meta === undefined) {
+    return projected
+  }
+  return {
+    ...projected,
+    ...(devices !== undefined ? { devices } : {}),
+    ...(meta !== undefined ? { meta } : {})
+  }
+}
 
 const stripQueueTransition = (item: SpotilocalQueueItem): SpotilocalQueueItem => {
   if (item.transitionIn === null) {
@@ -148,6 +176,7 @@ export type StateProjectionOptions = {
   curves: boolean
   queue: number
   previous: number
+  devices: boolean
   meta: Partial<Record<SpotilocalMetaField, SpotilocalMetaScope>> | null
   waveformBins: number | null
   hasTimelines: boolean
@@ -272,6 +301,7 @@ export const parseStateQueryOptions = (
   const curves = transitions && searchParams.get('curves')?.trim().toLowerCase() === 'true'
   const queue = parseListLimit(searchParams.get('queue'))
   const previous = parseListLimit(searchParams.get('previous') ?? searchParams.get('history'))
+  const devices = searchParams.get('devices')?.trim().toLowerCase() === 'true'
   const meta = parseMetaQuery(searchParams.get('meta'), disablePatches)
   const waveformBins = meta ? parseWaveformBins(searchParams.get('waveformBins')) : null
   const hasTimelines = Boolean(meta && (meta.waveform || meta.beats || meta.vocals))
@@ -279,12 +309,13 @@ export const parseStateQueryOptions = (
   const metaProjectionKey = meta
     ? `t=${transitions ? 1 : 0}|q=${queue}|p=${previous}|m=${metaSuffix}`
     : ''
-  const projectionKey = `t=${transitions ? 1 : 0}|c=${curves ? 1 : 0}|q=${queue}|p=${previous}|m=${metaSuffix}`
+  const projectionKey = `t=${transitions ? 1 : 0}|c=${curves ? 1 : 0}|q=${queue}|p=${previous}|d=${devices ? 1 : 0}|m=${metaSuffix}`
   return {
     transitions,
     curves,
     queue,
     previous,
+    devices,
     meta,
     waveformBins,
     hasTimelines,
@@ -303,6 +334,48 @@ const parseUrlSearchParams = (rawUrl: string | undefined): URLSearchParams => {
 
 const arrayShallowEqual = <T>(a: readonly T[], b: readonly T[]): boolean =>
   a.length === b.length && a.every((item, idx) => Object.is(item, b[idx]))
+
+const connectDeviceEqual = (a: SpotilocalConnectDevice, b: SpotilocalConnectDevice): boolean =>
+  a.id === b.id &&
+  a.name === b.name &&
+  a.type === b.type &&
+  a.volume === b.volume &&
+  a.supportsVolume === b.supportsVolume &&
+  a.isActive === b.isActive &&
+  a.isRestricted === b.isRestricted
+
+const connectDevicesEqual = (
+  a: readonly SpotilocalConnectDevice[],
+  b: readonly SpotilocalConnectDevice[]
+): boolean =>
+  a === b || (a.length === b.length && a.every((item, idx) => connectDeviceEqual(item, b[idx])))
+
+export const projectConnectDevices = (
+  appState: ApplicationState,
+  options: StateProjectionOptions,
+  prevDevices?: SpotilocalConnectDevice[]
+): SpotilocalConnectDevice[] | undefined => {
+  if (!options.devices) {
+    return undefined
+  }
+  if (!appState.userSettings.allowPlaybackControl || appState.isLoggedIn === false) {
+    return EMPTY_DEVICES
+  }
+  const rawDevices = appState.connectDevices
+  if (!rawDevices || rawDevices.length === 0) {
+    return EMPTY_DEVICES
+  }
+  const filtered = spotifySession.hasLocalDeviceIdentity()
+    ? rawDevices.filter((device) => !spotifySession.matchAndPromoteLocalDeviceId(device.id))
+    : rawDevices
+  if (filtered.length === 0) {
+    return EMPTY_DEVICES
+  }
+  if (prevDevices && connectDevicesEqual(prevDevices, filtered)) {
+    return prevDevices
+  }
+  return filtered
+}
 
 const transitionCoreEqual = (
   a: SpotilocalTransition | null,
@@ -1142,14 +1215,26 @@ export const diffWireMeta = (prev: WireMeta, next: WireMeta): WireMetaPatch | nu
 
 const LOCAL_HOST_HEADER_RE = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i
 const LOCAL_WS_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i
-const ALLOWED_WIDGET_ASSET_RE = /^\/assets\/web-widget-[A-Za-z0-9_-]+\.(js|css)$/
-const DEV_WIDGET_PATH_RE = /^\/(@vite|@react-refresh|src\/renderer\/web-widget|node_modules)\//
+const ALLOWED_WIDGET_ASSET_RE = /^\/assets\/(?:web-widget|debug)-[A-Za-z0-9_-]+\.(js|css)$/
+const DEV_WIDGET_PATH_RE =
+  /^\/(@vite|@react-refresh|src\/renderer\/(?:web-widget|debug)|(?:web-widget|debug)\/src|node_modules)\//
 
 export const isAllowedLocalHostHeader = (hostHeader: string | undefined): boolean => {
   if (!hostHeader) {
     return false
   }
   return LOCAL_HOST_HEADER_RE.test(hostHeader.trim())
+}
+
+const getSafeDevRendererOrigin = (): string | null => {
+  try {
+    if (!is.dev || electronApp?.isPackaged) {
+      return null
+    }
+    return resolveSafeDevRendererOrigin(process.env['ELECTRON_RENDERER_URL'])
+  } catch {
+    return null
+  }
 }
 
 export const isAllowedWebSocketOrigin = (originHeader: string | undefined): boolean => {
@@ -1159,28 +1244,51 @@ export const isAllowedWebSocketOrigin = (originHeader: string | undefined): bool
   if (!trimmed || trimmed === 'null' || trimmed.toLowerCase() === 'http://absolute') {
     return true
   }
-  if (LOCAL_WS_ORIGIN_RE.test(trimmed)) {
-    return true
-  }
-  if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
-    try {
-      return new URL(trimmed).origin === new URL(process.env['ELECTRON_RENDERER_URL']).origin
-    } catch {
+  return LOCAL_WS_ORIGIN_RE.test(trimmed)
+}
+
+/**
+ * Stricter origin check for playback control (`POST /api/command`) and search (`GET /api/search`).
+ * - Allows localhost / 127.0.0.1 / [::1] and OBS Studio Local file (`http://absolute`).
+ * - Rejects `Origin: null` (blocks `<iframe sandbox>` on public websites) and empty `Origin: ""`.
+ * - When `Origin` is absent (curl/Node/Streamer.bot), still rejects `Sec-Fetch-Site: cross-site`
+ *   to prevent cross-site `<img>`/`<script>`/`no-cors` probes from hitting `GET /api/search`.
+ */
+export const isAllowedLocalControlOrigin = (
+  originHeader: string | undefined,
+  secFetchSiteHeader?: string | string[]
+): boolean => {
+  if (originHeader === undefined) {
+    const rawFetchSite = Array.isArray(secFetchSiteHeader)
+      ? secFetchSiteHeader[0]
+      : secFetchSiteHeader
+    if (typeof rawFetchSite === 'string' && rawFetchSite.trim().toLowerCase() === 'cross-site') {
       return false
     }
+    return true
   }
-  return false
+  const trimmed = originHeader.trim()
+  if (!trimmed || trimmed.toLowerCase() === 'null') {
+    return false
+  }
+  if (trimmed.toLowerCase() === 'http://absolute') {
+    return true
+  }
+  return LOCAL_WS_ORIGIN_RE.test(trimmed)
 }
 
 export const isAllowedWidgetStaticPath = (pathname: string): boolean =>
   pathname === '/web-widget' ||
   pathname === '/web-widget/' ||
   pathname === '/web-widget/index.html' ||
+  pathname === '/debug' ||
+  pathname === '/debug/' ||
+  pathname === '/debug/index.html' ||
   ALLOWED_WIDGET_ASSET_RE.test(pathname) ||
-  (is.dev && DEV_WIDGET_PATH_RE.test(pathname))
+  (is.dev && !electronApp?.isPackaged && DEV_WIDGET_PATH_RE.test(pathname))
 
 export const buildWidgetCsp = (port: string | number): string =>
-  `connect-src ws://localhost:${port} ws://127.0.0.1:${port} ws://[::1]:${port}; default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.scdn.co https://*.spotifycdn.com`
+  `connect-src http://localhost:${port} http://127.0.0.1:${port} http://[::1]:${port} ws://localhost:${port} ws://127.0.0.1:${port} ws://[::1]:${port}; default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.scdn.co https://*.spotifycdn.com`
 
 const USER_STATE_KEYS: ReadonlyArray<keyof UserExposedState> = [
   'schemaVersion',
@@ -1283,6 +1391,86 @@ app.options(['/health', '/api/state'], (req, res) => {
   res.sendStatus(204)
 })
 
+const sendApiError = (
+  res: express.Response,
+  status: number,
+  code: SpotilocalApiErrorCode,
+  message: string,
+  extra?: { retryAfterMs?: number; upstreamStatus?: number }
+) => {
+  if (res.headersSent || res.writableEnded || res.destroyed) {
+    return
+  }
+  if (status === 429 && extra?.retryAfterMs !== undefined) {
+    res.setHeader('Retry-After', String(Math.max(1, Math.ceil(extra.retryAfterMs / 1000))))
+  }
+  const payload: SpotilocalApiErrorResponse = {
+    ok: false,
+    error: {
+      code,
+      message,
+      ...(extra?.retryAfterMs !== undefined ? { retryAfterMs: extra.retryAfterMs } : {}),
+      ...(extra?.upstreamStatus !== undefined ? { upstreamStatus: extra.upstreamStatus } : {})
+    }
+  }
+  res.status(status).json(payload)
+}
+
+const applyStrictControlCors: express.RequestHandler = (req, res, next) => {
+  res.setHeader('Vary', 'Origin')
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('Cache-Control', 'no-store')
+  const rawOrigin = req.headers.origin
+  const originHeader = typeof rawOrigin === 'string' ? rawOrigin : undefined
+  if (!isAllowedLocalControlOrigin(originHeader, req.headers['sec-fetch-site'])) {
+    sendApiError(
+      res,
+      403,
+      'forbidden_origin',
+      'Origin is not allowed for playback control or search (use localhost, OBS Local file, or a non-browser client)'
+    )
+    return
+  }
+  const trimmedOrigin = originHeader?.trim()
+  if (trimmedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', trimmedOrigin)
+  }
+  next()
+}
+
+const isJsonContentType = (contentTypeHeader: string | undefined): boolean => {
+  if (typeof contentTypeHeader !== 'string') {
+    return false
+  }
+  const mediaType = contentTypeHeader.split(';')[0]?.trim().toLowerCase()
+  return mediaType === 'application/json'
+}
+
+const commandJsonParser = express.json({ limit: '16kb', strict: true })
+
+const handleCommandJsonParseError: express.ErrorRequestHandler = (err, _req, res, _next) => {
+  if (res.headersSent || res.writableEnded || res.destroyed) {
+    return
+  }
+  const errorObj = err as { type?: string; status?: number }
+  if (errorObj?.type === 'entity.too.large' || errorObj?.status === 413) {
+    sendApiError(res, 413, 'payload_too_large', 'Command JSON payload exceeds 16 KB limit')
+    return
+  }
+  if (errorObj?.type === 'charset.unsupported' || errorObj?.type === 'encoding.unsupported') {
+    sendApiError(res, 415, 'unsupported_media_type', 'Unsupported charset or content encoding')
+    return
+  }
+  if (errorObj?.type === 'request.aborted') {
+    return
+  }
+  if (errorObj?.type === 'entity.parse.failed' || errorObj?.status === 400) {
+    sendApiError(res, 400, 'invalid_request', 'Malformed JSON body')
+    return
+  }
+  sendApiError(res, 400, 'invalid_request', 'Invalid request body')
+}
+
 app.get('/health', (req, res) => {
   applyLocalCorsHeaders(req, res)
   res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -1296,7 +1484,9 @@ app.get('/health', (req, res) => {
     isPlaying: state.isPlaying,
     capabilities: {
       extraMetadata: Boolean(state.userSettings.allowExtraMetadata),
-      passiveLyrics: true
+      passiveLyrics: true,
+      playbackControl: Boolean(state.userSettings.allowPlaybackControl),
+      search: Boolean(state.userSettings.allowSearch)
     }
   }
   res.json(payload)
@@ -1400,8 +1590,11 @@ app.get('/api/state', (req, res) => {
       return
     }
     const projected = projectUserState(lastHealthyState, options)
+    const projectedDevices = options.devices
+      ? resolveEffectiveConnectDevices(applicationStore.getState())
+      : undefined
     const meta = projectWireMeta(lastHealthyState, options)
-    const payload: WireStateWithMeta = meta ? { ...projected, meta } : projected
+    const payload = buildWireState(projected, projectedDevices, meta)
     res.json(payload)
   }
 
@@ -1504,6 +1697,170 @@ app.get('/api/state', (req, res) => {
   })
 })
 
+// --- Playback control & queue mutations (`POST /api/command`) ---
+
+app.options('/api/command', applyStrictControlCors, (_req, res) => {
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS')
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
+  res.setHeader('Access-Control-Max-Age', '600')
+  res.sendStatus(204)
+})
+
+app.post(
+  '/api/command',
+  applyStrictControlCors,
+  (_req, res, next) => {
+    if (!applicationStore.getState().userSettings.allowPlaybackControl) {
+      sendApiError(
+        res,
+        403,
+        'feature_disabled',
+        'Playback control is disabled in Spotilocal Preferences'
+      )
+      return
+    }
+    next()
+  },
+  (req, res, next) => {
+    const rawContentType = req.headers['content-type']
+    const contentType = Array.isArray(rawContentType) ? rawContentType[0] : rawContentType
+    if (!isJsonContentType(contentType)) {
+      sendApiError(
+        res,
+        415,
+        'unsupported_media_type',
+        'POST /api/command requires Content-Type: application/json'
+      )
+      return
+    }
+    next()
+  },
+  commandJsonParser,
+  handleCommandJsonParseError,
+  async (req, res) => {
+    if (!applicationStore.getState().userSettings.allowPlaybackControl) {
+      sendApiError(
+        res,
+        403,
+        'feature_disabled',
+        'Playback control is disabled in Spotilocal Preferences'
+      )
+      return
+    }
+    try {
+      await spotifyCommandController.execute(req.body)
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        res.status(200).json({ ok: true })
+      }
+    } catch (error) {
+      if (error instanceof SpotifyApiError) {
+        sendApiError(res, error.status, error.code, error.message, {
+          retryAfterMs: error.retryAfterMs,
+          upstreamStatus: error.upstreamStatus
+        })
+        return
+      }
+      logger.warn('web-widget', 'Unexpected error executing /api/command', error)
+      sendApiError(res, 502, 'upstream_error', 'Unexpected error executing playback command')
+    }
+  }
+)
+
+app.all('/api/command', applyStrictControlCors, (_req, res) => {
+  res.setHeader('Allow', 'POST, OPTIONS')
+  sendApiError(res, 405, 'method_not_allowed', 'Use POST /api/command')
+})
+
+// --- Catalogue track search (`GET /api/search`) ---
+
+app.options('/api/search', applyStrictControlCors, (_req, res) => {
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS')
+  res.setHeader('Access-Control-Max-Age', '600')
+  res.sendStatus(204)
+})
+
+// Explicitly reject HEAD before app.get so Express 4 does not trigger upstream Pathfinder calls on HEAD.
+app.head('/api/search', applyStrictControlCors, (_req, res) => {
+  res.setHeader('Allow', 'GET, OPTIONS')
+  sendApiError(res, 405, 'method_not_allowed', 'Use GET /api/search')
+})
+
+app.get('/api/search', applyStrictControlCors, async (req, res) => {
+  if (!applicationStore.getState().userSettings.allowSearch) {
+    sendApiError(
+      res,
+      403,
+      'feature_disabled',
+      'Catalogue search is disabled in Spotilocal Preferences'
+    )
+    return
+  }
+
+  if (res.destroyed || res.writableEnded) {
+    return
+  }
+
+  const abortController = new AbortController()
+  let settled = false
+  const cleanup = () => {
+    req.off?.('close', onReqClose)
+    res.off?.('close', onResClose)
+  }
+  const abortIfDisconnected = () => {
+    if (!settled && !abortController.signal.aborted) {
+      abortController.abort()
+    }
+  }
+  const onReqClose = () => {
+    if (!req.complete || res.destroyed) {
+      abortIfDisconnected()
+    }
+  }
+  const onResClose = () => {
+    if (!res.writableEnded) {
+      abortIfDisconnected()
+    }
+  }
+  req.on?.('close', onReqClose)
+  res.on?.('close', onResClose)
+
+  try {
+    const result = await spotifySearchClient.search(
+      {
+        q: req.query?.q,
+        limit: req.query?.limit,
+        offset: req.query?.offset
+      },
+      { signal: abortController.signal }
+    )
+    settled = true
+    cleanup()
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+      res.status(200).json(result)
+    }
+  } catch (error) {
+    settled = true
+    cleanup()
+    if (abortController.signal.aborted || res.destroyed || res.writableEnded) {
+      return
+    }
+    if (error instanceof SpotifyApiError) {
+      sendApiError(res, error.status, error.code, error.message, {
+        retryAfterMs: error.retryAfterMs,
+        upstreamStatus: error.upstreamStatus
+      })
+      return
+    }
+    logger.warn('web-widget', 'Unexpected error executing /api/search', error)
+    sendApiError(res, 502, 'upstream_error', 'Unexpected error executing catalogue search')
+  }
+})
+
+app.all('/api/search', applyStrictControlCors, (_req, res) => {
+  res.setHeader('Allow', 'GET, OPTIONS')
+  sendApiError(res, 405, 'method_not_allowed', 'Use GET /api/search')
+})
+
 app.use((req, res, next) => {
   // Check req.path (never req.url) so query strings like `?web-widget` cannot bypass the allowlist.
   if (!isAllowedWidgetStaticPath(req.path)) {
@@ -1525,15 +1882,18 @@ export const buildDevRendererRedirectUrl = (
 ): string => {
   const params = parseUrlSearchParams(rawUrl)
   params.set('__wsport', String(port))
-  return `${rendererUrl}${reqPath}?${params.toString()}`
+  const normalizedBase = rendererUrl.replace(/\/+$/, '')
+  const normalizedPath =
+    reqPath === '/web-widget' ? '/web-widget/' : reqPath === '/debug' ? '/debug/' : reqPath
+  return `${normalizedBase}${normalizedPath}?${params.toString()}`
 }
 
-const devRendererUrl = process.env['ELECTRON_RENDERER_URL']
-if (is.dev && devRendererUrl) {
+const devRendererOrigin = getSafeDevRendererOrigin()
+if (devRendererOrigin) {
   app.use((req, res) => {
     const boundPort = (server.address() as AddressInfo | null)?.port
     const port = boundPort || applicationStore.getState().userSettings.webWidgetPort
-    res.redirect(307, buildDevRendererRedirectUrl(devRendererUrl, req.path, req.url, port))
+    res.redirect(307, buildDevRendererRedirectUrl(devRendererOrigin, req.path, req.url, port))
   })
 } else {
   app.use(express.static(join(__dirname, '../renderer')))
@@ -1582,6 +1942,7 @@ type ClientSubscription = {
   disablePatches: boolean
   options: StateProjectionOptions
   lastProjected?: UserExposedState
+  lastDevices?: SpotilocalConnectDevice[]
   lastMetaSnapshot?: WireMeta
 }
 
@@ -1592,6 +1953,20 @@ const clientSubscriptions = new WeakMap<WebSocket, ClientSubscription>()
 const DEFAULT_SUBSCRIPTION_OPTIONS: StateProjectionOptions = parseStateQueryOptions(
   new URLSearchParams()
 )
+const DEVICES_PROJECTION_OPTIONS: StateProjectionOptions = parseStateQueryOptions(
+  new URLSearchParams('devices=true')
+)
+let lastProjectedConnectDevices: SpotilocalConnectDevice[] = EMPTY_DEVICES
+
+const resolveEffectiveConnectDevices = (appState: ApplicationState): SpotilocalConnectDevice[] => {
+  const next = projectConnectDevices(
+    appState,
+    DEVICES_PROJECTION_OPTIONS,
+    lastProjectedConnectDevices
+  )!
+  lastProjectedConnectDevices = next
+  return next
+}
 
 const collectQueuePreresolveUris = (appState: ApplicationState): string[] => {
   const nextTracks = appState.queueNextTracks
@@ -2111,10 +2486,11 @@ wss.on('connection', (ws, req) => {
   if (ws.readyState === WebSocket.OPEN) {
     try {
       const projected = projectUserState(lastHealthyState, options)
+      const projectedDevices = options.devices
+        ? resolveEffectiveConnectDevices(applicationStore.getState())
+        : undefined
       const projectedMeta = projectWireMeta(lastHealthyState, options)
-      const value: WireStateWithMeta = projectedMeta
-        ? { ...projected, meta: projectedMeta }
-        : projected
+      const value = buildWireState(projected, projectedDevices, projectedMeta)
       ws.send(
         JSON.stringify({
           command: 'state',
@@ -2122,6 +2498,7 @@ wss.on('connection', (ws, req) => {
         })
       )
       subscription.lastProjected = projected
+      subscription.lastDevices = projectedDevices
       subscription.lastMetaSnapshot = projectedMeta
       initializedClients.add(ws)
     } catch (error) {
@@ -2145,6 +2522,7 @@ const broadcastMetaUpdate = () => {
   }
 
   // Memoize projected meta per `metaProjectionKey`, and serialized meta-only patch per `(metaProjectionKey, lastMetaRef)`.
+  const effectiveDevices = resolveEffectiveConnectDevices(applicationStore.getState())
   const metaByKey = new Map<string, WireMeta | undefined>()
   const patchPayloadByKeyAndPrev = new Map<string, WeakMap<WireMeta, string | null>>()
   const fullPayloadByKey = new Map<string, string>()
@@ -2197,6 +2575,8 @@ const broadcastMetaUpdate = () => {
 
     try {
       let payload: string | null = null
+      let sentFullState = false
+      const nextDevices = subscription.options.devices ? effectiveDevices : undefined
       if (subscription.disablePatches || !prevMeta) {
         if (prevMeta && !diffWireMeta(prevMeta, nextMeta)) {
           subscription.lastMetaSnapshot = nextMeta
@@ -2212,10 +2592,11 @@ const broadcastMetaUpdate = () => {
           )
           payload = JSON.stringify({
             command: 'state',
-            value: { ...projected, meta: nextMeta }
+            value: buildWireState(projected, nextDevices, nextMeta)
           })
           fullPayloadByKey.set(fullKey, payload)
         }
+        sentFullState = true
       } else {
         let byPrev = patchPayloadByKeyAndPrev.get(mKey)
         if (!byPrev) {
@@ -2251,6 +2632,9 @@ const broadcastMetaUpdate = () => {
         continue
       }
       client.send(payload)
+      if (sentFullState) {
+        subscription.lastDevices = nextDevices
+      }
       subscription.lastMetaSnapshot = nextMeta
     } catch (error) {
       initializedClients.delete(client)
@@ -2363,6 +2747,122 @@ extendedMetadataCache.subscribe(() => {
   scheduleMetaBroadcast()
 })
 
+const broadcastDevicesUpdate = () => {
+  const nextDevices = resolveEffectiveConnectDevices(applicationStore.getState())
+  if (wss.clients.size === 0) {
+    return
+  }
+
+  let patchPayload: string | null = null
+  const fullPayloadByKey = new Map<string, string>()
+  const metaByKey = new Map<string, WireMeta | undefined>()
+  let terminatedAny = false
+
+  for (const client of wss.clients) {
+    if (client.readyState !== WebSocket.OPEN) {
+      continue
+    }
+    const subscription = clientSubscriptions.get(client)
+    if (!subscription || !subscription.options.devices) {
+      continue
+    }
+    const maxBufferedBytes = getMaxBufferedBytes(subscription)
+    if (client.bufferedAmount > maxBufferedBytes) {
+      logger.warn('web-widget', 'Terminating slow WebSocket consumer exceeding backpressure limit')
+      initializedClients.delete(client)
+      clientSubscriptions.delete(client)
+      client.terminate()
+      terminatedAny = true
+      continue
+    }
+
+    const isInitializedClient =
+      initializedClients.has(client) && Boolean(subscription.lastProjected)
+    if (!isInitializedClient) {
+      continue
+    }
+
+    if (
+      subscription.lastDevices !== undefined &&
+      connectDevicesEqual(subscription.lastDevices, nextDevices)
+    ) {
+      subscription.lastDevices = nextDevices
+      continue
+    }
+
+    try {
+      let payload: string
+      let nextMeta = subscription.lastMetaSnapshot
+      if (subscription.disablePatches) {
+        const fullKey = subscription.options.projectionKey
+        let cachedFull = fullPayloadByKey.get(fullKey)
+        if (cachedFull === undefined) {
+          const projected = projectUserState(
+            lastHealthyState,
+            subscription.options,
+            subscription.lastProjected
+          )
+          if (subscription.options.meta) {
+            const mKey = subscription.options.metaProjectionKey
+            if (metaByKey.has(mKey)) {
+              nextMeta = metaByKey.get(mKey)
+            } else {
+              nextMeta = projectWireMeta(
+                lastHealthyState,
+                subscription.options,
+                subscription.lastMetaSnapshot
+              )
+              metaByKey.set(mKey, nextMeta)
+            }
+          }
+          cachedFull = JSON.stringify({
+            command: 'state',
+            value: buildWireState(projected, nextDevices, nextMeta)
+          })
+          fullPayloadByKey.set(fullKey, cachedFull)
+        } else if (subscription.options.meta) {
+          nextMeta = metaByKey.get(subscription.options.metaProjectionKey) ?? nextMeta
+        }
+        payload = cachedFull
+      } else {
+        if (patchPayload === null) {
+          patchPayload = JSON.stringify({
+            command: 'patch',
+            value: { devices: nextDevices }
+          })
+        }
+        payload = patchPayload
+      }
+      if (client.bufferedAmount + Buffer.byteLength(payload) > maxBufferedBytes) {
+        logger.warn(
+          'web-widget',
+          'Terminating slow WebSocket consumer exceeding backpressure limit'
+        )
+        initializedClients.delete(client)
+        clientSubscriptions.delete(client)
+        client.terminate()
+        terminatedAny = true
+        continue
+      }
+      client.send(payload)
+      subscription.lastDevices = nextDevices
+      if (subscription.disablePatches) {
+        subscription.lastMetaSnapshot = nextMeta
+      }
+    } catch (error) {
+      initializedClients.delete(client)
+      clientSubscriptions.delete(client)
+      client.terminate()
+      terminatedAny = true
+      logger.warn('web-widget', 'Failed WS devices broadcast', error)
+    }
+  }
+
+  if (terminatedAny) {
+    recomputeMetaDemand()
+  }
+}
+
 const broadcastStateUpdate = (nextState: UserExposedState) => {
   const fullDiff = diffUserState(lastHealthyState, nextState)
   if (!fullDiff) {
@@ -2383,12 +2883,16 @@ const broadcastStateUpdate = (nextState: UserExposedState) => {
     return
   }
 
+  const effectiveDevices = resolveEffectiveConnectDevices(applicationStore.getState())
   const projectedByKey = new Map<string, UserExposedState>()
   const metaByKey = new Map<string, WireMeta | undefined>()
   const fullPayloadByKey = new Map<string, string>()
   const patchPayloadCache = new Map<
     string,
-    WeakMap<UserExposedState, Map<WireMeta | undefined, string | null>>
+    WeakMap<
+      UserExposedState,
+      Map<SpotilocalConnectDevice[] | undefined, Map<WireMeta | undefined, string | null>>
+    >
   >()
   let terminatedAny = false
 
@@ -2417,6 +2921,8 @@ const broadcastStateUpdate = (nextState: UserExposedState) => {
       projectedByKey.set(pKey, nextProjected)
     }
 
+    const nextDevices = subscription.options.devices ? effectiveDevices : undefined
+
     let nextMeta: WireMeta | undefined
     if (subscription.options.meta) {
       const mKey = subscription.options.metaProjectionKey
@@ -2437,9 +2943,7 @@ const broadcastStateUpdate = (nextState: UserExposedState) => {
       if (!isInitializedClient || subscription.disablePatches) {
         let cachedFull = fullPayloadByKey.get(pKey)
         if (cachedFull === undefined) {
-          const value: WireStateWithMeta = nextMeta
-            ? { ...nextProjected, meta: nextMeta }
-            : nextProjected
+          const value = buildWireState(nextProjected, nextDevices, nextMeta)
           cachedFull = JSON.stringify({
             command: 'state',
             value
@@ -2450,26 +2954,38 @@ const broadcastStateUpdate = (nextState: UserExposedState) => {
         markInitialized = true
       } else {
         const prevProjected = subscription.lastProjected!
+        const prevDevices = subscription.lastDevices
         const prevMeta = subscription.lastMetaSnapshot
         let byProj = patchPayloadCache.get(pKey)
         if (!byProj) {
           byProj = new WeakMap()
           patchPayloadCache.set(pKey, byProj)
         }
-        let byMeta = byProj.get(prevProjected)
+        let byDevices = byProj.get(prevProjected)
+        if (!byDevices) {
+          byDevices = new Map()
+          byProj.set(prevProjected, byDevices)
+        }
+        let byMeta = byDevices.get(prevDevices)
         if (!byMeta) {
           byMeta = new Map()
-          byProj.set(prevProjected, byMeta)
+          byDevices.set(prevDevices, byMeta)
         }
 
         let cachedPatch = byMeta.get(prevMeta)
         if (cachedPatch === undefined) {
           const statePatch = diffUserState(prevProjected, nextProjected)
+          const devicesChanged =
+            nextDevices !== undefined &&
+            (prevDevices === undefined || !connectDevicesEqual(prevDevices, nextDevices))
           const metaPatch = prevMeta && nextMeta ? diffWireMeta(prevMeta, nextMeta) : null
-          if (!statePatch && !metaPatch && !(nextMeta && !prevMeta)) {
+          if (!statePatch && !devicesChanged && !metaPatch && !(nextMeta && !prevMeta)) {
             cachedPatch = null
           } else {
             const combined: Record<string, unknown> = statePatch ? { ...statePatch } : {}
+            if (devicesChanged) {
+              combined.devices = nextDevices
+            }
             if (nextMeta && !prevMeta) {
               combined.meta = nextMeta
             } else if (metaPatch) {
@@ -2485,6 +3001,7 @@ const broadcastStateUpdate = (nextState: UserExposedState) => {
 
         if (cachedPatch === null) {
           subscription.lastProjected = nextProjected
+          subscription.lastDevices = nextDevices
           subscription.lastMetaSnapshot = nextMeta
           continue
         }
@@ -2506,6 +3023,7 @@ const broadcastStateUpdate = (nextState: UserExposedState) => {
         initializedClients.add(client)
       }
       subscription.lastProjected = nextProjected
+      subscription.lastDevices = nextDevices
       subscription.lastMetaSnapshot = nextMeta
     } catch (error) {
       initializedClients.delete(client)
@@ -2523,13 +3041,32 @@ const broadcastStateUpdate = (nextState: UserExposedState) => {
 
 applicationStore.subscribe((state) => {
   if (!state.isStateHealthy) {
-    // If history was cleared while unhealthy (e.g. startup or logged out), scrub previous[] immediately.
-    if (state.previous.length === 0 && lastHealthyState.previous.length > 0) {
-      broadcastStateUpdate({ ...lastHealthyState, previous: [] })
+    // Scrub cleared previous[] while unhealthy (e.g. startup or logged out), and keep
+    // `state.device` in sync with cluster active-device changes even during cold track holds
+    // so `state.device` and `state.devices` always update atomically and never contradict.
+    const clearPrevious = state.previous.length === 0 && lastHealthyState.previous.length > 0
+    const syncDevice = !Object.is(state.device, lastHealthyState.device)
+    if (clearPrevious || syncDevice) {
+      broadcastStateUpdate({
+        ...lastHealthyState,
+        ...(clearPrevious ? { previous: [] } : {}),
+        ...(syncDevice ? { device: state.device } : {})
+      })
     }
     return
   }
   broadcastStateUpdate(userStateSlice(state))
+})
+
+applicationStore.subscribe(
+  (state) => state.connectDevices,
+  () => {
+    broadcastDevicesUpdate()
+  }
+)
+
+spotifySession.subscribeLocalDeviceId(() => {
+  broadcastDevicesUpdate()
 })
 
 applicationStore.subscribe(
@@ -2586,12 +3123,39 @@ applicationStore.subscribe(
     if (isLoggedIn === true) {
       recomputeMetaDemand()
       extendedMetadataFetcher.onAuthReady()
+      broadcastDevicesUpdate()
     } else if (isLoggedIn === false) {
       pendingTrackV4Rehydrations.clear()
       hasNonEmptyDemand = false
+      spotifySession.reset({ wipeToken: true })
       extendedMetadataFetcher.resetSession({ wipeToken: true })
+      broadcastDevicesUpdate()
     }
   }
+)
+
+applicationStore.subscribe(
+  (state) => ({
+    enableWebWidget: state.userSettings.enableWebWidget,
+    allowPlaybackControl: state.userSettings.allowPlaybackControl,
+    allowSearch: state.userSettings.allowSearch
+  }),
+  (next, prev) => {
+    if (
+      (!next.enableWebWidget || !next.allowPlaybackControl) &&
+      prev.enableWebWidget &&
+      prev.allowPlaybackControl
+    ) {
+      spotifyCommandController.reset()
+    }
+    if (next.allowPlaybackControl !== prev.allowPlaybackControl) {
+      broadcastDevicesUpdate()
+    }
+    if ((!next.enableWebWidget || !next.allowSearch) && prev.enableWebWidget && prev.allowSearch) {
+      spotifySearchClient.reset()
+    }
+  },
+  { equalityFn: shallow }
 )
 
 const isValidPort = (port: number): boolean => Number.isInteger(port) && port >= 1 && port <= 65535
@@ -2768,6 +3332,14 @@ export const closeWebWidget = (): Promise<void> => {
     server.once('error', onDone)
     terminateAllClientsAndClose()
   })
+}
+
+export const getActiveWebWidgetPort = (): number | null => {
+  if (!server.listening) {
+    return null
+  }
+  const addr = server.address() as AddressInfo | null
+  return addr && typeof addr.port === 'number' && addr.port > 0 ? addr.port : null
 }
 
 export const getWebWidgetServer = () => server

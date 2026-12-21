@@ -147,6 +147,23 @@ const AlertIcon = () => (
   </Icon>
 )
 
+const ChevronRightIcon = ({ open }: { open: boolean }) => (
+  <svg
+    width="14"
+    height="14"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.9"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+    className={'disclosure-chevron' + (open ? ' open' : '')}
+  >
+    <polyline points="9 18 15 12 9 6" />
+  </svg>
+)
+
 const CopyButton = ({
   children,
   copyText,
@@ -421,7 +438,7 @@ const TextFormatEditor = ({
   )
 }
 
-export const App = () => {
+export const App = ({ initialAdvancedOpen = false }: { initialAdvancedOpen?: boolean } = {}) => {
   const [headerRef, headerBounds] = useMeasure()
   const [bodyRef, bodyBounds] = useMeasure()
   const [footerRef, footerBounds] = useMeasure()
@@ -429,6 +446,7 @@ export const App = () => {
   const scrollRef = useRef<HTMLDivElement>(null)
   const coverArtToggleRef = useRef<HTMLButtonElement>(null)
   const skipPortBlurCommitRef = useRef(false)
+  const [advancedOpen, setAdvancedOpen] = useState(initialAdvancedOpen)
   const [devResizeEnabled, setDevResizeEnabled] = useState(false)
   const [scrollShadow, setScrollShadow] = useState({ top: false, bottom: false })
   const lastSizeRef = useRef({ w: 0, h: 0 })
@@ -454,6 +472,8 @@ export const App = () => {
     webWidgetPort,
     webWidgetPortError,
     allowExtraMetadata,
+    allowPlaybackControl,
+    allowSearch,
     enableHistory,
     runOnStartup,
     receiveBetaUpdates,
@@ -480,6 +500,8 @@ export const App = () => {
       webWidgetPort: state?.userSettings.webWidgetPort,
       webWidgetPortError: state?.webWidgetPortError,
       allowExtraMetadata: state?.userSettings.allowExtraMetadata,
+      allowPlaybackControl: state?.userSettings.allowPlaybackControl,
+      allowSearch: state?.userSettings.allowSearch,
       enableHistory: state?.userSettings.enableHistory,
       runOnStartup: state?.userSettings.runOnStartup,
       receiveBetaUpdates: state?.userSettings.receiveBetaUpdates,
@@ -511,6 +533,12 @@ export const App = () => {
       }
     }
   }, [saveSmallImage, saveMediumImage, saveLargeImage])
+
+  useEffect(() => {
+    if (enableWebWidget === false) {
+      setAdvancedOpen(false)
+    }
+  }, [enableWebWidget])
 
   const [portDraft, setPortDraft] = useState('')
   const portInputRef = useRef<HTMLInputElement>(null)
@@ -1029,16 +1057,69 @@ export const App = () => {
                   >
                     Copy widget URL
                   </CopyButton>
-                  <ToggleRow
-                    label="Allow fetching extra metadata"
-                    title="Sends additional metadata requests using your Spotify session to pre-resolve upcoming queue tracks and fetch opt-in ?meta= details for connected local apps (use at your own risk)"
-                    checked={allowExtraMetadata}
-                    onToggle={() =>
-                      window.electron.ipcRenderer.send('set-user-settings', {
-                        allowExtraMetadata: !allowExtraMetadata
-                      })
-                    }
-                  />
+                  <div className="section-divider" role="separator" />
+                  <button
+                    type="button"
+                    className="item action disclosure"
+                    aria-expanded={advancedOpen}
+                    aria-controls="local-server-advanced"
+                    onClick={() => setAdvancedOpen((open) => !open)}
+                  >
+                    <div className="icon">
+                      <ChevronRightIcon open={advancedOpen} />
+                    </div>
+                    <div className="text">Advanced</div>
+                  </button>
+                  {advancedOpen ? (
+                    <div id="local-server-advanced" className="advanced-group">
+                      <div className="section-note">Extra requests using your Spotify session</div>
+                      <ToggleRow
+                        label="Allow fetching extra metadata"
+                        title="Pre-resolves upcoming queue tracks and fetches opt-in ?meta= details for connected local apps"
+                        checked={allowExtraMetadata}
+                        onToggle={() =>
+                          window.electron.ipcRenderer.send('set-user-settings', {
+                            allowExtraMetadata: !allowExtraMetadata
+                          })
+                        }
+                      />
+                      <ToggleRow
+                        label="Allow playback control"
+                        title="Enables local HTTP playback, device, and queue commands (POST /api/command) and ?devices=true"
+                        checked={allowPlaybackControl}
+                        onToggle={() =>
+                          window.electron.ipcRenderer.send('set-user-settings', {
+                            allowPlaybackControl: !allowPlaybackControl
+                          })
+                        }
+                      />
+                      <ToggleRow
+                        label="Allow catalogue search"
+                        title="Enables local HTTP track search (GET /api/search)"
+                        checked={allowSearch}
+                        onToggle={() =>
+                          window.electron.ipcRenderer.send('set-user-settings', {
+                            allowSearch: !allowSearch
+                          })
+                        }
+                      />
+                      <div className="section-divider" role="separator" />
+                      <button
+                        type="button"
+                        className="item action"
+                        disabled={
+                          Boolean(webWidgetPortError) || !webWidgetPort || webWidgetPort <= 0
+                        }
+                        title="Opens the local API playground and state inspector in your browser"
+                        onClick={() => window.electron.ipcRenderer.send('open-api-playground')}
+                      >
+                        <div className="icon">
+                          <TerminalIcon />
+                        </div>
+                        <div className="text">API playground</div>
+                      </button>
+                    </div>
+                  ) : null}
                 </>
               ) : null}
             </section>

@@ -8,6 +8,7 @@ const ALLOWED_SEND_CHANNELS = new Set([
   'logout',
   'login',
   'open-output-directory',
+  'open-api-playground',
   'clear-history',
   'resize-settings',
   'hide-settings'

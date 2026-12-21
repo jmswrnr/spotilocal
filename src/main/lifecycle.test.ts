@@ -36,6 +36,7 @@ class FakeWebContents extends EventEmitter {
   })
   getUserAgent = vi.fn(() => 'Mozilla/5.0 Electron/45.5.0 Spotilocal/1.0.0 Chrome/130.0')
   setUserAgent = vi.fn()
+  setAudioMuted = vi.fn()
   getURL = vi.fn(() => this.url)
   reload = vi.fn()
   reloadIgnoringCache = vi.fn()
@@ -180,7 +181,7 @@ let mockSettingsFlush: () => boolean
 
 const settingsFileUrl = pathToFileURL(join(__dirname, '../renderer/preferences/index.html')).href
 
-const setupMocks = () => {
+const setupMocks = (options?: { isDev?: boolean; isPackaged?: boolean }) => {
   createdWindows = []
   createdTrays = []
   defaultSession = createFakeSession()
@@ -190,7 +191,7 @@ const setupMocks = () => {
   let nextWebContentsId = 100
   appEmitter = Object.assign(new EventEmitter(), {
     commandLine: { appendSwitch: vi.fn() },
-    isPackaged: false,
+    isPackaged: options?.isPackaged ?? false,
     getPath: vi.fn(() => '/tmp/spotilocal-lifecycle-test'),
     requestSingleInstanceLock: vi.fn(() => true),
     whenReady: vi.fn(() => Promise.resolve()),
@@ -203,6 +204,7 @@ const setupMocks = () => {
       }
       appEmitter.emit('before-quit', event)
       if (!event.defaultPrevented) {
+        let closedAny = false
         for (const win of createdWindows) {
           if (!win.isDestroyed()) {
             const closeEvent = {
@@ -214,10 +216,11 @@ const setupMocks = () => {
             win.emit('close', closeEvent)
             if (!closeEvent.defaultPrevented) {
               win.destroy()
+              closedAny = true
             }
           }
         }
-        if (createdWindows.every((w) => w.isDestroyed())) {
+        if (closedAny && createdWindows.every((w) => w.isDestroyed())) {
           appEmitter.emit('window-all-closed')
         }
       }
@@ -298,7 +301,7 @@ const setupMocks = () => {
   vi.doMock('../../resources/icon.png?asset', () => ({ default: 'icon.png' }))
   vi.doMock('@electron-toolkit/utils', () => ({
     electronApp: { setAppUserModelId: vi.fn() },
-    is: { dev: false },
+    is: { dev: options?.isDev ?? false },
     optimizer: { watchWindowShortcuts: vi.fn() }
   }))
   vi.doMock('./spotify/api-handlers', () => ({
@@ -328,7 +331,8 @@ const setupMocks = () => {
   }))
   vi.doMock('./web-widget', () => ({
     initWebWidget: vi.fn(),
-    closeWebWidget: mockCloseWebWidget
+    closeWebWidget: mockCloseWebWidget,
+    getActiveWebWidgetPort: vi.fn(() => 24872)
   }))
   vi.doMock('./spotify/file-exports/history', () => ({
     clearHistory: vi.fn().mockResolvedValue(undefined),
@@ -356,8 +360,8 @@ const setupMocks = () => {
   }))
 }
 
-const bootMain = async () => {
-  setupMocks()
+const bootMain = async (options?: { isDev?: boolean; isPackaged?: boolean }) => {
+  setupMocks(options)
   const { applicationStore } = await import('./state')
   vi.doMock('./spotify/resolver', () => ({
     pausePlaybackOnCrash: () => {
@@ -916,6 +920,8 @@ describe('main lifecycle, security, and crash recovery integration', () => {
     expect(dialog.showMessageBox).not.toHaveBeenCalled()
     expect(handleSpotifyPlayerState).not.toHaveBeenCalled()
     expect(extendedMetadataFetcher.setAccessToken).not.toHaveBeenCalled()
+    const { spotifySession: sessionStore } = await import('./spotify/session')
+    expect(sessionStore.getSnapshot().accessToken).toBeNull()
     expect(applicationStore.getState().isLoggedIn).toBe(true)
     expect(spotifyWin.show).not.toHaveBeenCalled()
 
@@ -940,6 +946,7 @@ describe('main lifecycle, security, and crash recovery integration', () => {
     await vi.advanceTimersByTimeAsync(1_000)
     spotifyWin.loadURL.mockClear()
     spotifyWin.webContents.reload.mockClear()
+    spotifyWin.webContents.setAudioMuted.mockClear()
 
     spotifyWin.webContents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 })
 
@@ -952,6 +959,8 @@ describe('main lifecycle, security, and crash recovery integration', () => {
     // At 5000ms, crash recovery runs once
     await vi.advanceTimersByTimeAsync(1_500)
     expect(spotifyWin.loadURL).toHaveBeenCalledTimes(1)
+    expect(spotifyWin.webContents.setAudioMuted).toHaveBeenCalledTimes(1)
+    expect(spotifyWin.webContents.setAudioMuted).toHaveBeenCalledWith(true)
   })
 
   it('escalates sustained /connect-state/v1 401 via login, uses reloadIgnoringCache on error recovery, resets drifted player sub-paths, and recovers unresponsive renderers', async () => {
@@ -1070,5 +1079,172 @@ describe('main lifecycle, security, and crash recovery integration', () => {
     spotifyWin.emit('unresponsive')
     await vi.advanceTimersByTimeAsync(25_000)
     expect(spotifyWin.loadURL).toHaveBeenCalledWith('https://accounts.spotify.com/login')
+  })
+
+  it('opens local API playground only when Local Server is enabled and wipes spotifySession token on before-quit', async () => {
+    const { settingsWin, spotifyWin, applicationStore } = await bootMain()
+    const { shell } = await import('electron')
+    const { spotifySession: spotifySessionStore } = await import('./spotify/session')
+
+    expect(ipcMainEmitter.listenerCount('open-api-playground')).toBe(1)
+    expect(spotifyWin.webContents.setAudioMuted).toHaveBeenCalledWith(true)
+
+    // Ignored when Local Server is disabled
+    ipcMainEmitter.emit('open-api-playground', makeSettingsIpcEvent(settingsWin))
+    expect(shell.openExternal).not.toHaveBeenCalled()
+
+    // Opens 127.0.0.1:<port>/debug/ when Local Server is enabled in production
+    applicationStore.setState({
+      userSettings: {
+        ...applicationStore.getState().userSettings,
+        enableWebWidget: true
+      }
+    })
+    ipcMainEmitter.emit('open-api-playground', makeSettingsIpcEvent(settingsWin))
+    expect(shell.openExternal).toHaveBeenCalledWith('http://127.0.0.1:24872/debug/')
+
+    // Ignored when webWidgetPortError is active
+    vi.mocked(shell.openExternal).mockClear()
+    applicationStore.setState({ webWidgetPortError: true })
+    ipcMainEmitter.emit('open-api-playground', makeSettingsIpcEvent(settingsWin))
+    expect(shell.openExternal).not.toHaveBeenCalled()
+
+    // Verify intercepted Bearer token is mirrored to spotifySession and wiped on before-quit
+    const listener = spotifySession.webRequest.beforeSendHeadersListener
+    expect(listener).toBeTypeOf('function')
+    const cb = vi.fn()
+    const localHex = 'ffac48200d271cc5b72150ebfde90cac4678d4be'
+    const localPrefix = localHex.slice(0, 35)
+    listener!(
+      {
+        webContentsId: spotifyWin.webContents.id,
+        url: `https://gew1-spclient.spotify.com/connect-state/v1/devices/hobs_${localPrefix}`,
+        method: 'PUT',
+        requestHeaders: {
+          Authorization: 'Bearer test-access-token-1234567890',
+          'client-token': 'test-client-token-1234567890',
+          'spotify-app-version': '1.2.88.0',
+          'accept-language': 'en-US'
+        }
+      },
+      cb
+    )
+    expect(spotifySessionStore.getSnapshot()).toMatchObject({
+      accessToken: 'test-access-token-1234567890',
+      clientToken: 'test-client-token-1234567890',
+      appVersion: '1.2.88.0',
+      acceptLanguage: 'en-US',
+      spclientOrigin: 'https://gew1-spclient.spotify.com',
+      localDeviceId: null,
+      localDeviceIdPrefix: localPrefix
+    })
+    expect(spotifySessionStore.matchAndPromoteLocalDeviceId(localHex)).toBe(true)
+    expect(spotifySessionStore.getSnapshot().localDeviceId).toBe(localHex)
+    expect(spotifySessionStore.getSnapshot().userAgent).toBeTruthy()
+
+    ipcMainEmitter.emit('quit', makeSettingsIpcEvent(settingsWin))
+    await vi.waitFor(() => {
+      expect(spotifyWin.isDestroyed()).toBe(true)
+      const snap = spotifySessionStore.getSnapshot()
+      expect(snap.accessToken).toBeNull()
+      expect(snap.clientToken).toBeNull()
+      expect(snap.localDeviceId).toBeNull()
+      expect(snap.localDeviceIdPrefix).toBeNull()
+      expect(snap.spclientOrigin).toBe('https://spclient.wg.spotify.com')
+      expect(snap.userAgent).toBeTruthy()
+    })
+  })
+
+  it('wipes spotifySession token immediately on logout before async storage teardown and routes open-api-playground safely across dev and packaged builds', async () => {
+    const { settingsWin, spotifyWin } = await bootMain()
+    const { spotifySession: spotifySessionStore } = await import('./spotify/session')
+    const { extendedMetadataFetcher } = await import('./spotify/extended-metadata')
+
+    spotifySessionStore.setAccessToken('logout-token-1234567890')
+    let resolveClearStorage!: () => void
+    spotifySession.clearStorageData.mockImplementationOnce(
+      () =>
+        new Promise<void>((r) => {
+          resolveClearStorage = r
+        })
+    )
+
+    ipcMainEmitter.emit('logout', makeSettingsIpcEvent(settingsWin))
+    // Before async clearStorageData even resolves, token is ALREADY wiped!
+    expect(spotifySessionStore.getSnapshot().accessToken).toBeNull()
+    expect(extendedMetadataFetcher.resetSession).toHaveBeenCalledWith({ wipeToken: true })
+    await Promise.resolve()
+    resolveClearStorage()
+    await vi.waitFor(() => {
+      expect(spotifyWin.loadURL).toHaveBeenCalledWith('https://accounts.spotify.com/login')
+    })
+
+    // Dev mode positive path: unpacked dev with loopback ELECTRON_RENDERER_URL opens Vite dev playground
+    // and loads normalized ${devOrigin}/preferences/index.html (no double slash)
+    vi.resetModules()
+    vi.stubEnv('ELECTRON_RENDERER_URL', 'http://localhost:5173/')
+    try {
+      const devBoot = await bootMain({ isDev: true, isPackaged: false })
+      const { shell } = await import('electron')
+      const devSettingsUrl = 'http://localhost:5173/preferences/index.html'
+      expect(devBoot.settingsWin.loadURL).toHaveBeenCalledWith(devSettingsUrl)
+      expect(devBoot.settingsWin.loadFile).not.toHaveBeenCalled()
+      devBoot.settingsWin.webContents.url = devSettingsUrl
+      devBoot.applicationStore.setState({
+        userSettings: {
+          ...devBoot.applicationStore.getState().userSettings,
+          enableWebWidget: true
+        }
+      })
+      ipcMainEmitter.emit('open-api-playground', {
+        sender: devBoot.settingsWin.webContents,
+        senderFrame: { parent: null, url: devSettingsUrl }
+      })
+      expect(shell.openExternal).toHaveBeenCalledWith('http://localhost:5173/debug/?__wsport=24872')
+
+      // Packaged build ignores ELECTRON_RENDERER_URL (falls back to loadFile and opens local 127.0.0.1 playground)
+      vi.resetModules()
+      const packagedBoot = await bootMain({ isDev: true, isPackaged: true })
+      const packagedShell = (await import('electron')).shell
+      expect(packagedBoot.settingsWin.loadURL).not.toHaveBeenCalled()
+      expect(packagedBoot.settingsWin.loadFile).toHaveBeenCalledTimes(1)
+      packagedBoot.applicationStore.setState({
+        userSettings: {
+          ...packagedBoot.applicationStore.getState().userSettings,
+          enableWebWidget: true
+        }
+      })
+      ipcMainEmitter.emit('open-api-playground', makeSettingsIpcEvent(packagedBoot.settingsWin))
+      expect(packagedShell.openExternal).toHaveBeenCalledWith('http://127.0.0.1:24872/debug/')
+
+      // Non-loopback ELECTRON_RENDERER_URL in unpacked dev is ignored for settingsWindow and playground URL
+      vi.resetModules()
+      vi.stubEnv('ELECTRON_RENDERER_URL', 'https://evil.example/')
+      const unsafeDevBoot = await bootMain({ isDev: true, isPackaged: false })
+      const unsafeShell = (await import('electron')).shell
+      expect(unsafeDevBoot.settingsWin.loadURL).not.toHaveBeenCalled()
+      expect(unsafeDevBoot.settingsWin.loadFile).toHaveBeenCalledTimes(1)
+      unsafeDevBoot.applicationStore.setState({
+        userSettings: {
+          ...unsafeDevBoot.applicationStore.getState().userSettings,
+          enableWebWidget: true
+        }
+      })
+      ipcMainEmitter.emit('open-api-playground', makeSettingsIpcEvent(unsafeDevBoot.settingsWin))
+      expect(unsafeShell.openExternal).toHaveBeenCalledWith('http://127.0.0.1:24872/debug/')
+      ipcMainEmitter.emit(
+        'set-user-settings',
+        {
+          sender: unsafeDevBoot.settingsWin.webContents,
+          senderFrame: { parent: null, url: 'https://evil.example/preferences/index.html' }
+        },
+        { allowPlaybackControl: true }
+      )
+      expect(unsafeDevBoot.applicationStore.getState().userSettings.allowPlaybackControl).toBe(
+        false
+      )
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 })

@@ -32,6 +32,8 @@ import {
   parseSpotifyUri,
   sampleVocalsAt,
   sampleWaveformAt,
+  sendSpotilocalCommand,
+  toSpotifyUri,
   type SpotilocalCurrent,
   type SpotilocalCurrentPlayable,
   type SpotilocalQueuedItem,
@@ -2327,7 +2329,12 @@ describe('v3 client features, metadata decoding, and helpers', () => {
     })) as unknown as typeof globalThis.fetch
 
     const health = await fetchSpotilocalHealth({ fetch: mockFetch })
-    expect(health.capabilities).toEqual({ extraMetadata: true, passiveLyrics: true })
+    expect(health.capabilities).toEqual({
+      extraMetadata: true,
+      passiveLyrics: true,
+      playbackControl: false,
+      search: false
+    })
   })
 
   it('skips undefined fields in meta decoding/patching, resolves passive canvas by string URI, and parses dotted users & multi-segment stations', () => {
@@ -3281,5 +3288,440 @@ describe('v3 client features, metadata decoding, and helpers', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('converts Spotify share links and URIs cleanly via toSpotifyUri', async () => {
+    const { toSpotifyUri } = await import('./helpers.js')
+
+    expect(toSpotifyUri('  spotify:track:4cOdK2wGLETKBW3PvgPWqT  ')).toBe(
+      'spotify:track:4cOdK2wGLETKBW3PvgPWqT'
+    )
+    expect(toSpotifyUri({ uri: 'spotify:playlist:37i9dQZF1DXcBWIGoYBM5M' })).toBe(
+      'spotify:playlist:37i9dQZF1DXcBWIGoYBM5M'
+    )
+    expect(toSpotifyUri('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=abcdef')).toBe(
+      'spotify:track:4cOdK2wGLETKBW3PvgPWqT'
+    )
+    expect(toSpotifyUri('https://open.spotify.com/intl-pt-BR/album/3m39bSRvyw7FH8twwZPJ6F/')).toBe(
+      'spotify:album:3m39bSRvyw7FH8twwZPJ6F'
+    )
+    expect(
+      toSpotifyUri('https://open.spotify.com/embed/episode/1234567890abcDEF?utm_source=oembed')
+    ).toBe('spotify:episode:1234567890abcDEF')
+    expect(
+      toSpotifyUri('https://open.spotify.com/user/spotify/playlist/37i9dQZF1DXcBWIGoYBM5M')
+    ).toBe('spotify:user:spotify:playlist:37i9dQZF1DXcBWIGoYBM5M')
+    expect(toSpotifyUri('https://open.spotify.com/collection/tracks')).toBe(
+      'spotify:collection:tracks'
+    )
+    expect(toSpotifyUri('https://open.spotify.com/collection/your-episodes')).toBe(
+      'spotify:collection:your-episodes'
+    )
+
+    // Invalid / unsupported inputs
+    expect(toSpotifyUri('https://spotify.link/abc123')).toBeNull()
+    expect(toSpotifyUri('https://evil.example/track/4cOdK2wGLETKBW3PvgPWqT')).toBeNull()
+    expect(toSpotifyUri('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT/extra')).toBeNull()
+    expect(toSpotifyUri('https://open.spotify.com/user/../playlist/abc')).toBeNull()
+    expect(toSpotifyUri('')).toBeNull()
+    expect(toSpotifyUri(null)).toBeNull()
+  })
+
+  it('supports playback commands, queue methods, search, bidirectional url/baseUrl, and structured errors without connecting WS', async () => {
+    const { sendSpotilocalCommand, searchSpotilocal } = await import('./client.js')
+    const calls: Array<{ url: string; init?: RequestInit }> = []
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      calls.push({ url, init })
+      if (url.endsWith('/health')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({
+            ok: true,
+            version: '1.0.0',
+            schemaVersion: SPOTILOCAL_SCHEMA_VERSION,
+            isLoggedIn: true,
+            isPlaying: true,
+            capabilities: {
+              extraMetadata: true,
+              passiveLyrics: true,
+              playbackControl: true,
+              search: true
+            }
+          })
+        } as unknown as Response
+      }
+      if (url.includes('/api/state')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => makeTrackState()
+        } as unknown as Response
+      }
+      if (url.includes('/api/search')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({
+            query: 'daft punk',
+            offset: 0,
+            limit: 5,
+            total: 1,
+            hasMore: false,
+            items: []
+          })
+        } as unknown as Response
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({ ok: true })
+      } as unknown as Response
+    }) as unknown as typeof globalThis.fetch
+
+    // Derive HTTP baseUrl from ws:// url (stripping query string)
+    const wsErrors: SpotilocalClientError[] = []
+    const client = createSpotilocalClient({
+      url: 'ws://127.0.0.1:25555/?queue=10&curves=true',
+      queue: 10,
+      curves: true,
+      fetch: mockFetch,
+      onError: (err) => wsErrors.push(err)
+    })
+
+    await client.play('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT', {
+      contextUri: 'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M',
+      positionMs: 12000
+    })
+    await client.resume()
+    await client.pause()
+    await client.togglePlay()
+    await client.skipNext()
+    await client.skipPrevious({ allowSeeking: false })
+    await client.skipTo('uid-3')
+    await client.seek(30000)
+    await client.setVolume(0.4)
+    await client.setShuffle(true)
+    await client.setShuffle('smart')
+    await client.setRepeat('context')
+    const { add, move, remove, clear } = client.queue
+    await add({ uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT' }, { afterUid: 'q1' })
+    await move('q2', { position: 'front' })
+    await remove('q2')
+    await clear()
+    const searchRes = await client.search('daft punk', { limit: 5 })
+    expect(searchRes.total).toBe(1)
+    const healthRes = await client.fetchHealth()
+    expect(healthRes.capabilities.playbackControl).toBe(true)
+    await client.fetchState()
+
+    expect(calls[0].url).toBe('http://127.0.0.1:25555/api/command')
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual({
+      command: 'play',
+      uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+      contextUri: 'spotify:playlist:37i9dQZF1DXcBWIGoYBM5M',
+      positionMs: 12000
+    })
+    expect(JSON.parse(String(calls[9].init?.body))).toEqual({
+      command: 'set_shuffle',
+      mode: 'on'
+    })
+    expect(JSON.parse(String(calls[10].init?.body))).toEqual({
+      command: 'set_shuffle',
+      mode: 'smart'
+    })
+    expect(JSON.parse(String(calls[12].init?.body))).toEqual({
+      command: 'queue_add',
+      uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+      afterUid: 'q1'
+    })
+    // fetchState inherits client's queue & curves query options
+    const stateCall = calls.find((c) => c.url.includes('/api/state'))
+    expect(stateCall?.url).toContain('queue=10')
+    expect(stateCall?.url).toContain('curves=true')
+
+    // Reverse derivation: baseUrl derives ws:// URL for connect()
+    const openedUrls: string[] = []
+    class FakeWs {
+      readyState = 0
+      constructor(wsUrl: string) {
+        openedUrls.push(wsUrl)
+      }
+      addEventListener() {
+        return undefined
+      }
+      close() {
+        this.readyState = 3
+      }
+    }
+    const clientFromBase = createSpotilocalClient({
+      baseUrl: 'http://127.0.0.1:26666/',
+      queue: 5,
+      WebSocket: FakeWs as unknown as SpotilocalWebSocketConstructor,
+      reconnect: false
+    })
+    clientFromBase.connect()
+    expect(openedUrls[0]).toBe('ws://127.0.0.1:26666/?queue=5')
+    clientFromBase.disconnect()
+
+    // Structured API error parsing + plain-text 404 fallback + onError isolation
+    const errFetch = vi.fn(async (input: string | URL | Request) => {
+      if (String(input).includes('/api/search')) {
+        return {
+          ok: false,
+          status: 404,
+          headers: new Headers(),
+          json: async () => {
+            throw new SyntaxError('Not JSON')
+          }
+        } as unknown as Response
+      }
+      return {
+        ok: false,
+        status: 429,
+        headers: new Headers({ 'retry-after': '5' }),
+        json: async () => ({
+          ok: false,
+          error: {
+            code: 'rate_limited',
+            message: 'Too fast',
+            retryAfterMs: 4200,
+            upstreamStatus: 429
+          }
+        })
+      } as unknown as Response
+    }) as unknown as typeof globalThis.fetch
+
+    await expect(
+      sendSpotilocalCommand({ command: 'pause' }, { fetch: errFetch })
+    ).rejects.toMatchObject({
+      code: 'http_error',
+      status: 429,
+      apiCode: 'rate_limited',
+      retryAfterMs: 4200,
+      upstreamStatus: 429,
+      message: 'Too fast'
+    })
+
+    // Plain-text 404 from an older Spotilocal server yields http_error (not invalid_message)
+    await expect(searchSpotilocal('test', { fetch: errFetch })).rejects.toMatchObject({
+      code: 'http_error',
+      status: 404,
+      apiCode: undefined
+    })
+
+    // HTTP errors never emit to WS client.onError
+    const errClient = createSpotilocalClient({
+      fetch: errFetch,
+      onError: (err) => wsErrors.push(err)
+    })
+    await expect(errClient.pause()).rejects.toBeInstanceOf(SpotilocalClientError)
+    expect(wsErrors).toHaveLength(0)
+  })
+
+  it('supports opt-in devices query param, SpotilocalConnectDevice parsing/patching, transfer, and optional deviceId commands', async () => {
+    const devA = {
+      id: 'dev-a',
+      name: 'MacBook Pro',
+      type: 'computer',
+      volume: 0.75,
+      supportsVolume: true,
+      isActive: true,
+      isRestricted: false
+    }
+    const devB = {
+      id: 'dev-b',
+      name: 'Living Room Speaker',
+      type: 'speaker',
+      volume: 0.5,
+      supportsVolume: true,
+      isActive: false,
+      isRestricted: false
+    }
+
+    // 1. parseSpotilocalMessage validates devices array on both state and patch messages
+    const validState = makeTrackState({ devices: [devA, devB] })
+    const parsedState = parseSpotilocalMessage(
+      JSON.stringify({ command: 'state', value: validState })
+    )
+    expect(parsedState.ok).toBe(true)
+    if (parsedState.ok && parsedState.message.command === 'state') {
+      expect(parsedState.message.value.devices).toEqual([devA, devB])
+    }
+
+    expect(
+      parseSpotilocalMessage(
+        JSON.stringify({ command: 'state', value: { ...makeTrackState(), devices: 'bad' } })
+      ).ok
+    ).toBe(false)
+    expect(
+      parseSpotilocalMessage(
+        JSON.stringify({ command: 'patch', value: { devices: { bad: true } } })
+      ).ok
+    ).toBe(false)
+
+    // 2. applySpotilocalPatch preserves devices reference on unrelated or undefined-devices patches and updates on devices patches
+    const afterUnrelated = applySpotilocalPatch(validState, { positionMs: 25_000 })
+    expect(afterUnrelated.devices).toBe(validState.devices)
+    const afterUndefinedDevices = applySpotilocalPatch(validState, { devices: undefined })
+    expect(afterUndefinedDevices.devices).toBe(validState.devices)
+    const afterClear = applySpotilocalPatch(validState, { devices: [] })
+    expect(afterClear.devices).toEqual([])
+
+    // 3. WS URL & fetchState include ?devices=true when opted in, and fetchState can override devices: false
+    const openedUrls: string[] = []
+    class RecordingWs {
+      readyState = 0
+      constructor(wsUrl: string) {
+        openedUrls.push(wsUrl)
+      }
+      addEventListener() {
+        return undefined
+      }
+      close() {
+        this.readyState = 3
+      }
+    }
+
+    const calls: Array<{ url: string; init?: RequestInit }> = []
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      calls.push({ url, init })
+      if (url.includes('/api/state')) {
+        return new Response(
+          JSON.stringify(
+            url.includes('devices=true')
+              ? makeTrackState({ devices: [devA, devB] })
+              : makeTrackState()
+          ),
+          { status: 200 }
+        )
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }) as unknown as typeof globalThis.fetch
+
+    const client = createSpotilocalClient({
+      port: 24901,
+      devices: true,
+      WebSocket: RecordingWs as unknown as SpotilocalWebSocketConstructor,
+      fetch: mockFetch,
+      reconnect: false
+    })
+    client.connect()
+    expect(openedUrls[0]).toBe('ws://127.0.0.1:24901/?devices=true')
+    client.disconnect()
+
+    const stateWithDevices = await client.fetchState()
+    expect(stateWithDevices.devices).toEqual([devA, devB])
+    expect(calls[0].url).toBe('http://127.0.0.1:24901/api/state?devices=true')
+
+    const stateWithoutDevices = await client.fetchState({ devices: false })
+    expect(stateWithoutDevices.devices).toBeUndefined()
+    expect(calls[1].url).toBe('http://127.0.0.1:24901/api/state')
+
+    // Standalone fetchSpotilocalState also forwards devices: true and rejects invalid devices payloads
+    const standalone = await fetchSpotilocalState({
+      port: 24901,
+      devices: true,
+      fetch: mockFetch
+    })
+    expect(standalone.devices).toEqual([devA, devB])
+
+    await expect(
+      fetchSpotilocalState({
+        fetch: vi.fn(
+          async () =>
+            new Response(JSON.stringify({ ...makeTrackState(), devices: 'not-an-array' }), {
+              status: 200
+            })
+        ) as unknown as typeof globalThis.fetch
+      })
+    ).rejects.toMatchObject({ code: 'invalid_message' })
+
+    // 4. transfer() and optional deviceId on play, resume, togglePlay, setVolume
+    calls.length = 0
+    await client.transfer('dev-b')
+    await client.transfer('dev-b', { play: true })
+    await client.transfer('dev-b', { play: false })
+    await client.play('spotify:track:4cOdK2wGLETKBW3PvgPWqT', {
+      contextUri: 'spotify:album:123',
+      positionMs: 5000,
+      deviceId: 'dev-b'
+    })
+    await client.resume({ deviceId: 'dev-b' })
+    await client.togglePlay({ deviceId: 'dev-b' })
+    await client.setVolume(0.35, { deviceId: 'dev-b' })
+
+    expect(calls.map((c) => JSON.parse(String(c.init?.body)))).toEqual([
+      { command: 'transfer', deviceId: 'dev-b' },
+      { command: 'transfer', deviceId: 'dev-b', play: true },
+      { command: 'transfer', deviceId: 'dev-b', play: false },
+      {
+        command: 'play',
+        uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+        contextUri: 'spotify:album:123',
+        positionMs: 5000,
+        deviceId: 'dev-b'
+      },
+      { command: 'resume', deviceId: 'dev-b' },
+      { command: 'toggle_play', deviceId: 'dev-b' },
+      { command: 'set_volume', volume: 0.35, deviceId: 'dev-b' }
+    ])
+
+    // 5. Low ergonomics: genre URL round-trip, baseUrl query/hash stripping, JS-safe queue.move, conflicting placement forwarding
+    expect(toSpotifyUri('https://open.spotify.com/genre/hip-hop_90s?si=abc')).toBe(
+      'spotify:genre:hip-hop_90s'
+    )
+    expect(getSpotifyUrl('spotify:genre:hip-hop_90s')).toBe(
+      'https://open.spotify.com/genre/hip-hop_90s'
+    )
+    expect(toSpotifyUri('https://open.spotify.com/track/not-valid-slug')).toBeNull()
+
+    calls.length = 0
+    openedUrls.length = 0
+    const dirtyBaseClient = createSpotilocalClient({
+      baseUrl: 'http://127.0.0.1:24902/?foo=1#bar',
+      queue: 5,
+      WebSocket: RecordingWs as unknown as SpotilocalWebSocketConstructor,
+      fetch: mockFetch,
+      reconnect: false
+    })
+    dirtyBaseClient.connect()
+    expect(openedUrls[0]).toBe('ws://127.0.0.1:24902/?queue=5')
+    dirtyBaseClient.disconnect()
+    await dirtyBaseClient.pause()
+    expect(calls[0].url).toBe('http://127.0.0.1:24902/api/command')
+    await sendSpotilocalCommand(
+      { command: 'pause' },
+      { baseUrl: 'http://127.0.0.1:24902/?x=1#y', fetch: mockFetch }
+    )
+    expect(calls[1].url).toBe('http://127.0.0.1:24902/api/command')
+
+    // Plain JS omitting moveOptions does not throw TypeError; conflicting placement keys are forwarded for server validation
+    calls.length = 0
+    await (dirtyBaseClient.queue.move as (uid: string, opts?: unknown) => Promise<void>)('q1')
+    await (dirtyBaseClient.queue.add as (uri: string, opts?: unknown) => Promise<void>)(
+      'spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+      { position: 'front', beforeUid: 'q1' }
+    )
+    await (dirtyBaseClient.queue.move as (uid: string, opts?: unknown) => Promise<void>)('q2', {
+      position: 'end',
+      afterUid: 'q1'
+    })
+    expect(calls.map((c) => JSON.parse(String(c.init?.body)))).toEqual([
+      { command: 'queue_move', uid: 'q1' },
+      {
+        command: 'queue_add',
+        uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+        beforeUid: 'q1',
+        position: 'front'
+      },
+      { command: 'queue_move', uid: 'q2', afterUid: 'q1', position: 'end' }
+    ])
   })
 })

@@ -44,6 +44,8 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   enableWebWidget: false,
   webWidgetPort: SPOTILOCAL_DEFAULT_PORT,
   allowExtraMetadata: false,
+  allowPlaybackControl: false,
+  allowSearch: false,
   enableHistory: false,
   runOnStartup: false,
   receiveBetaUpdates: null

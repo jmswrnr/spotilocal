@@ -3,16 +3,24 @@ import {
   decodeSpotilocalMeta,
   getPlaybackFrame,
   parseSpotilocalMessage,
+  toSpotifyUri,
   type SpotilocalPlaybackFrame,
   type SpotilocalPlaybackFrameOptions
 } from './helpers.js'
 import {
   SPOTILOCAL_DEFAULT_PORT,
   SPOTILOCAL_SCHEMA_VERSION,
+  type SpotilocalApiErrorCode,
+  type SpotilocalCommand,
   type SpotilocalHealthResponse,
   type SpotilocalMetaField,
   type SpotilocalMetaFieldSpec,
   type SpotilocalMetaScope,
+  type SpotilocalQueuePlacement,
+  type SpotilocalQueuePosition,
+  type SpotilocalRepeatMode,
+  type SpotilocalSearchResponse,
+  type SpotilocalShuffleMode,
   type SpotilocalState
 } from './types.js'
 
@@ -21,19 +29,38 @@ export type SpotilocalConnectionStatus = 'disconnected' | 'connecting' | 'connec
 export type SpotilocalClientErrorCode =
   'incompatible_version' | 'invalid_message' | 'socket_error' | 'no_websocket' | 'http_error'
 
+export interface SpotilocalClientErrorDetails {
+  apiCode?: SpotilocalApiErrorCode
+  retryAfterMs?: number
+  upstreamStatus?: number
+}
+
 export class SpotilocalClientError extends Error {
   public readonly status?: number
+  public readonly apiCode?: SpotilocalApiErrorCode
+  public readonly retryAfterMs?: number
+  public readonly upstreamStatus?: number
 
   constructor(
     public readonly code: SpotilocalClientErrorCode,
     message: string,
     public readonly cause?: unknown,
-    status?: number
+    status?: number,
+    details?: SpotilocalClientErrorDetails
   ) {
     super(message, cause !== undefined ? { cause } : undefined)
     this.name = 'SpotilocalClientError'
     if (status !== undefined) {
       this.status = status
+    }
+    if (details?.apiCode !== undefined) {
+      this.apiCode = details.apiCode
+    }
+    if (details?.retryAfterMs !== undefined) {
+      this.retryAfterMs = details.retryAfterMs
+    }
+    if (details?.upstreamStatus !== undefined) {
+      this.upstreamStatus = details.upstreamStatus
     }
   }
 }
@@ -59,6 +86,8 @@ export interface SpotilocalStateQueryOptions {
   queue?: boolean | number
   /** Opt in to recently played `previous` items: `false`/`0` (default), `true` (`5` items), or `1..20`. */
   previous?: boolean | number
+  /** Opt in to online Spotify Connect devices (`state.devices`, requires *Allow playback control*; default `false`). */
+  devices?: boolean
   /**
    * Opt in to extended metadata (`state.meta`): `true` (all fields), array of field specs
    * (e.g. `['colors', 'audio', 'waveform:next', 'artist']`), or field-to-scope map.
@@ -72,12 +101,16 @@ export interface SpotilocalStateQueryOptions {
 }
 
 export interface SpotilocalClientOptions extends SpotilocalStateQueryOptions {
-  /** Full WebSocket URL (overrides `host` and `port`). */
+  /** Full WebSocket URL (overrides `host` and `port`, and derives HTTP `baseUrl` if omitted). */
   url?: string
+  /** Base HTTP URL (overrides `host` and `port`, and derives WS `url` if omitted), e.g. `http://127.0.0.1:24872`. */
+  baseUrl?: string
   /** Hostname to connect to (default `'127.0.0.1'`). */
   host?: string
   /** Port to connect to (default `24872`). */
   port?: number
+  /** Custom `fetch` implementation for HTTP helpers/methods. Defaults to `globalThis.fetch`. */
+  fetch?: typeof globalThis.fetch
   /** Custom WebSocket constructor (e.g. `ws` on Node 20). Defaults to `globalThis.WebSocket`. */
   WebSocket?: SpotilocalWebSocketConstructor
   /** Automatically reconnect on close with exponential backoff (default `true`). */
@@ -97,6 +130,63 @@ export interface SpotilocalClientOptions extends SpotilocalStateQueryOptions {
   onStatusChange?: (status: SpotilocalConnectionStatus) => void
   /** Optional immediate error listener. */
   onError?: (error: SpotilocalClientError) => void
+}
+
+export type SpotilocalUriTarget = string | { uri: string }
+
+export interface SpotilocalRequestOptions {
+  signal?: AbortSignal
+}
+
+export interface SpotilocalDeviceTargetOptions extends SpotilocalRequestOptions {
+  /** Optional Spotify Connect target device ID from `state.devices`. */
+  deviceId?: string
+}
+
+export interface SpotilocalPlayOptions extends SpotilocalDeviceTargetOptions {
+  contextUri?: SpotilocalUriTarget
+  positionMs?: number
+}
+
+export interface SpotilocalTransferOptions extends SpotilocalRequestOptions {
+  /**
+   * Playback behavior after transferring:
+   * - `true`: resume playback on the target device (`restore_paused: 'resume'`)
+   * - `false`: transfer paused (`restore_paused: 'pause'`)
+   * - omitted: preserve current play/pause state (`restore_paused: 'restore'`)
+   */
+  play?: boolean
+}
+
+export interface SpotilocalSkipPreviousOptions extends SpotilocalRequestOptions {
+  /**
+   * When `true` (default, matching Spotify's Previous button), restarts the current track from
+   * `0:00` if past ~3 seconds; when `false`, always skips to the previous track.
+   */
+  allowSeeking?: boolean
+}
+
+export type SpotilocalQueueAddOptions = SpotilocalRequestOptions &
+  (
+    | { position?: SpotilocalQueuePosition; beforeUid?: never; afterUid?: never }
+    | { beforeUid: string; position?: never; afterUid?: never }
+    | { afterUid: string; position?: never; beforeUid?: never }
+  )
+
+export type SpotilocalQueueMoveOptions = SpotilocalRequestOptions & SpotilocalQueuePlacement
+
+export interface SpotilocalSearchOptions extends SpotilocalRequestOptions {
+  /** Number of tracks to return (`1..50`, default `10`). */
+  limit?: number
+  /** Pagination offset (`0..1000`, default `0`). */
+  offset?: number
+}
+
+export interface SpotilocalQueueController {
+  add(target: SpotilocalUriTarget, options?: SpotilocalQueueAddOptions): Promise<void>
+  move(uid: string, options: SpotilocalQueueMoveOptions): Promise<void>
+  remove(uid: string, options?: SpotilocalRequestOptions): Promise<void>
+  clear(options?: SpotilocalRequestOptions): Promise<void>
 }
 
 export interface SpotilocalSubscribeOptions {
@@ -152,6 +242,48 @@ export interface SpotilocalClient {
   ): () => void
   onStatusChange(listener: (status: SpotilocalConnectionStatus) => void): () => void
   onError(listener: (error: SpotilocalClientError) => void): () => void
+  /** Start playing a track, album, playlist, episode, or other playable Spotify URI/link. */
+  play(target: SpotilocalUriTarget, options?: SpotilocalPlayOptions): Promise<void>
+  /** Resume paused playback on the active (or specified) Spotify Connect device. */
+  resume(options?: SpotilocalDeviceTargetOptions): Promise<void>
+  /** Pause playback on the active Connect device. */
+  pause(options?: SpotilocalRequestOptions): Promise<void>
+  /**
+   * Toggle between playing and paused on the active device. When a non-active `deviceId` is
+   * provided, transfers and resumes playback on that device even if another device is playing.
+   */
+  togglePlay(options?: SpotilocalDeviceTargetOptions): Promise<void>
+  /** Skip to the next track. */
+  skipNext(options?: SpotilocalRequestOptions): Promise<void>
+  /** Skip to the previous track (or restart the current track when `allowSeeking` is `true`, the default). */
+  skipPrevious(options?: SpotilocalSkipPreviousOptions): Promise<void>
+  /** Jump playback directly to an upcoming item in `state.queue` by its `uid`. */
+  skipTo(uid: string, options?: SpotilocalRequestOptions): Promise<void>
+  /** Seek to `positionMs` (`>= 0`) in the current item. */
+  seek(positionMs: number, options?: SpotilocalRequestOptions): Promise<void>
+  /** Set normalized `[0, 1]` playback volume on the active (or specified) Spotify Connect device. */
+  setVolume(volume: number, options?: SpotilocalDeviceTargetOptions): Promise<void>
+  /** Set shuffle mode (`boolean` or `'off' | 'on' | 'smart'`). */
+  setShuffle(
+    mode: boolean | SpotilocalShuffleMode,
+    options?: SpotilocalRequestOptions
+  ): Promise<void>
+  /** Set repeat mode (`'off' | 'context' | 'track'`). */
+  setRepeat(mode: SpotilocalRepeatMode, options?: SpotilocalRequestOptions): Promise<void>
+  /** Transfer playback to another Spotify Connect device by its `id` from `state.devices`. */
+  transfer(deviceId: string, options?: SpotilocalTransferOptions): Promise<void>
+  /** Queue management methods (`add`, `move`, `remove`, `clear`). */
+  readonly queue: SpotilocalQueueController
+  /** Search Spotify's track catalogue (requires *Allow catalogue search* in Preferences). */
+  search(query: string, options?: SpotilocalSearchOptions): Promise<SpotilocalSearchResponse>
+  /** Send a raw `SpotilocalCommand` payload to `POST /api/command`. */
+  sendCommand(command: SpotilocalCommand, options?: SpotilocalRequestOptions): Promise<void>
+  /** Fetch `/health` using this client's configured HTTP endpoint. */
+  fetchHealth(options?: SpotilocalRequestOptions): Promise<SpotilocalHealthResponse>
+  /** Fetch `/api/state` using this client's configured HTTP endpoint and default state query options. */
+  fetchState(
+    options?: SpotilocalStateQueryOptions & SpotilocalRequestOptions
+  ): Promise<SpotilocalState>
 }
 
 interface InternalFrameLoop {
@@ -331,6 +463,9 @@ const appendStateQueryParams = (baseUrl: string, options: SpotilocalStateQueryOp
       params.push(['previous', String(count)])
     }
   }
+  if (options.devices === true) {
+    params.push(['devices', 'true'])
+  }
   const serializedMeta = serializeMetaOption(options.meta)
   if (serializedMeta) {
     params.push(['meta', serializedMeta])
@@ -359,11 +494,92 @@ const appendStateQueryParams = (baseUrl: string, options: SpotilocalStateQueryOp
   }
 }
 
+const deriveHttpBaseUrlFromWsUrl = (wsUrl: string): string => {
+  try {
+    const parsed = new URL(wsUrl)
+    if (parsed.protocol === 'ws:') {
+      parsed.protocol = 'http:'
+    } else if (parsed.protocol === 'wss:') {
+      parsed.protocol = 'https:'
+    }
+    parsed.search = ''
+    parsed.hash = ''
+    return parsed.toString().replace(/\/+$/, '')
+  } catch {
+    return wsUrl
+      .replace(/^ws:/i, 'http:')
+      .replace(/^wss:/i, 'https:')
+      .replace(/[?#].*$/, '')
+      .replace(/\/+$/, '')
+  }
+}
+
+const normalizeHttpBaseUrl = (httpBaseUrl: string): string => {
+  try {
+    const parsed = new URL(httpBaseUrl)
+    parsed.search = ''
+    parsed.hash = ''
+    return parsed.toString().replace(/\/+$/, '')
+  } catch {
+    return httpBaseUrl.replace(/[?#].*$/, '').replace(/\/+$/, '')
+  }
+}
+
+const deriveWsUrlFromHttpBaseUrl = (httpBaseUrl: string): string => {
+  const normalized = normalizeHttpBaseUrl(httpBaseUrl)
+  try {
+    const parsed = new URL(normalized)
+    if (parsed.protocol === 'http:') {
+      parsed.protocol = 'ws:'
+    } else if (parsed.protocol === 'https:') {
+      parsed.protocol = 'wss:'
+    }
+    return parsed.toString().replace(/\/+$/, '')
+  } catch {
+    return normalized
+      .replace(/^http:/i, 'ws:')
+      .replace(/^https:/i, 'wss:')
+      .replace(/\/+$/, '')
+  }
+}
+
+const resolveUriTarget = (target: SpotilocalUriTarget): string => {
+  const raw = typeof target === 'string' ? target : target?.uri
+  if (typeof raw !== 'string') {
+    return ''
+  }
+  const normalized = toSpotifyUri(raw)
+  return normalized ?? raw.trim()
+}
+
 export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): SpotilocalClient => {
   const host = options.host ?? '127.0.0.1'
   const port = options.port ?? SPOTILOCAL_DEFAULT_PORT
-  const baseUrl = options.url ?? `ws://${formatUrlHost(host)}:${port}`
-  const url = appendStateQueryParams(baseUrl, options)
+  const wsBaseUrl =
+    options.url ??
+    (options.baseUrl
+      ? deriveWsUrlFromHttpBaseUrl(options.baseUrl)
+      : `ws://${formatUrlHost(host)}:${port}`)
+  const httpBaseUrl = options.baseUrl
+    ? normalizeHttpBaseUrl(options.baseUrl)
+    : options.url
+      ? deriveHttpBaseUrlFromWsUrl(options.url)
+      : `http://${formatUrlHost(host)}:${port}`
+  const defaultStateQueryOptions: SpotilocalStateQueryOptions = {
+    transitions: options.transitions,
+    curves: options.curves,
+    queue: options.queue,
+    previous: options.previous,
+    devices: options.devices,
+    meta: options.meta,
+    waveformBins: options.waveformBins
+  }
+  const buildHttpOptions = (reqOptions?: SpotilocalRequestOptions): SpotilocalHttpOptions => ({
+    baseUrl: httpBaseUrl,
+    fetch: options.fetch,
+    signal: reqOptions?.signal
+  })
+  const url = appendStateQueryParams(wsBaseUrl, options)
   const reconnect = options.reconnect ?? true
   const minDelay =
     typeof options.reconnectMinDelayMs === 'number' &&
@@ -671,7 +887,144 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
       return () => {
         errorListeners.delete(listener)
       }
-    }
+    },
+    play: (target, playOptions) => {
+      const command: Extract<SpotilocalCommand, { command: 'play' }> = {
+        command: 'play',
+        uri: resolveUriTarget(target)
+      }
+      if (playOptions?.contextUri !== undefined) {
+        command.contextUri = resolveUriTarget(playOptions.contextUri)
+      }
+      if (playOptions?.positionMs !== undefined) {
+        command.positionMs = playOptions.positionMs
+      }
+      if (playOptions?.deviceId !== undefined) {
+        command.deviceId = playOptions.deviceId
+      }
+      return sendSpotilocalCommand(command, buildHttpOptions(playOptions))
+    },
+    resume: (resumeOptions) => {
+      const command: Extract<SpotilocalCommand, { command: 'resume' }> = { command: 'resume' }
+      if (resumeOptions?.deviceId !== undefined) {
+        command.deviceId = resumeOptions.deviceId
+      }
+      return sendSpotilocalCommand(command, buildHttpOptions(resumeOptions))
+    },
+    pause: (reqOptions) =>
+      sendSpotilocalCommand({ command: 'pause' }, buildHttpOptions(reqOptions)),
+    togglePlay: (toggleOptions) => {
+      const command: Extract<SpotilocalCommand, { command: 'toggle_play' }> = {
+        command: 'toggle_play'
+      }
+      if (toggleOptions?.deviceId !== undefined) {
+        command.deviceId = toggleOptions.deviceId
+      }
+      return sendSpotilocalCommand(command, buildHttpOptions(toggleOptions))
+    },
+    skipNext: (reqOptions) =>
+      sendSpotilocalCommand({ command: 'skip_next' }, buildHttpOptions(reqOptions)),
+    skipPrevious: (skipOptions) => {
+      const command: Extract<SpotilocalCommand, { command: 'skip_prev' }> = {
+        command: 'skip_prev'
+      }
+      if (skipOptions?.allowSeeking !== undefined) {
+        command.allowSeeking = skipOptions.allowSeeking
+      }
+      return sendSpotilocalCommand(command, buildHttpOptions(skipOptions))
+    },
+    skipTo: (uid, reqOptions) =>
+      sendSpotilocalCommand({ command: 'skip_to', uid }, buildHttpOptions(reqOptions)),
+    seek: (positionMs, reqOptions) =>
+      sendSpotilocalCommand({ command: 'seek', positionMs }, buildHttpOptions(reqOptions)),
+    setVolume: (volume, volumeOptions) => {
+      const command: Extract<SpotilocalCommand, { command: 'set_volume' }> = {
+        command: 'set_volume',
+        volume
+      }
+      if (volumeOptions?.deviceId !== undefined) {
+        command.deviceId = volumeOptions.deviceId
+      }
+      return sendSpotilocalCommand(command, buildHttpOptions(volumeOptions))
+    },
+    setShuffle: (mode, reqOptions) => {
+      const normalizedMode: SpotilocalShuffleMode =
+        typeof mode === 'boolean' ? (mode ? 'on' : 'off') : mode
+      return sendSpotilocalCommand(
+        { command: 'set_shuffle', mode: normalizedMode },
+        buildHttpOptions(reqOptions)
+      )
+    },
+    setRepeat: (mode, reqOptions) =>
+      sendSpotilocalCommand({ command: 'set_repeat', mode }, buildHttpOptions(reqOptions)),
+    transfer: (deviceId, transferOptions) => {
+      const command: Extract<SpotilocalCommand, { command: 'transfer' }> = {
+        command: 'transfer',
+        deviceId
+      }
+      if (transferOptions?.play !== undefined) {
+        command.play = transferOptions.play
+      }
+      return sendSpotilocalCommand(command, buildHttpOptions(transferOptions))
+    },
+    queue: {
+      add: (target, addOptions) => {
+        const uri = resolveUriTarget(target)
+        const payload: Record<string, unknown> = { command: 'queue_add', uri }
+        if (addOptions && typeof addOptions === 'object') {
+          if ('beforeUid' in addOptions && addOptions.beforeUid !== undefined) {
+            payload.beforeUid = addOptions.beforeUid
+          }
+          if ('afterUid' in addOptions && addOptions.afterUid !== undefined) {
+            payload.afterUid = addOptions.afterUid
+          }
+          if ('position' in addOptions && addOptions.position !== undefined) {
+            payload.position = addOptions.position
+          }
+        }
+        return sendSpotilocalCommand(
+          payload as unknown as Extract<SpotilocalCommand, { command: 'queue_add' }>,
+          buildHttpOptions(addOptions)
+        )
+      },
+      move: (uid, moveOptions) => {
+        const payload: Record<string, unknown> = { command: 'queue_move', uid }
+        if (moveOptions && typeof moveOptions === 'object') {
+          if ('beforeUid' in moveOptions && moveOptions.beforeUid !== undefined) {
+            payload.beforeUid = moveOptions.beforeUid
+          }
+          if ('afterUid' in moveOptions && moveOptions.afterUid !== undefined) {
+            payload.afterUid = moveOptions.afterUid
+          }
+          if ('position' in moveOptions && moveOptions.position !== undefined) {
+            payload.position = moveOptions.position
+          }
+        }
+        return sendSpotilocalCommand(
+          payload as unknown as Extract<SpotilocalCommand, { command: 'queue_move' }>,
+          buildHttpOptions(moveOptions)
+        )
+      },
+      remove: (uid, reqOptions) =>
+        sendSpotilocalCommand({ command: 'queue_remove', uid }, buildHttpOptions(reqOptions)),
+      clear: (reqOptions) =>
+        sendSpotilocalCommand({ command: 'queue_clear' }, buildHttpOptions(reqOptions))
+    },
+    search: (query, searchOptions) =>
+      searchSpotilocal(query, {
+        ...buildHttpOptions(searchOptions),
+        limit: searchOptions?.limit,
+        offset: searchOptions?.offset
+      }),
+    sendCommand: (command, reqOptions) =>
+      sendSpotilocalCommand(command, buildHttpOptions(reqOptions)),
+    fetchHealth: (reqOptions) => fetchSpotilocalHealth(buildHttpOptions(reqOptions)),
+    fetchState: (stateOptions) =>
+      fetchSpotilocalState({
+        ...defaultStateQueryOptions,
+        ...stateOptions,
+        ...buildHttpOptions(stateOptions)
+      })
   }
 }
 
@@ -686,7 +1039,7 @@ export interface SpotilocalHttpOptions {
 
 const resolveBaseUrl = (options: SpotilocalHttpOptions = {}): string => {
   if (options.baseUrl) {
-    return options.baseUrl.replace(/\/+$/, '')
+    return normalizeHttpBaseUrl(options.baseUrl)
   }
   const host = options.host ?? '127.0.0.1'
   const port = options.port ?? SPOTILOCAL_DEFAULT_PORT
@@ -708,6 +1061,84 @@ const parseJsonResponse = async (response: Response, endpoint: string): Promise<
   }
 }
 
+const parseRetryAfterHeaderMs = (headerValue: string | null): number | undefined => {
+  if (!headerValue) {
+    return undefined
+  }
+  const trimmed = headerValue.trim()
+  if (!trimmed) {
+    return undefined
+  }
+  const seconds = Number(trimmed)
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.round(seconds * 1000)
+  }
+  const retryAtMs = Date.parse(trimmed)
+  if (Number.isFinite(retryAtMs)) {
+    return Math.max(0, Math.round(retryAtMs - Date.now()))
+  }
+  return undefined
+}
+
+const createHttpErrorFromResponse = async (
+  response: Response,
+  endpoint: string
+): Promise<SpotilocalClientError> => {
+  const defaultMessage = `Spotilocal ${endpoint} returned HTTP ${response.status}`
+  const headerRetryAfterMs = parseRetryAfterHeaderMs(response.headers?.get?.('retry-after') ?? null)
+  let parsed: unknown
+  try {
+    parsed = await response.json()
+  } catch {
+    const details: SpotilocalClientErrorDetails | undefined =
+      headerRetryAfterMs !== undefined ? { retryAfterMs: headerRetryAfterMs } : undefined
+    return new SpotilocalClientError(
+      'http_error',
+      defaultMessage,
+      undefined,
+      response.status,
+      details
+    )
+  }
+
+  if (isRecord(parsed) && parsed.ok === false && isRecord(parsed.error)) {
+    const apiCode =
+      typeof parsed.error.code === 'string'
+        ? (parsed.error.code as SpotilocalApiErrorCode)
+        : undefined
+    const message =
+      typeof parsed.error.message === 'string' && parsed.error.message.trim()
+        ? parsed.error.message.trim()
+        : defaultMessage
+    const retryAfterMs =
+      typeof parsed.error.retryAfterMs === 'number' &&
+      Number.isFinite(parsed.error.retryAfterMs) &&
+      parsed.error.retryAfterMs >= 0
+        ? parsed.error.retryAfterMs
+        : headerRetryAfterMs
+    const upstreamStatus =
+      typeof parsed.error.upstreamStatus === 'number' &&
+      Number.isFinite(parsed.error.upstreamStatus)
+        ? parsed.error.upstreamStatus
+        : undefined
+    return new SpotilocalClientError('http_error', message, undefined, response.status, {
+      apiCode,
+      retryAfterMs,
+      upstreamStatus
+    })
+  }
+
+  const details: SpotilocalClientErrorDetails | undefined =
+    headerRetryAfterMs !== undefined ? { retryAfterMs: headerRetryAfterMs } : undefined
+  return new SpotilocalClientError(
+    'http_error',
+    defaultMessage,
+    undefined,
+    response.status,
+    details
+  )
+}
+
 export const fetchSpotilocalHealth = async (
   options: SpotilocalHttpOptions = {}
 ): Promise<SpotilocalHealthResponse> => {
@@ -716,12 +1147,7 @@ export const fetchSpotilocalHealth = async (
     signal: options.signal
   })
   if (!response.ok) {
-    throw new SpotilocalClientError(
-      'http_error',
-      `Spotilocal /health returned HTTP ${response.status}`,
-      undefined,
-      response.status
-    )
+    throw await createHttpErrorFromResponse(response, '/health')
   }
   const json = await parseJsonResponse(response, '/health')
   if (
@@ -733,14 +1159,29 @@ export const fetchSpotilocalHealth = async (
     (json.isLoggedIn !== null && typeof json.isLoggedIn !== 'boolean') ||
     !isRecord(json.capabilities) ||
     typeof json.capabilities.extraMetadata !== 'boolean' ||
-    typeof json.capabilities.passiveLyrics !== 'boolean'
+    typeof json.capabilities.passiveLyrics !== 'boolean' ||
+    (json.capabilities.playbackControl !== undefined &&
+      typeof json.capabilities.playbackControl !== 'boolean') ||
+    (json.capabilities.search !== undefined && typeof json.capabilities.search !== 'boolean')
   ) {
     throw new SpotilocalClientError(
       'invalid_message',
       'Spotilocal /health returned an invalid health payload'
     )
   }
-  return json as unknown as SpotilocalHealthResponse
+  return {
+    ok: true,
+    version: json.version,
+    schemaVersion: json.schemaVersion as typeof SPOTILOCAL_SCHEMA_VERSION,
+    isLoggedIn: json.isLoggedIn,
+    isPlaying: json.isPlaying,
+    capabilities: {
+      extraMetadata: json.capabilities.extraMetadata,
+      passiveLyrics: json.capabilities.passiveLyrics,
+      playbackControl: json.capabilities.playbackControl === true,
+      search: json.capabilities.search === true
+    }
+  }
 }
 
 export interface SpotilocalFetchStateOptions
@@ -755,12 +1196,7 @@ export const fetchSpotilocalState = async (
     signal: options.signal
   })
   if (!response.ok) {
-    throw new SpotilocalClientError(
-      'http_error',
-      `Spotilocal /api/state returned HTTP ${response.status}`,
-      undefined,
-      response.status
-    )
+    throw await createHttpErrorFromResponse(response, '/api/state')
   }
   const json = await parseJsonResponse(response, '/api/state')
   if (!isRecord(json)) {
@@ -778,7 +1214,8 @@ export const fetchSpotilocalState = async (
   if (
     typeof json.isPlaying !== 'boolean' ||
     !Array.isArray(json.queue) ||
-    !Array.isArray(json.previous)
+    !Array.isArray(json.previous) ||
+    ('devices' in json && json.devices !== undefined && !Array.isArray(json.devices))
   ) {
     throw new SpotilocalClientError(
       'invalid_message',
@@ -790,4 +1227,67 @@ export const fetchSpotilocalState = async (
       ? { ...json, meta: decodeSpotilocalMeta(json.meta) }
       : json
   return decoded as unknown as SpotilocalState
+}
+
+export const sendSpotilocalCommand = async (
+  command: SpotilocalCommand,
+  options: SpotilocalHttpOptions = {}
+): Promise<void> => {
+  const fetchImpl = options.fetch ?? globalThis.fetch
+  const response = await fetchImpl(`${resolveBaseUrl(options)}/api/command`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(command),
+    signal: options.signal
+  })
+  if (!response.ok) {
+    throw await createHttpErrorFromResponse(response, '/api/command')
+  }
+  const json = await parseJsonResponse(response, '/api/command')
+  if (!isRecord(json) || json.ok !== true) {
+    throw new SpotilocalClientError(
+      'invalid_message',
+      'Spotilocal /api/command returned an invalid command response'
+    )
+  }
+}
+
+export interface SpotilocalFetchSearchOptions
+  extends SpotilocalHttpOptions, SpotilocalSearchOptions {}
+
+export const searchSpotilocal = async (
+  query: string,
+  options: SpotilocalFetchSearchOptions = {}
+): Promise<SpotilocalSearchResponse> => {
+  const fetchImpl = options.fetch ?? globalThis.fetch
+  const params = new URLSearchParams()
+  params.set('q', query)
+  if (options.limit !== undefined) {
+    params.set('limit', String(options.limit))
+  }
+  if (options.offset !== undefined) {
+    params.set('offset', String(options.offset))
+  }
+  const response = await fetchImpl(`${resolveBaseUrl(options)}/api/search?${params.toString()}`, {
+    signal: options.signal
+  })
+  if (!response.ok) {
+    throw await createHttpErrorFromResponse(response, '/api/search')
+  }
+  const json = await parseJsonResponse(response, '/api/search')
+  if (
+    !isRecord(json) ||
+    typeof json.query !== 'string' ||
+    typeof json.offset !== 'number' ||
+    typeof json.limit !== 'number' ||
+    typeof json.total !== 'number' ||
+    typeof json.hasMore !== 'boolean' ||
+    !Array.isArray(json.items)
+  ) {
+    throw new SpotilocalClientError(
+      'invalid_message',
+      'Spotilocal /api/search returned an invalid search payload'
+    )
+  }
+  return json as unknown as SpotilocalSearchResponse
 }

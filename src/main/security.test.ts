@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildDevDebugWidgetUrl,
+  buildLocalApiPlaygroundUrl,
   classifySpotifyLoginResponse,
   extractBearerToken,
+  extractBoundedHeader,
+  extractLocalDeviceId,
+  extractLocalObserverDevicePrefix,
+  extractRegionalSpclientOrigin,
   isAllowedSettingsUrl,
   isAllowedSpotifyNavigationUrl,
   isAllowedSpotifyPermission,
@@ -9,6 +15,7 @@ import {
   isSpotifyPlayerOrigin,
   isValidSystemClockOffset,
   MAX_SYSTEM_CLOCK_OFFSET_MS,
+  resolveSafeDevRendererOrigin,
   resolveSafeExternalReleaseUrl
 } from './security'
 import { DEFAULT_RELEASES_URL } from './update-check'
@@ -303,6 +310,28 @@ describe('main process security boundaries', () => {
         isDev: true
       })
     ).toBe(false)
+    // Non-loopback devRendererUrl is ignored (never trusted) and falls back to expectedFileUrl
+    expect(
+      isAllowedSettingsUrl('https://evil.example/preferences/index.html', {
+        expectedFileUrl: posixExpected,
+        devRendererUrl: 'https://evil.example',
+        isDev: true
+      })
+    ).toBe(false)
+    expect(
+      isAllowedSettingsUrl(posixExpected, {
+        expectedFileUrl: posixExpected,
+        devRendererUrl: 'https://evil.example',
+        isDev: true
+      })
+    ).toBe(true)
+    expect(
+      isAllowedSettingsUrl('http://localhost:5173/preferences/index.html', {
+        expectedFileUrl: posixExpected,
+        devRendererUrl: 'http://localhost:5173/',
+        isDev: true
+      })
+    ).toBe(true)
     expect(isAllowedSettingsUrl('', { expectedFileUrl: posixExpected })).toBe(false)
   })
 
@@ -323,5 +352,92 @@ describe('main process security boundaries', () => {
     expect(isValidSystemClockOffset(Number.POSITIVE_INFINITY)).toBe(false)
     expect(isValidSystemClockOffset(Number.NEGATIVE_INFINITY)).toBe(false)
     expect(isValidSystemClockOffset({})).toBe(false)
+  })
+
+  it('extracts regional spclient origins and bounded headers safely', () => {
+    expect(
+      extractRegionalSpclientOrigin('https://gew1-spclient.spotify.com/connect-state/v1/cluster')
+    ).toBe('https://gew1-spclient.spotify.com')
+    expect(
+      extractRegionalSpclientOrigin('https://spclient.wg.spotify.com/connect-state/v1/cluster')
+    ).toBeNull()
+    expect(extractRegionalSpclientOrigin('http://gew1-spclient.spotify.com/x')).toBeNull()
+    expect(extractRegionalSpclientOrigin('https://gew1-spclient.spotify.com:8443/x')).toBeNull()
+    expect(extractRegionalSpclientOrigin('https://user@gew1-spclient.spotify.com/x')).toBeNull()
+
+    expect(
+      extractBoundedHeader({ 'Client-Token': '  token-1234567890  ' }, 'client-token', 10, 128)
+    ).toBe('token-1234567890')
+    expect(extractBoundedHeader({ 'client-token': 'short' }, 'client-token', 10, 128)).toBeNull()
+    expect(
+      extractBoundedHeader({ 'client-token': 'bad\r\nheader-value' }, 'client-token', 1, 128)
+    ).toBeNull()
+
+    const hex40 = 'ffac48200d271cc5b72150ebfde90cac4678d4be'
+    expect(
+      extractLocalDeviceId(`https://gew1-spclient.spotify.com/connect-state/v1/devices/${hex40}`)
+    ).toBe(hex40)
+    expect(
+      extractLocalDeviceId(
+        `https://spclient.wg.spotify.com/track-playback/v1/devices/${hex40.toUpperCase()}/state`
+      )
+    ).toBe(hex40)
+    expect(
+      extractLocalDeviceId(
+        `https://gew1-spclient.spotify.com/connect-state/v1/player/command/from/${hex40}/to/${'1'.repeat(40)}`
+      )
+    ).toBe(hex40)
+    expect(
+      extractLocalDeviceId(
+        `https://gew1-spclient.spotify.com/connect-state/v1/devices/hobs_${hex40.slice(0, 35)}`
+      )
+    ).toBeNull()
+    expect(
+      extractLocalObserverDevicePrefix(
+        `https://gew1-spclient.spotify.com/connect-state/v1/devices/hobs_${hex40.slice(0, 35).toUpperCase()}`
+      )
+    ).toBe(hex40.slice(0, 35))
+    expect(
+      extractLocalObserverDevicePrefix(
+        `https://gew1-spclient.spotify.com/connect-state/v1/devices/hobs_${hex40.slice(0, 12)}`
+      )
+    ).toBeNull()
+    expect(
+      extractLocalObserverDevicePrefix(
+        `https://evil.example/connect-state/v1/devices/hobs_${hex40.slice(0, 35)}`
+      )
+    ).toBeNull()
+    expect(
+      extractLocalDeviceId(`https://evil.example/connect-state/v1/devices/${hex40}`)
+    ).toBeNull()
+  })
+
+  it('validates loopback dev renderer origins and builds safe debug widget URLs', () => {
+    expect(resolveSafeDevRendererOrigin('http://localhost:5173/preferences/')).toBe(
+      'http://localhost:5173'
+    )
+    expect(resolveSafeDevRendererOrigin('http://127.0.0.1:5173')).toBe('http://127.0.0.1:5173')
+    expect(resolveSafeDevRendererOrigin('http://[::1]:5173')).toBe('http://[::1]:5173')
+    expect(resolveSafeDevRendererOrigin('https://evil.example:5173')).toBeNull()
+    expect(resolveSafeDevRendererOrigin('http://user:pass@localhost:5173')).toBeNull()
+    expect(resolveSafeDevRendererOrigin('file:///tmp/index.html')).toBeNull()
+    expect(resolveSafeDevRendererOrigin(undefined)).toBeNull()
+
+    expect(buildDevDebugWidgetUrl('http://localhost:5173', 25000)).toBe(
+      'http://localhost:5173/debug/?__wsport=25000'
+    )
+    expect(buildDevDebugWidgetUrl('http://[::1]:5173/', 0)).toBe(
+      'http://[::1]:5173/debug/?__wsport=24872'
+    )
+    expect(buildDevDebugWidgetUrl('http://localhost:5173', null)).toBe(
+      'http://localhost:5173/debug/?__wsport=24872'
+    )
+    expect(buildDevDebugWidgetUrl('https://evil.example', 24872)).toBeNull()
+
+    expect(buildLocalApiPlaygroundUrl(24872)).toBe('http://127.0.0.1:24872/debug/')
+    expect(buildLocalApiPlaygroundUrl(65535)).toBe('http://127.0.0.1:65535/debug/')
+    expect(buildLocalApiPlaygroundUrl(0)).toBeNull()
+    expect(buildLocalApiPlaygroundUrl(70000)).toBeNull()
+    expect(buildLocalApiPlaygroundUrl(null)).toBeNull()
   })
 })

@@ -91,6 +91,7 @@ describe('settings preload IPC bridge', () => {
       'logout',
       'login',
       'open-output-directory',
+      'open-api-playground',
       'clear-history',
       'resize-settings',
       'hide-settings'

@@ -12,7 +12,6 @@ import {
   SpotilocalDeckTiming,
   SpotilocalHistoryItem,
   SpotilocalPlayableItem,
-  SpotilocalPlaybackSource,
   SpotilocalQueuedItem,
   SpotilocalQueueItem,
   SpotilocalTransition,
@@ -44,6 +43,15 @@ import {
   setActiveTransitionRawTrackUris
 } from './api-handlers'
 import { extendedMetadataFetcher } from './extended-metadata'
+import {
+  isAdItem,
+  isNonAudibleQueueMarker,
+  normalizeTrackUid,
+  parsePlaybackSource
+} from './queue-helpers'
+import { spotifySession } from './session'
+
+export { isAdItem }
 
 // Upcoming and session-recent tracks are capped so the exposed payload stays bounded.
 const QUEUE_LIMIT = 20
@@ -110,46 +118,6 @@ const parseExplicitFlag = (
   if (flag === 'false') return false
   return null
 }
-
-export const normalizeTrackUid = (uid?: string, meta?: Record<string, string>): string | null => {
-  if (typeof uid !== 'string' || !uid) {
-    return null
-  }
-  const rawIteration = ownString(meta, 'iteration')
-  const iteration = rawIteration ? rawIteration.trim() : ''
-  if (iteration && iteration !== '0') {
-    return `${uid}:${iteration}`
-  }
-  return uid
-}
-
-export const parsePlaybackSource = (
-  provider?: string,
-  meta?: Record<string, string>
-): SpotilocalPlaybackSource => {
-  const normalized = typeof provider === 'string' ? provider.trim().toLowerCase() : ''
-  if (normalized === 'queue' || ownString(meta, 'is_queued') === 'true') {
-    return 'queue'
-  }
-  if (normalized === 'autoplay') {
-    return 'autoplay'
-  }
-  if (normalized === 'context' || normalized === 'unavailable') {
-    return 'context'
-  }
-  return 'unknown'
-}
-
-export const isAdItem = (
-  uri: string | undefined,
-  meta?: Record<string, string>,
-  provider?: string
-): boolean =>
-  Boolean(
-    (typeof uri === 'string' && uri.startsWith('spotify:ad:')) ||
-    provider === 'ad' ||
-    ownString(meta, 'is_advertisement') === 'true'
-  )
 
 const extractMetadataArtists = (meta: Record<string, string>): Artist[] => {
   const indexed: Array<{ index: number; name: string; uri: string | null }> = []
@@ -1045,29 +1013,6 @@ const resolveQueuedItem = (
   }
 }
 
-const isNonAudibleQueueMarker = (
-  context: ContextTrack,
-  repeatMode: ApplicationState['repeatMode']
-): boolean => {
-  const meta = context.metadata
-  if (ownString(meta, 'hidden') === 'true' || ownString(meta, 'removed') === 'true') {
-    return true
-  }
-  if (Array.isArray(context.removed) && context.removed.length > 0) {
-    return true
-  }
-  if (context.uri.startsWith('spotify:meta:')) {
-    return true
-  }
-  if (
-    context.uri === 'spotify:delimiter' &&
-    (repeatMode === 'context' || ownString(meta, 'hidden') === 'true')
-  ) {
-    return true
-  }
-  return false
-}
-
 const resolveQueueWithRawMeta = (
   state: ApplicationState,
   currentItem: SpotilocalCurrent | null
@@ -1474,6 +1419,7 @@ export const resetPlaybackState = () => {
   }
   clearTrackLinkAliases(retainedTrackMap)
   // Wipe token, abort active fetches, cancel timers, and clear extended-metadata cache BEFORE publishing logged-out snapshot.
+  spotifySession.reset({ wipeToken: true })
   extendedMetadataFetcher.resetSession({ wipeToken: true })
   isResolving = true
   try {
@@ -1507,9 +1453,16 @@ export const resetPlaybackState = () => {
       transition: null,
       context: null,
       device: null,
+      activeDeviceId: null,
+      activeDeviceAliasId: null,
+      connectDevices: [],
+      connectDeviceAliasMap: {},
+      queueRevision: undefined,
       queue: [],
       previous: [],
       queueNextTracks: undefined,
+      queuePrevTracks: undefined,
+      playerRestrictions: undefined,
       resolvedForTrackUri: undefined,
       trackMap: retainedTrackMap,
       albumMap: retainedAlbumMap,

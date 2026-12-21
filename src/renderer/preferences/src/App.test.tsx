@@ -41,6 +41,8 @@ const makeSettingsState = (
     enableWebWidget: true,
     webWidgetPort: 24872,
     allowExtraMetadata: false,
+    allowPlaybackControl: false,
+    allowSearch: false,
     runOnStartup: false,
     receiveBetaUpdates: null
   },
@@ -137,19 +139,53 @@ describe('Preferences App', () => {
     expect(customHtml).toContain('Login')
   })
 
-  it('renders the Allow fetching extra metadata toggle inside Local Server (OFF by default)', () => {
-    const offHtml = renderToStaticMarkup(<App />)
-    expect(offHtml).toContain('Allow fetching extra metadata')
-    expect(offHtml).toMatch(
-      /role="switch"[^>]*aria-checked="false"[^>]*>.*Allow fetching extra metadata/
+  it('collapses the three opt-in Local Server toggles and API playground inside Advanced by default', () => {
+    const collapsedOffHtml = renderToStaticMarkup(<App />)
+    expect(collapsedOffHtml).toContain('Advanced')
+    expect(collapsedOffHtml).toMatch(
+      /aria-expanded="false"[^>]*aria-controls="local-server-advanced"/
     )
+    expect(collapsedOffHtml).not.toContain('Allow fetching extra metadata')
+    expect(collapsedOffHtml).not.toContain('Allow playback control')
+    expect(collapsedOffHtml).not.toContain('Allow catalogue search')
+    expect(collapsedOffHtml).not.toContain('API playground')
 
     storeState.current = makeSettingsState({
-      userSettings: { ...makeSettingsState().userSettings!, allowExtraMetadata: true }
+      userSettings: {
+        ...makeSettingsState().userSettings!,
+        allowExtraMetadata: true,
+        allowPlaybackControl: true,
+        allowSearch: false
+      }
     })
-    const onHtml = renderToStaticMarkup(<App />)
-    expect(onHtml).toMatch(
+    const expandedPartialHtml = renderToStaticMarkup(<App initialAdvancedOpen />)
+    expect(expandedPartialHtml).toMatch(
+      /aria-expanded="true"[^>]*aria-controls="local-server-advanced"/
+    )
+    expect(expandedPartialHtml).toContain('Extra requests using your Spotify session')
+    expect(expandedPartialHtml).toMatch(
       /role="switch"[^>]*aria-checked="true"[^>]*>.*Allow fetching extra metadata/
+    )
+    expect(expandedPartialHtml).toMatch(
+      /role="switch"[^>]*aria-checked="true"[^>]*>.*Allow playback control/
+    )
+    expect(expandedPartialHtml).toMatch(
+      /role="switch"[^>]*aria-checked="false"[^>]*>.*Allow catalogue search/
+    )
+    expect(expandedPartialHtml).toContain('API playground')
+    expect(expandedPartialHtml).not.toMatch(/disabled=""[^>]*>.*API playground/)
+
+    storeState.current = makeSettingsState({ webWidgetPortError: true })
+    const portErrorHtml = renderToStaticMarkup(<App initialAdvancedOpen />)
+    expect(portErrorHtml).toMatch(/disabled=""[^>]*>.*API playground/)
+    expect(portErrorHtml).toMatch(
+      /role="switch"[^>]*aria-checked="false"[^>]*>.*Allow fetching extra metadata/
+    )
+    expect(portErrorHtml).toMatch(
+      /role="switch"[^>]*aria-checked="false"[^>]*>.*Allow playback control/
+    )
+    expect(portErrorHtml).toMatch(
+      /role="switch"[^>]*aria-checked="false"[^>]*>.*Allow catalogue search/
     )
   })
 })

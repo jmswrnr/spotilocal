@@ -2,6 +2,7 @@ import { ipcRenderer } from 'electron'
 import {
   createDealerWsHostMatcher,
   DEALER_ACTIVITY_THROTTLE_MS,
+  disableProtectedMediaPlayback,
   ensureRightSidebarNowPlayingView,
   extractLyricsTrackUri,
   extractRequestMethod,
@@ -79,6 +80,9 @@ if (isSpotifyPlayerLocation(window.location?.href)) {
   }
 
   ensureRightSidebarNowPlayingView(typeof localStorage !== 'undefined' ? localStorage : undefined)
+  disableProtectedMediaPlayback(
+    typeof HTMLMediaElement !== 'undefined' ? HTMLMediaElement.prototype : undefined
+  )
 
   let latestTimeSyncSeq = 0
 

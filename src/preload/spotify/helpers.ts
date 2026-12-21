@@ -460,3 +460,36 @@ export const handleDealerMessageData = (data: unknown, ipc: PreloadIpcSender): v
     console.error(e)
   }
 }
+
+/**
+ * Prevent Spotify's hidden observer window from attempting DRM-protected audio playback.
+ *
+ * Harmony's startup EME probe only checks `requestMediaKeySystemAccess` / `createMediaKeys` /
+ * `createSession` and never calls `HTMLMediaElement.prototype.setMediaKeys`. Rejecting non-null
+ * `setMediaKeys` attachments causes Harmony to treat an accidental transfer onto Spotilocal's
+ * hidden player as an unrecoverable EME attach error — skipping 0 tracks and deregistering the
+ * hidden playback target via stock `DELETE /track-playback/v1/devices/<id>` while leaving the
+ * `hobs_` Connect state observer active. Unencrypted Canvas `<video>` elements never call
+ * `setMediaKeys`, and `setMediaKeys(null)` teardown passes through untouched.
+ */
+export const disableProtectedMediaPlayback = <T>(
+  mediaElementProto: { setMediaKeys?: (mediaKeys: T | null) => Promise<void> } | undefined
+): void => {
+  if (!mediaElementProto || typeof mediaElementProto.setMediaKeys !== 'function') {
+    return
+  }
+  const originalSetMediaKeys = mediaElementProto.setMediaKeys
+  mediaElementProto.setMediaKeys = function (mediaKeys: T | null) {
+    if (mediaKeys == null) {
+      return originalSetMediaKeys.call(this, mediaKeys)
+    }
+    const error =
+      typeof DOMException !== 'undefined'
+        ? new DOMException(
+            'Encrypted media playback is disabled in Spotilocal observer window',
+            'NotSupportedError'
+          )
+        : new Error('Encrypted media playback is disabled in Spotilocal observer window')
+    return Promise.reject(error)
+  }
+}

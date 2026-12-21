@@ -92,9 +92,9 @@ function renderTransition(transition) {
 Opt in to extended metadata (`state.meta`) via `createSpotilocalClient({ meta: ... })`, `fetchSpotilocalState({ meta: ... })`, or `?meta=...` on raw WebSocket / `/api/state` connections. When omitted, `state.meta` is not sent.
 
 - **Passive by default:** `colors`, `widescreen`, `lyrics`, and basic `canvas` (`url` and `type`) are captured opportunistically from Spotify Web Player during normal playback with zero extra requests, even while **Allow fetching extra metadata** is off (`track.canvas` is also populated passively without `?meta=`). Partial visual fields (`images`, `colors`, `banner`) on `artist` and `context` can occasionally populate passively as well.
-- **Active on demand:** Enable **Allow fetching extra metadata** in Spotilocal Preferences → **Local Server & Widget** to pre-resolve upcoming queue tracks (including relinked releases), fetch `audio`, `stats`, `genres`, `catalog`, `waveform`, `beats`, `vocals`, `album`, full `artist`, and full `context`, enrich `canvas` with `poster` / `artist` / `uploadedBy`, and actively fetch `colors` / `widescreen` across scopes. `lyrics` is always passive-only. Active fetching sends additional metadata requests through the user's Spotify session, so it stays off by default and is opt-in at the user's own risk; turning the toggle off clears actively fetched entries immediately while keeping passively captured data intact.
+- **Active on demand:** Enable **Allow fetching extra metadata** in Spotilocal Preferences → **Local Server & Widget** → **Advanced** to pre-resolve upcoming queue tracks (including relinked releases), fetch `audio`, `stats`, `genres`, `catalog`, `waveform`, `beats`, `vocals`, `album`, full `artist`, and full `context`, enrich `canvas` with `poster` / `artist` / `uploadedBy`, and actively fetch `colors` / `widescreen` across scopes. `lyrics` is always passive-only. Active fetching sends additional metadata requests through the user's Spotify session, so it stays off by default; turning the toggle off clears actively fetched entries immediately while keeping passively captured data intact.
 
-Check `health.capabilities` (`{ extraMetadata, passiveLyrics }`) before prompting the user:
+Check `health.capabilities` (`{ extraMetadata, passiveLyrics, playbackControl, search }`) before prompting the user:
 
 ```ts
 import { fetchSpotilocalHealth } from '@spotilocal/client'
@@ -584,6 +584,7 @@ Exported from both `@spotilocal/client` and `@spotilocal/client/helpers`:
 | `getArtworkUrl(source, size?)`    | Best cover art URL (`'large'` default, `'medium'`, `'small'`) for items, containers, `SpotilocalVisualAsset`, `SpotilocalArtistMeta`, `SpotilocalContextMeta`, or `SpotilocalImages`.                                                                           |
 | `getDisplaySubtitle(item)`        | Artists for tracks, show name/publisher for episodes, audiobook/authors for chapters.                                                                                                                                                                           |
 | `parseSpotifyUri(uriOrItem)`      | Parses a Spotify URI (including legacy user playlists & personal collections) into `{ type, id, user?, uri }`.                                                                                                                                                  |
+| `toSpotifyUri(input)`             | Normalizes a Spotify URI, `open.spotify.com` share/embed/locale URL (including `/genre/...` and `/collection/...`), or `{ uri }` object into a canonical `spotify:...` URI (`null` if invalid).                                                                  |
 | `getSpotifyUrl(uriOrItem, opts?)` | Converts a Spotify URI/item to an `https://open.spotify.com/...` URL (maps `chapter` → `/episode/`, `audiobook` → `/show/`, supports `spotify:genre:...`, and when `!opts.shareableOnly` supports `liked_songs`, `your_episodes`, `local_files`, and `search`). |
 | `getCollectionUrl(item, opts?)`   | Returns the `open.spotify.com` URL for an item's parent album, show, or audiobook.                                                                                                                                                                              |
 
@@ -643,10 +644,16 @@ function draw() {
 requestAnimationFrame(draw)
 ```
 
-### One-off HTTP reads
+### One-off HTTP reads, playback control & search
 
 ```ts
-import { fetchSpotilocalHealth, fetchSpotilocalState } from '@spotilocal/client'
+import {
+  fetchSpotilocalHealth,
+  fetchSpotilocalState,
+  searchSpotilocal,
+  sendSpotilocalCommand,
+  toSpotifyUri
+} from '@spotilocal/client'
 
 const health = await fetchSpotilocalHealth()
 const state = await fetchSpotilocalState({
@@ -655,9 +662,85 @@ const state = await fetchSpotilocalState({
   previous: 5,
   meta: ['colors', 'audio', 'album']
 })
+
+// Requires "Allow catalogue search" in Preferences
+if (health.capabilities.search) {
+  const results = await searchSpotilocal('Daft Punk', { limit: 5 })
+  const firstTrack = results.items[0]
+
+  // Requires "Allow playback control" in Preferences
+  if (firstTrack && health.capabilities.playbackControl) {
+    await sendSpotilocalCommand({ command: 'queue_add', uri: firstTrack.uri })
+  }
+}
+
+// Convert open.spotify.com share links (including /intl-xx/ and /embed/) to canonical spotify: URIs
+const uri = toSpotifyUri('https://open.spotify.com/intl-en/track/4cOdK2wGLETKBW3PvgPWqT?si=abc')
 ```
 
-Both accept `{ baseUrl?, host?, port?, fetch?, signal? }` and throw `SpotilocalClientError` on HTTP errors. `fetchSpotilocalState` also validates `schemaVersion`, auto-decodes `meta` timelines, accepts `{ transitions?, curves?, queue?, previous?, meta?, waveformBins? }`, and waits up to `1.5s` on a cold cache when active metadata fetching is enabled.
+All standalone HTTP helpers accept `{ baseUrl?, host?, port?, fetch?, signal? }` and throw `SpotilocalClientError` on HTTP errors (with `err.status`, `err.apiCode`, `err.retryAfterMs`, and `err.upstreamStatus` when reported by the server). `fetchSpotilocalState` also validates `schemaVersion`, auto-decodes `meta` timelines, accepts `{ transitions?, curves?, queue?, previous?, devices?, meta?, waveformBins? }`, and waits up to `1.5s` on a cold cache when active metadata fetching is enabled.
+
+### Playback control, queue management & search on `client`
+
+Every HTTP action is also available directly on `createSpotilocalClient(...)` (even without calling `client.connect()`), reusing its configured `host`/`port`/`baseUrl`/`url`/`fetch`. HTTP rejections reject only the returned Promise and never emit to `client.onError`.
+
+```ts
+const client = createSpotilocalClient({ port: 24872, queue: 20, devices: true })
+
+// Transport controls (active Spotify Connect device)
+await client.togglePlay()
+await client.pause()
+await client.resume()
+await client.skipNext()
+await client.skipPrevious() // default allowSeeking: true (restarts track if past ~3s)
+await client.skipPrevious({ allowSeeking: false }) // always jumps to previous track (third-party Connect speakers may ignore this)
+await client.seek(45_000)
+await client.setVolume(0.65) // normalized 0..1 (matches state.device.volume)
+await client.setShuffle('smart') // boolean or 'off' | 'on' | 'smart'
+await client.setRepeat('context') // 'off' | 'context' | 'track'
+
+// Spotify Connect device management (opt in with `{ devices: true }`; gated on "Allow playback control")
+// `state.devices` lists online Connect devices (`{ id, name, type, volume, supportsVolume, isActive, isRestricted }`,
+// excluding Spotilocal's hidden background player) even while `state.device` is `null` (idle).
+const idleSpeaker = client.getState()?.devices?.find((d) => !d.isActive && !d.isRestricted)
+if (idleSpeaker) {
+  await client.transfer(idleSpeaker.id) // transfer keeping current play/pause state (`restore_paused: 'restore'`)
+  await client.transfer(idleSpeaker.id, { play: true }) // transfer & resume (`restore_paused: 'resume'`)
+  await client.transfer(idleSpeaker.id, { play: false }) // transfer paused (`restore_paused: 'pause'`)
+
+  // Optional `deviceId` on `play`, `resume`, `togglePlay`, and `setVolume`:
+  await client.setVolume(0.5, { deviceId: idleSpeaker.id }) // adjust volume directly without transferring
+  await client.resume({ deviceId: idleSpeaker.id }) // transfers with `restore_paused: 'resume'` if not active
+  await client.togglePlay({ deviceId: idleSpeaker.id }) // toggles play/pause if active, or transfers & resumes target device (even if another device is playing)
+}
+
+// Play replaces the active context ("Next from:") while preserving the user queue ("Next in queue").
+// Pass `contextUri` to play a specific track inside a playlist/album without losing the playlist context,
+// and optional `deviceId` to start playback directly on a specific Connect device.
+await client.play('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT')
+await client.play('spotify:track:4cOdK2wGLETKBW3PvgPWqT', {
+  contextUri: 'spotify:playlist:37i9dQZF1DXcBWIGoYBM5M',
+  positionMs: 15_000,
+  deviceId: idleSpeaker?.id
+})
+
+// Jump directly to an upcoming item in `state.queue` without replacing the active context
+const nextUid = client.getState()?.queue[2]?.uid
+if (nextUid) {
+  await client.skipTo(nextUid)
+}
+
+// Queue management (`beforeUid`/`afterUid` and `move` target user-queued items with `source === 'queue'`)
+const hits = await client.search('Solidground HANA', { limit: 5 })
+await client.queue.add(hits.items[0]) // end of user queue
+await client.queue.add(hits.items[0], { position: 'front' })
+await client.queue.add(hits.items[0], { afterUid: 'q123' })
+await client.queue.move('q456', { position: 'front' })
+await client.queue.remove('q456')
+await client.queue.clear()
+```
+
+> **Browser origins & rate limiting:** Raw `file://` pages (`Origin: null`) work for read-only WebSocket and `/api/state`, but are intentionally rejected with `403 forbidden_origin` on `/api/command` and `/api/search` — serve interactive browser UIs from `http://localhost`, an OBS Local file Browser Source (`http://absolute`), or a non-browser runtime (Node/Python/Streamer.bot). Debounce continuous volume/seek slider drags (~`100–200ms`) or commit on pointer release to avoid `429 rate_limited`.
 
 ### Bring your own WebSocket
 
@@ -700,11 +783,14 @@ requestAnimationFrame(draw)
 | --------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `port`                | `24872`                | Spotilocal local server port (`SPOTILOCAL_DEFAULT_PORT`).                                                                                                                        |
 | `host`                | `'127.0.0.1'`          | Hostname to connect to.                                                                                                                                                          |
-| `url`                 | `ws://<host>:<port>`   | Full WebSocket URL (overrides `host` and `port`).                                                                                                                                |
+| `url`                 | `ws://<host>:<port>`   | Full WebSocket URL (overrides `host` and `port`, and derives HTTP `baseUrl` when omitted).                                                                                       |
+| `baseUrl`             | `http://<host>:<port>` | Base HTTP URL (overrides `host` and `port`, and derives WS `url` when omitted).                                                                                                  |
+| `fetch`               | `globalThis.fetch`     | Custom `fetch` implementation for HTTP methods (`play`, `search`, `fetchHealth`, `fetchState`, etc.).                                                                            |
 | `transitions`         | `true`                 | Include Mix/Crossfade `transition` data (`false` strips `transition` and `transitionIn`).                                                                                        |
 | `curves`              | `false`                | Opt in to Spotify Mix `curves` and `effects` polylines on `transition`.                                                                                                          |
 | `queue`               | `0`                    | Opt in to upcoming `queue` items: `false`/`0` (off), `true` (`5` items), or `1..20`.                                                                                             |
 | `previous`            | `0`                    | Opt in to recently played `previous` items: `false`/`0` (off), `true` (`5` items), or `1..20`.                                                                                   |
+| `devices`             | `false`                | Opt in to online Spotify Connect devices (`state.devices`, requires **Allow playback control**; omitted when false, returns `[]` when disabled).                                 |
 | `meta`                | -                      | Opt in to `state.meta`: `true` (all 14 fields at `'current'` scope), array of `'field'` / `'field:scope'` specs, or field-to-scope map. See [Metadata fields](#metadata-fields). |
 | `waveformBins`        | -                      | Downsample `waveform` and `vocals` to `1..4096` max-pooled bins on the server.                                                                                                   |
 | `WebSocket`           | `globalThis.WebSocket` | Custom WebSocket constructor (pass `ws` on Node.js 18 / 20).                                                                                                                     |
@@ -716,7 +802,7 @@ requestAnimationFrame(draw)
 | `onStatusChange`      | -                      | Initial connection status listener.                                                                                                                                              |
 | `onError`             | -                      | Initial `SpotilocalClientError` listener.                                                                                                                                        |
 
-**Methods:** `connect()`, `disconnect()`, `getState()`, `getFrame(nowOrOptions?)`, `getStatus()`, `subscribe(fn, options?)`, `onFrame(fn, options?)`, `onStatusChange(fn)`, `onError(fn)`.
+**Methods:** `connect()`, `disconnect()`, `getState()`, `getFrame(nowOrOptions?)`, `getStatus()`, `subscribe(fn, options?)`, `onFrame(fn, options?)`, `onStatusChange(fn)`, `onError(fn)`, `play(target, opts?)`, `resume(opts?)`, `pause(opts?)`, `togglePlay(opts?)`, `skipNext(opts?)`, `skipPrevious(opts?)`, `skipTo(uid, opts?)`, `seek(ms, opts?)`, `setVolume(0..1, opts?)`, `setShuffle(mode, opts?)`, `setRepeat(mode, opts?)`, `transfer(deviceId, opts?)`, `queue.{add, move, remove, clear}`, `search(query, opts?)`, `sendCommand(cmd, opts?)`, `fetchHealth(opts?)`, `fetchState(opts?)`.
 
 On **Node.js 18 / 20** without a global `WebSocket`, install `ws` and pass `createSpotilocalClient({ WebSocket })`.
 
@@ -736,7 +822,7 @@ Runnable recipes live in [`examples/`](https://github.com/jmswrnr/spotilocal/tre
 - **Node.js CLI / daemon (`node-daemon.mjs`)** — Terminal now-playing and live transition display with `intervalMs` polling.
 - **DJ / Mix dual-deck (`mix-dual-deck.ts`)** — Dual-deck controller sampling Spotify's raw Mix volume/EQ/filter curves (`evaluateCurve`) and upcoming queue transitions.
 
-> **Best-effort fields:** Spotilocal is an independent open-source project not affiliated with Spotify. `current.canvas`, `context.name`, `device`, `transition` (including `curves` and `effects`), `queue[i].transitionIn`, and `state.meta` rely on Spotify Web Player internals that may change at any time and may be `null` or omitted.
+> **Disclaimer:** Spotilocal is an independent open-source project not affiliated with Spotify. It relies on Spotify Web Player internals that may change at any time, so optional data, playback control, and search are best-effort and may be missing or unavailable.
 
 ## License
 

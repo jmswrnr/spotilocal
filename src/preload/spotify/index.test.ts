@@ -2,6 +2,7 @@ import { gzipSync } from 'node:zlib'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   createDealerWsHostMatcher,
+  disableProtectedMediaPlayback,
   ensureRightSidebarNowPlayingView,
   extractLyricsTrackUri,
   extractRequestUrl,
@@ -906,5 +907,21 @@ describe('spotify preload window.fetch and window.WebSocket runtime hooks', () =
       code: 1006,
       wasClean: false
     })
+  })
+
+  it('rejects non-null HTMLMediaElement.setMediaKeys attachments while preserving null teardown', async () => {
+    const original = vi.fn(async () => undefined)
+    const proto: { setMediaKeys?: (mediaKeys: unknown) => Promise<void> } = {
+      setMediaKeys: original
+    }
+    disableProtectedMediaPlayback(proto)
+
+    await expect(proto.setMediaKeys!({})).rejects.toMatchObject({
+      name: 'NotSupportedError'
+    })
+    expect(original).not.toHaveBeenCalled()
+
+    await expect(proto.setMediaKeys!(null)).resolves.toBeUndefined()
+    expect(original).toHaveBeenCalledWith(null)
   })
 })

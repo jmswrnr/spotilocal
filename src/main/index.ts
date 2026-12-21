@@ -24,6 +24,7 @@ import {
   handleSpotifyTrackDataV2
 } from './spotify/api-handlers'
 import { extendedMetadataFetcher } from './spotify/extended-metadata'
+import { spotifySession } from './spotify/session'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
 import {
   applicationStore,
@@ -40,7 +41,7 @@ import { shallow } from 'zustand/shallow'
 import { mkdirSync } from 'node:fs'
 import './spotify'
 import { initFiles } from './spotify'
-import { closeWebWidget, initWebWidget } from './web-widget'
+import { closeWebWidget, getActiveWebWidgetPort, initWebWidget } from './web-widget'
 import { pausePlaybackOnCrash, resetPlaybackState } from './spotify/resolver'
 import { SpotifyConnectionWatchdog } from './spotify/connection-watchdog'
 import { clearHistory, flushPendingHistoryWrite } from './spotify/file-exports/history'
@@ -48,14 +49,21 @@ import { flushAtomicWrites } from './spotify/file-exports/atomic-write'
 import { settingsDiskStore } from './disk-storage'
 import { sanitizeUserSettingsPatch } from './settings-sanitize'
 import {
+  buildDevDebugWidgetUrl,
+  buildLocalApiPlaygroundUrl,
   classifySpotifyLoginResponse,
   extractBearerToken,
+  extractBoundedHeader,
+  extractLocalDeviceId,
+  extractLocalObserverDevicePrefix,
+  extractRegionalSpclientOrigin,
   isAllowedSettingsUrl,
   isAllowedSpotifyNavigationUrl,
   isAllowedSpotifyPermission,
   isAllowedSpotifyTokenHost,
   isSpotifyPlayerOrigin,
   isValidSystemClockOffset,
+  resolveSafeDevRendererOrigin,
   resolveSafeExternalReleaseUrl
 } from './security'
 import { logger } from './logger'
@@ -101,12 +109,19 @@ export { resolveSafeExternalReleaseUrl }
 
 const SETTINGS_FILE_URL = pathToFileURL(join(__dirname, '../renderer/preferences/index.html')).href
 
-const isAllowedSettingsWindowUrl = (rawUrl: string): boolean =>
-  isAllowedSettingsUrl(rawUrl, {
+const getSafeDevRendererOrigin = (): string | null =>
+  is.dev && !app.isPackaged
+    ? resolveSafeDevRendererOrigin(process.env['ELECTRON_RENDERER_URL'])
+    : null
+
+const isAllowedSettingsWindowUrl = (rawUrl: string): boolean => {
+  const devOrigin = getSafeDevRendererOrigin()
+  return isAllowedSettingsUrl(rawUrl, {
     expectedFileUrl: SETTINGS_FILE_URL,
-    devRendererUrl: process.env['ELECTRON_RENDERER_URL'],
-    isDev: is.dev
+    devRendererUrl: devOrigin ?? undefined,
+    isDev: Boolean(devOrigin)
   })
+}
 
 const isFromSettingsWindow = (event: Electron.IpcMainEvent): boolean =>
   Boolean(
@@ -610,8 +625,9 @@ if (!gotTheLock) {
       win.on('hide', () => {
         updateLinuxTrayMenu()
       })
-      if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
-        void win.loadURL(process.env['ELECTRON_RENDERER_URL'] + '/preferences/index.html')
+      const devOrigin = getSafeDevRendererOrigin()
+      if (devOrigin) {
+        void win.loadURL(`${devOrigin}/preferences/index.html`)
       } else {
         void win.loadFile(join(__dirname, '../renderer/preferences/index.html'))
       }
@@ -696,12 +712,16 @@ if (!gotTheLock) {
       }
     })
     spotifyWindow.setMenu(null)
+    // Spotilocal's hidden background window is an observer only and cannot reliably play
+    // Widevine-protected Spotify streams without VMP signing; keep its audio muted.
+    spotifyWindow.webContents.setAudioMuted(true)
 
     // Derive a clean Chromium UA dynamically instead of hardcoding a stale Chrome version.
     const cleanUserAgent = spotifyWindow.webContents
       .getUserAgent()
       .replace(/\s*(Electron|Spotilocal)\/\S+/gi, '')
     spotifyWindow.webContents.setUserAgent(cleanUserAgent)
+    spotifySession.setUserAgent(cleanUserAgent)
     extendedMetadataFetcher.setUserAgent(cleanUserAgent)
 
     // Prevent unexpected popups, webviews, and arbitrary off-origin navigations.
@@ -760,7 +780,50 @@ if (!gotTheLock) {
           ) {
             const token = extractBearerToken(details.requestHeaders)
             if (token) {
+              spotifySession.setAccessToken(token)
               extendedMetadataFetcher.setAccessToken(token)
+            }
+            if (details.method?.toUpperCase() !== 'OPTIONS') {
+              const clientToken = extractBoundedHeader(
+                details.requestHeaders,
+                'client-token',
+                10,
+                4096
+              )
+              if (clientToken) {
+                spotifySession.setClientToken(clientToken)
+              }
+              const appVersion = extractBoundedHeader(
+                details.requestHeaders,
+                'spotify-app-version',
+                1,
+                128
+              )
+              if (appVersion) {
+                spotifySession.setAppVersion(appVersion)
+              }
+              const acceptLanguage = extractBoundedHeader(
+                details.requestHeaders,
+                'accept-language',
+                1,
+                256
+              )
+              if (acceptLanguage) {
+                spotifySession.setAcceptLanguage(acceptLanguage)
+              }
+              const regionalOrigin = extractRegionalSpclientOrigin(details.url)
+              if (regionalOrigin) {
+                spotifySession.setSpclientOrigin(regionalOrigin)
+              }
+              const localDeviceId = extractLocalDeviceId(details.url)
+              if (localDeviceId) {
+                spotifySession.setLocalDeviceId(localDeviceId)
+              } else {
+                const localObserverPrefix = extractLocalObserverDevicePrefix(details.url)
+                if (localObserverPrefix) {
+                  spotifySession.setLocalDeviceIdPrefix(localObserverPrefix)
+                }
+              }
             }
           }
         } finally {
@@ -771,6 +834,7 @@ if (!gotTheLock) {
 
     const spotifyCrashRecovery = createCrashRecoveryScheduler(() => {
       if (!isQuitting && !isLoggingOut && spotifyWindow && !spotifyWindow.isDestroyed()) {
+        spotifyWindow.webContents.setAudioMuted(true)
         void safeLoadSpotifyLogin()
       }
     })
@@ -1071,6 +1135,8 @@ if (!gotTheLock) {
         return
       }
       isLoggingOut = true
+      spotifySession.reset({ wipeToken: true })
+      extendedMetadataFetcher.resetSession({ wipeToken: true })
       spotifyCrashRecovery.clear()
       spotifyWatchdog.onLogoutStart()
       let didResetSessionForLogin = false
@@ -1296,6 +1362,26 @@ if (!gotTheLock) {
       openOutputDirectory()
     })
 
+    ipcMain.on('open-api-playground', (event) => {
+      if (!isFromSettingsWindow(event) || isQuitting) {
+        return
+      }
+      const state = applicationStore.getState()
+      if (!state.userSettings.enableWebWidget || state.webWidgetPortError) {
+        return
+      }
+      const activePort = getActiveWebWidgetPort() ?? state.userSettings.webWidgetPort
+      const playgroundUrl = getSafeDevRendererOrigin()
+        ? buildDevDebugWidgetUrl(process.env['ELECTRON_RENDERER_URL'], activePort)
+        : buildLocalApiPlaygroundUrl(activePort)
+      if (!playgroundUrl) {
+        return
+      }
+      void shell.openExternal(playgroundUrl).catch((error) => {
+        logger.warn('web-widget', 'Failed to open API playground URL', error)
+      })
+    })
+
     ipcMain.on('clear-history', async (event) => {
       if (!isFromSettingsWindow(event) || isModalDialogOpen) {
         return
@@ -1372,6 +1458,7 @@ if (!gotTheLock) {
       spotifyCrashRecovery.clear()
       settingsCrashRecovery.clear()
       spotifyWatchdog.stop()
+      spotifySession.reset({ wipeToken: true })
       extendedMetadataFetcher.resetSession({ wipeToken: true })
       powerMonitor.off('suspend', handleSystemSuspend)
       powerMonitor.off('resume', handleSystemResume)

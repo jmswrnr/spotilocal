@@ -5,6 +5,8 @@ export type {
   SpotilocalAd,
   SpotilocalAlbum,
   SpotilocalAlbumMeta,
+  SpotilocalApiErrorCode,
+  SpotilocalApiErrorResponse,
   SpotilocalArtist,
   SpotilocalArtistMeta,
   SpotilocalAudiobook,
@@ -15,6 +17,9 @@ export type {
   SpotilocalCanvasType,
   SpotilocalChapter,
   SpotilocalColorSet,
+  SpotilocalCommand,
+  SpotilocalCommandResponse,
+  SpotilocalConnectDevice,
   SpotilocalContext,
   SpotilocalContextMeta,
   SpotilocalContextType,
@@ -43,9 +48,13 @@ export type {
   SpotilocalQueuedItem,
   SpotilocalQueueItem,
   SpotilocalQueueItemType,
+  SpotilocalQueuePlacement,
+  SpotilocalQueuePosition,
   SpotilocalQueueTransition,
   SpotilocalReleaseDatePrecision,
   SpotilocalRepeatMode,
+  SpotilocalSearchResponse,
+  SpotilocalSearchTrack,
   SpotilocalServerMessage,
   SpotilocalShow,
   SpotilocalShuffleMode,
@@ -77,6 +86,7 @@ export type {
 import type {
   SpotilocalArtist,
   SpotilocalAuthor,
+  SpotilocalConnectDevice,
   SpotilocalImages,
   SpotilocalState
 } from '@spotilocal/client/types'
@@ -137,6 +147,16 @@ export type TrackHistoryEntry = {
   timestamp: number
 }
 
+export type SpotifyPlayerRestrictions = {
+  disallowSeeking: boolean
+  disallowTogglingShuffle: boolean
+  disallowSmartShuffle: boolean
+  disallowTogglingRepeatContext: boolean
+  disallowTogglingRepeatTrack: boolean
+  disallowAddToQueue: boolean
+  disallowSetQueue: boolean
+}
+
 export type SettingsWindowMode = 'popover' | 'windowed'
 
 export type UserSettings = {
@@ -149,6 +169,8 @@ export type UserSettings = {
   enableWebWidget: boolean
   webWidgetPort: number
   allowExtraMetadata: boolean
+  allowPlaybackControl: boolean
+  allowSearch: boolean
   enableHistory: boolean
   runOnStartup: boolean
   // null = follow the running build's channel (beta builds stay on beta; stable builds stay on stable).
@@ -157,7 +179,7 @@ export type UserSettings = {
   dev_windowedMode?: boolean
 }
 
-export type UserExposedState = Omit<SpotilocalState, 'meta'>
+export type UserExposedState = Omit<SpotilocalState, 'meta' | 'devices'>
 
 export interface RemoteApplicationState extends UserExposedState {
   isDevMode: boolean
@@ -211,7 +233,13 @@ export interface ApplicationState extends RemoteApplicationState {
   playbackHistory: TrackHistoryEntry[]
   systemClockOffset: number
   serverLastUpdatedAt?: number
-  // Raw upcoming queue entries from the last player_state. Kept so the
-  // exposed `queue` and upcoming transitions can be resolved without a network round-trip.
+  // Raw upcoming/previous queue entries & Connect control state from the last cluster/player_state.
+  activeDeviceId: string | null
+  activeDeviceAliasId?: string | null
+  connectDevices: SpotilocalConnectDevice[]
+  connectDeviceAliasMap: Record<string, string>
+  queueRevision?: string
   queueNextTracks?: ContextTrack[]
+  queuePrevTracks?: ContextTrack[]
+  playerRestrictions?: SpotifyPlayerRestrictions
 }

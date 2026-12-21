@@ -878,6 +878,9 @@ export const applySpotilocalPatch = (
   patch: SpotilocalStatePatch
 ): SpotilocalState => {
   const { metaPatch, meta, ...rest } = patch
+  if ('devices' in rest && rest.devices === undefined) {
+    delete rest.devices
+  }
   const next: SpotilocalState = {
     ...state,
     ...rest,
@@ -1165,6 +1168,129 @@ export const getSpotifyUrl = (
       }
       return `https://open.spotify.com/search/${encodedQuery}`
     }
+  }
+  return null
+}
+
+const WEB_URL_RESOURCE_TYPES = new Set([
+  'track',
+  'album',
+  'artist',
+  'playlist',
+  'episode',
+  'show',
+  'audiobook',
+  'chapter'
+])
+const SPOTIFY_BASE62_ID_RE = /^[A-Za-z0-9]+$/
+const SPOTIFY_GENRE_ID_RE = /^[A-Za-z0-9_-]+$/
+const INTL_LOCALE_SEGMENT_RE = /^intl-[a-z]{2}(?:-[a-z]{2,4})?$/i
+const SAFE_USER_SEGMENT_RE = /^[A-Za-z0-9_.+~%-]+$/
+
+/**
+ * Convert a Spotify URI, an `https://open.spotify.com/...` share link (including `/intl-xx/`
+ * locale prefixes and `/embed/` paths), or an object with `{ uri }` into a canonical `spotify:...`
+ * URI, or `null` if invalid or unsupported (e.g. `spotify.link` shortlinks).
+ */
+export const toSpotifyUri = (
+  input: string | { uri: string | null } | null | undefined
+): string | null => {
+  const raw = typeof input === 'string' ? input : input?.uri
+  if (typeof raw !== 'string') {
+    return null
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return null
+  }
+  if (trimmed.startsWith('spotify:')) {
+    const parsed = parseSpotifyUri(trimmed)
+    return parsed ? parsed.uri : null
+  }
+  // Reject raw dot path segments (`/.`, `/..`, `/%2e`, etc.) and backslashes before `new URL()`
+  // normalizes them away (e.g. `/user/../playlist/abc` -> `/playlist/abc`).
+  const schemeSep = trimmed.indexOf('://')
+  if (schemeSep === -1) {
+    return null
+  }
+  const afterAuthorityStart = trimmed.indexOf('/', schemeSep + 3)
+  if (afterAuthorityStart === -1) {
+    return null
+  }
+  const rawTail = trimmed.slice(afterAuthorityStart)
+  const rawQueryOrHash = rawTail.search(/[?#]/)
+  const rawPath = rawQueryOrHash === -1 ? rawTail : rawTail.slice(0, rawQueryOrHash)
+  if (rawPath.includes('\\')) {
+    return null
+  }
+  for (const rawSeg of rawPath.split('/')) {
+    if (rawSeg.length > 0 && isDotPathSegment(rawSeg)) {
+      return null
+    }
+  }
+
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(trimmed)
+  } catch {
+    return null
+  }
+  if (
+    (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') ||
+    parsedUrl.hostname.toLowerCase() !== 'open.spotify.com' ||
+    parsedUrl.port !== '' ||
+    parsedUrl.username !== '' ||
+    parsedUrl.password !== ''
+  ) {
+    return null
+  }
+
+  const rawSegments = parsedUrl.pathname.split('/').filter((segment) => segment.length > 0)
+  if (rawSegments.length === 0) {
+    return null
+  }
+  for (const segment of rawSegments) {
+    if (isDotPathSegment(segment)) {
+      return null
+    }
+  }
+
+  let idx = 0
+  if (INTL_LOCALE_SEGMENT_RE.test(rawSegments[idx])) {
+    idx += 1
+  }
+  if (idx < rawSegments.length && rawSegments[idx].toLowerCase() === 'embed') {
+    idx += 1
+  }
+  const segments = rawSegments.slice(idx)
+  if (segments.length === 2) {
+    const type = segments[0].toLowerCase()
+    const id = segments[1]
+    if (WEB_URL_RESOURCE_TYPES.has(type) && SPOTIFY_BASE62_ID_RE.test(id)) {
+      return `spotify:${type}:${id}`
+    }
+    if (type === 'genre' && SPOTIFY_GENRE_ID_RE.test(id)) {
+      return `spotify:genre:${id}`
+    }
+    if (type === 'collection') {
+      const sub = id.toLowerCase()
+      if (sub === 'tracks') {
+        return 'spotify:collection:tracks'
+      }
+      if (sub === 'your-episodes') {
+        return 'spotify:collection:your-episodes'
+      }
+    }
+    return null
+  }
+  if (
+    segments.length === 4 &&
+    segments[0].toLowerCase() === 'user' &&
+    segments[2].toLowerCase() === 'playlist' &&
+    SAFE_USER_SEGMENT_RE.test(segments[1]) &&
+    SPOTIFY_BASE62_ID_RE.test(segments[3])
+  ) {
+    return `spotify:user:${segments[1]}:playlist:${segments[3]}`
   }
   return null
 }
@@ -1946,7 +2072,8 @@ export const parseSpotilocalMessage = (raw: string | unknown): ParseSpotilocalMe
     if (
       typeof value.isPlaying !== 'boolean' ||
       !Array.isArray(value.queue) ||
-      !Array.isArray(value.previous)
+      !Array.isArray(value.previous) ||
+      ('devices' in value && value.devices !== undefined && !Array.isArray(value.devices))
     ) {
       return {
         ok: false,
@@ -1985,6 +2112,13 @@ export const parseSpotilocalMessage = (raw: string | unknown): ParseSpotilocalMe
         ok: false,
         reason: 'incompatible_version',
         message: `Spotilocal ${detected} detected; expected schemaVersion ${SPOTILOCAL_SCHEMA_VERSION}. Please update Spotilocal.`
+      }
+    }
+    if ('devices' in value && value.devices !== undefined && !Array.isArray(value.devices)) {
+      return {
+        ok: false,
+        reason: 'invalid_message',
+        message: 'Patch message has invalid devices field'
       }
     }
     const hasMeta = 'meta' in value && value.meta !== undefined

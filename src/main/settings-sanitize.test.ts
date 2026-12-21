@@ -12,6 +12,8 @@ describe('sanitizeUserSettingsPatch', () => {
     const patch = sanitizeUserSettingsPatch({
       saveTextFiles: true,
       allowExtraMetadata: true,
+      allowPlaybackControl: true,
+      allowSearch: true,
       enableHistory: 'yes',
       webWidgetPort: 24872,
       textFormat: '{artist} - {track}',
@@ -22,10 +24,18 @@ describe('sanitizeUserSettingsPatch', () => {
     expect(patch).toEqual({
       saveTextFiles: true,
       allowExtraMetadata: true,
+      allowPlaybackControl: true,
+      allowSearch: true,
       webWidgetPort: 24872,
       textFormat: '{artist} - {track}'
     })
-    expect(sanitizeUserSettingsPatch({ allowExtraMetadata: 'yes' })).toEqual({})
+    expect(
+      sanitizeUserSettingsPatch({
+        allowExtraMetadata: 'yes',
+        allowPlaybackControl: 1,
+        allowSearch: null
+      })
+    ).toEqual({})
   })
 
   it('rejects prototype pollution, non-objects, out-of-range ports, and oversized textFormat', () => {

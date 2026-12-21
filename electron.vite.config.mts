@@ -82,7 +82,8 @@ export default defineConfig({
       rollupOptions: {
         input: {
           preferences: resolve(__dirname, 'src/renderer/preferences/index.html'),
-          'web-widget': resolve(__dirname, 'src/renderer/web-widget/index.html')
+          'web-widget': resolve(__dirname, 'src/renderer/web-widget/index.html'),
+          debug: resolve(__dirname, 'src/renderer/debug/index.html')
         }
       },
       isolatedEntries: true

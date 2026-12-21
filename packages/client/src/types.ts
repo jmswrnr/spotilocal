@@ -329,6 +329,15 @@ export type SpotilocalDevice = {
   supportsVolume: boolean
 }
 
+export type SpotilocalConnectDevice = SpotilocalDevice & {
+  /** Spotify Connect device identifier (pass to `transfer`, `play`, `resume`, `togglePlay`, or `setVolume`). */
+  id: string
+  /** True when this device is the currently active Spotify Connect playback target. */
+  isActive: boolean
+  /** True when Spotify restricts remote playback control on this device. */
+  isRestricted: boolean
+}
+
 // --- Extended metadata (`state.meta`) ---
 
 export type SpotilocalMetaField =
@@ -611,6 +620,11 @@ export interface SpotilocalState {
    * if Spotify changes or restricts this data.
    */
   device: SpotilocalDevice | null
+  /**
+   * Online Spotify Connect devices (excluding Spotilocal's hidden background player).
+   * Omitted when the client did not opt in (`?devices=true`); returns `[]` when *Allow playback control* is disabled.
+   */
+  devices?: SpotilocalConnectDevice[]
   current: SpotilocalCurrent | null
   /**
    * Scheduled (`upcoming`) or live (`active`) Mix/Crossfade transition, or `null`.
@@ -646,6 +660,8 @@ export type SpotilocalServerMessage = SpotilocalStateMessage | SpotilocalPatchMe
 export type SpotilocalHealthCapabilities = {
   extraMetadata: boolean
   passiveLyrics: boolean
+  playbackControl: boolean
+  search: boolean
 }
 
 export type SpotilocalHealthResponse = {
@@ -655,4 +671,90 @@ export type SpotilocalHealthResponse = {
   isLoggedIn: boolean | null
   isPlaying: boolean
   capabilities: SpotilocalHealthCapabilities
+}
+
+// --- Playback control, queue management & search (HTTP API) ---
+
+export type SpotilocalQueuePosition = 'front' | 'end'
+
+export type SpotilocalQueuePlacement =
+  | { position: SpotilocalQueuePosition; beforeUid?: never; afterUid?: never }
+  | { beforeUid: string; position?: never; afterUid?: never }
+  | { afterUid: string; position?: never; beforeUid?: never }
+
+export type SpotilocalCommand =
+  | { command: 'play'; uri: string; contextUri?: string; positionMs?: number; deviceId?: string }
+  | { command: 'resume'; deviceId?: string }
+  | { command: 'pause' }
+  | {
+      command: 'toggle_play'
+      /**
+       * Optional Spotify Connect target device ID. If omitted or matching the active device,
+       * toggles play/pause; if targeting a non-active device, transfers and resumes playback on
+       * that device even if another device is currently playing.
+       */
+      deviceId?: string
+    }
+  | { command: 'skip_next' }
+  | { command: 'skip_prev'; allowSeeking?: boolean }
+  | { command: 'skip_to'; uid: string }
+  | { command: 'seek'; positionMs: number }
+  | { command: 'set_volume'; volume: number; deviceId?: string }
+  | { command: 'set_shuffle'; mode: SpotilocalShuffleMode }
+  | { command: 'set_repeat'; mode: SpotilocalRepeatMode }
+  | { command: 'transfer'; deviceId: string; play?: boolean }
+  | ({ command: 'queue_add'; uri: string } & (
+      | { position?: SpotilocalQueuePosition; beforeUid?: never; afterUid?: never }
+      | { beforeUid: string; position?: never; afterUid?: never }
+      | { afterUid: string; position?: never; beforeUid?: never }
+    ))
+  | ({ command: 'queue_move'; uid: string } & SpotilocalQueuePlacement)
+  | { command: 'queue_remove'; uid: string }
+  | { command: 'queue_clear' }
+
+export type SpotilocalCommandResponse = {
+  ok: true
+}
+
+export type SpotilocalSearchTrack = SpotilocalTrack & {
+  /** Whether the track is playable for the signed-in account/market, or `null` if unreported. */
+  isPlayable: boolean | null
+}
+
+export type SpotilocalSearchResponse = {
+  query: string
+  offset: number
+  limit: number
+  total: number
+  hasMore: boolean
+  items: SpotilocalSearchTrack[]
+}
+
+export type SpotilocalApiErrorCode =
+  | 'forbidden_origin'
+  | 'feature_disabled'
+  | 'invalid_request'
+  | 'method_not_allowed'
+  | 'payload_too_large'
+  | 'unsupported_media_type'
+  | 'queue_item_not_found'
+  | 'no_active_device'
+  | 'volume_unsupported'
+  | 'command_restricted'
+  | 'rate_limited'
+  | 'not_logged_in'
+  | 'session_not_ready'
+  | 'search_unavailable'
+  | 'upstream_auth_error'
+  | 'upstream_error'
+  | 'upstream_timeout'
+
+export type SpotilocalApiErrorResponse = {
+  ok: false
+  error: {
+    code: SpotilocalApiErrorCode
+    message: string
+    retryAfterMs?: number
+    upstreamStatus?: number
+  }
 }

@@ -1311,4 +1311,416 @@ describe('player_state source ordering and proto3 edge cases', () => {
       expect(getRequestedTrackUris(playPin)).toEqual([reqPin])
     }
   )
+
+  spotiTest(
+    'parses Connect cluster devices (active-first sorted, idle devices with device: null, restricted flags, alias map) and excludes observers and Spotilocal localDeviceId via hobs_ prefix promotion',
+    async () => {
+      await import('./index')
+      const { handleSpotifyClusterData } = await import('./api-handlers')
+      const { resetPlaybackState } = await import('./resolver')
+      const { spotifySession } = await import('./session')
+      const { applicationStore } = await import('../state')
+
+      const localHex = 'b'.repeat(40)
+      const externalWebHex = 'e'.repeat(40)
+
+      // 1. Cluster arrives BEFORE localDeviceId/prefix is observed (contains local player, external Chrome tab, hobs observer, hidden device, restricted device, and real devices)
+      handleSpotifyClusterData({
+        timestamp: '5000',
+        active_device_id: 'dev-speaker',
+        devices: {
+          [localHex]: {
+            name: 'Web Player (Chrome)',
+            device_type: 'COMPUTER',
+            volume: 65535,
+            capabilities: { disable_volume: false }
+          },
+          [externalWebHex]: {
+            name: 'Web Player (Chrome)',
+            device_type: 'COMPUTER',
+            volume: 65535,
+            capabilities: { disable_volume: false }
+          },
+          hobs_abc123: {
+            name: 'Web Player Observer',
+            device_type: 'COMPUTER'
+          },
+          'dev-observer': {
+            name: 'Observer',
+            device_type: 'OBSERVER'
+          },
+          'dev-hidden': {
+            name: 'Hidden Device',
+            device_type: 'SPEAKER',
+            capabilities: { hidden: true }
+          },
+          'dev-non-player': {
+            name: 'Companion Watch',
+            device_type: 'SMARTWATCH',
+            capabilities: { can_be_player: false }
+          },
+          'dev-z': {
+            name: 'Zed Desktop',
+            device_type: 'COMPUTER',
+            volume: 32768,
+            selected_alias_id: '7',
+            capabilities: { disable_volume: false }
+          },
+          'dev-a-restricted': {
+            name: 'Alpha Car',
+            device_type: 'AUTOMOBILE',
+            is_restricted: true,
+            capabilities: { disable_volume: true }
+          },
+          'dev-speaker': {
+            name: 'Living Room',
+            device_type: 'SPEAKER',
+            volume: 65535,
+            selected_alias_id: 99,
+            capabilities: { disable_volume: false }
+          }
+        }
+      })
+
+      expect(applicationStore.getState().device).toEqual({
+        name: 'Living Room',
+        type: 'speaker',
+        volume: 1,
+        supportsVolume: true
+      })
+      // Active device first, then alphabetical by name (id tie-break); hobs/observer/hidden/non-player excluded
+      expect(applicationStore.getState().connectDevices.map((d) => d.id)).toEqual([
+        'dev-speaker',
+        'dev-a-restricted',
+        localHex,
+        externalWebHex,
+        'dev-z'
+      ])
+      expect(applicationStore.getState().connectDeviceAliasMap).toEqual({
+        'dev-z': '7',
+        'dev-speaker': '99'
+      })
+
+      // 2. Late discovery of Harmony's hobs_<35-hex> observer prefix scrubs ONLY Spotilocal's own hidden player
+      //    (keeping an external Chrome tab!) and promotes localDeviceId to the full 40-hex ID immediately
+      spotifySession.setLocalDeviceIdPrefix(localHex.slice(0, 35))
+      expect(spotifySession.getSnapshot().localDeviceId).toBe(localHex)
+      expect(applicationStore.getState().connectDevices).toEqual([
+        {
+          id: 'dev-speaker',
+          name: 'Living Room',
+          type: 'speaker',
+          volume: 1,
+          supportsVolume: true,
+          isActive: true,
+          isRestricted: false
+        },
+        {
+          id: 'dev-a-restricted',
+          name: 'Alpha Car',
+          type: 'automobile',
+          volume: null,
+          supportsVolume: false,
+          isActive: false,
+          isRestricted: true
+        },
+        {
+          id: externalWebHex,
+          name: 'Web Player (Chrome)',
+          type: 'computer',
+          volume: 1,
+          supportsVolume: true,
+          isActive: false,
+          isRestricted: false
+        },
+        {
+          id: 'dev-z',
+          name: 'Zed Desktop',
+          type: 'computer',
+          volume: 0.5,
+          supportsVolume: true,
+          isActive: false,
+          isRestricted: false
+        }
+      ])
+
+      // 3. Re-receiving identical cluster (even with reordered keys) preserves connectDevices reference
+      const prevDevicesRef = applicationStore.getState().connectDevices
+      handleSpotifyClusterData({
+        timestamp: '5001',
+        active_device_id: 'dev-speaker',
+        devices: {
+          'dev-z': {
+            name: 'Zed Desktop',
+            device_type: 'COMPUTER',
+            volume: 32768,
+            selected_alias_id: '7',
+            capabilities: { disable_volume: false }
+          },
+          [externalWebHex]: {
+            name: 'Web Player (Chrome)',
+            device_type: 'COMPUTER',
+            volume: 65535
+          },
+          [localHex]: {
+            name: 'Web Player (Chrome)',
+            device_type: 'COMPUTER',
+            volume: 65535
+          },
+          'dev-speaker': {
+            name: 'Living Room',
+            device_type: 'SPEAKER',
+            volume: 65535,
+            selected_alias_id: 99,
+            capabilities: { disable_volume: false }
+          },
+          'dev-a-restricted': {
+            name: 'Alpha Car',
+            device_type: 'AUTOMOBILE',
+            is_restricted: true,
+            capabilities: { disable_volume: true }
+          }
+        }
+      })
+      expect(applicationStore.getState().connectDevices).toBe(prevDevicesRef)
+
+      // 4. Idle cluster (no active device): state.device is null while connectDevices lists online external devices with isActive: false
+      handleSpotifyClusterData({
+        timestamp: '5100',
+        active_device_id: '',
+        devices: {
+          [localHex]: { name: 'Web Player (Chrome)', device_type: 'COMPUTER', volume: 65535 },
+          'dev-z': {
+            name: 'Zed Desktop',
+            device_type: 'COMPUTER',
+            capabilities: { volume_steps: 64 }
+          },
+          'dev-uncontrollable': {
+            name: 'Beta Speaker',
+            device_type: 'SPEAKER',
+            capabilities: { is_controllable: false, disable_volume: true }
+          }
+        }
+      })
+      expect(applicationStore.getState().device).toBeNull()
+      expect(applicationStore.getState().activeDeviceId).toBeNull()
+      expect(applicationStore.getState().connectDevices).toEqual([
+        {
+          id: 'dev-uncontrollable',
+          name: 'Beta Speaker',
+          type: 'speaker',
+          volume: null,
+          supportsVolume: false,
+          isActive: false,
+          isRestricted: true
+        },
+        {
+          id: 'dev-z',
+          name: 'Zed Desktop',
+          type: 'computer',
+          volume: 0,
+          supportsVolume: true,
+          isActive: false,
+          isRestricted: false
+        }
+      ])
+
+      // 5. Partial cluster without devices map updates isActive, state.device, and activeDeviceAliasId cleanly
+      handleSpotifyClusterData({
+        timestamp: '5150',
+        active_device_id: 'dev-uncontrollable',
+        devices: {
+          'dev-uncontrollable': {
+            name: 'Beta Speaker',
+            device_type: 'SPEAKER',
+            selected_alias_id: '55',
+            capabilities: { is_controllable: false, disable_volume: true }
+          },
+          'dev-z': {
+            name: 'Zed Desktop',
+            device_type: 'COMPUTER',
+            selected_alias_id: '7',
+            capabilities: { volume_steps: 64 }
+          },
+          'dev-disabled-connect': {
+            name: 'Disabled Connect',
+            device_type: 'SPEAKER',
+            capabilities: { disable_connect: true, disable_volume: true }
+          }
+        }
+      })
+      expect(applicationStore.getState().activeDeviceAliasId).toBe('55')
+      expect(
+        applicationStore.getState().connectDevices.find((d) => d.id === 'dev-disabled-connect')
+          ?.isRestricted
+      ).toBe(true)
+
+      handleSpotifyClusterData({ timestamp: '5200', active_device_id: 'dev-z' })
+      expect(applicationStore.getState().connectDevices.map((d) => [d.id, d.isActive])).toEqual([
+        ['dev-z', true],
+        ['dev-uncontrollable', false],
+        ['dev-disabled-connect', false]
+      ])
+      expect(applicationStore.getState().device).toEqual({
+        name: 'Zed Desktop',
+        type: 'computer',
+        volume: 0,
+        supportsVolume: true
+      })
+      expect(applicationStore.getState().activeDeviceAliasId).toBe('7')
+
+      // Partial switch to device without an alias clears stale alias from previous active device
+      handleSpotifyClusterData({ timestamp: '5250', active_device_id: 'dev-disabled-connect' })
+      expect(applicationStore.getState().activeDeviceAliasId).toBeNull()
+      expect(applicationStore.getState().device?.name).toBe('Disabled Connect')
+
+      // Metadata-only cluster without active_device_id or devices preserves state.device
+      handleSpotifyClusterData({
+        server_timestamp_ms: '5300',
+        not_playing_since_timestamp: '5280'
+      })
+      expect(applicationStore.getState().device?.name).toBe('Disabled Connect')
+      expect(applicationStore.getState().activeDeviceId).toBe('dev-disabled-connect')
+
+      // hobs_* active_device_id is rejected consistently across both state.device and activeDeviceId
+      handleSpotifyClusterData({
+        timestamp: '5350',
+        active_device_id: 'hobs_observer99',
+        devices: {
+          hobs_observer99: { name: 'Observer', device_type: 'COMPUTER' },
+          'dev-z': { name: 'Zed Desktop', device_type: 'COMPUTER', volume: 32768 }
+        }
+      })
+      expect(applicationStore.getState().device).toBeNull()
+      expect(applicationStore.getState().activeDeviceId).toBeNull()
+      expect(applicationStore.getState().connectDevices.map((d) => [d.id, d.isActive])).toEqual([
+        ['dev-z', false]
+      ])
+
+      // Fresh HTTP /cluster refresh whose cluster.timestamp is newer than serverLastUpdatedAt
+      // still updates cluster devices even when player_state.timestamp is older (e.g. post-volume change)
+      const { handleSpotifyPlayerState } = await import('./api-handlers')
+      handleSpotifyPlayerState(
+        {
+          timestamp: '6000',
+          is_playing: false,
+          is_paused: true,
+          position_as_of_timestamp: '12000',
+          duration: '200000',
+          playback_id: 'pb-http-cluster',
+          track: { uri: 'spotify:track:1337' }
+        },
+        {
+          timestamp: '6000',
+          active_device_id: 'dev-z',
+          devices: {
+            'dev-z': { name: 'Zed Desktop', device_type: 'COMPUTER', volume: 32768 }
+          }
+        },
+        'ws'
+      )
+      expect(applicationStore.getState().serverLastUpdatedAt).toBe(6000)
+      expect(applicationStore.getState().rawPositionMs).toBe(12000)
+
+      handleSpotifyPlayerState(
+        {
+          timestamp: '5000',
+          is_playing: false,
+          is_paused: true,
+          position_as_of_timestamp: '1000',
+          duration: '200000',
+          playback_id: 'pb-http-cluster',
+          track: { uri: 'spotify:track:1337' }
+        },
+        {
+          timestamp: '6500',
+          active_device_id: 'dev-z',
+          devices: {
+            'dev-z': { name: 'Zed Desktop', device_type: 'COMPUTER', volume: 65535 }
+          }
+        },
+        'http'
+      )
+      // Stale player_state did NOT regress positionMs or serverLastUpdatedAt, while fresh cluster volume landed!
+      expect(applicationStore.getState().serverLastUpdatedAt).toBe(6000)
+      expect(applicationStore.getState().rawPositionMs).toBe(12000)
+      expect(applicationStore.getState().device?.volume).toBe(1)
+      expect(applicationStore.getState().connectDevices[0].volume).toBe(1)
+
+      // 6. Logout resets connectDevices and connectDeviceAliasMap
+      resetPlaybackState()
+      expect(applicationStore.getState().connectDevices).toEqual([])
+      expect(applicationStore.getState().connectDeviceAliasMap).toEqual({})
+    }
+  )
+
+  test('clears proto3-omitted queue_revision on full track updates and keeps localDeviceId promotion/state.device consistent for hidden and active local player', async () => {
+    const { handleSpotifyClusterData, handleSpotifyPlayerState } = await import('./api-handlers')
+    const { spotifySession } = await import('./session')
+    const { applicationStore } = await import('../state')
+
+    // 1. Proto3-omitted queue_revision clears stale queueRevision on full track updates, while bare pause preserves it
+    handleSpotifyPlayerState({
+      timestamp: '7000',
+      is_playing: true,
+      is_paused: false,
+      queue_revision: 'rev-old-1',
+      track: { uri: 'spotify:track:t1' }
+    })
+    expect(applicationStore.getState().queueRevision).toBe('rev-old-1')
+
+    // Bare pause update without track preserves existing queueRevision
+    handleSpotifyPlayerState({
+      timestamp: '7050',
+      is_playing: false,
+      is_paused: true
+    })
+    expect(applicationStore.getState().queueRevision).toBe('rev-old-1')
+
+    // Full track frame omitting queue_revision (proto3 empty string default) clears stale queueRevision
+    handleSpotifyPlayerState({
+      timestamp: '7100',
+      is_playing: true,
+      is_paused: false,
+      track: { uri: 'spotify:track:t2' }
+    })
+    expect(applicationStore.getState().queueRevision).toBeUndefined()
+
+    // 2. Hidden/observer flag on localDeviceId still promotes prefix -> 40-hex, and active local player consistently sets state.device = null
+    const localHex = '9'.repeat(40)
+    spotifySession.reset({ wipeToken: true })
+    spotifySession.setLocalDeviceIdPrefix(localHex.slice(0, 35))
+    handleSpotifyClusterData({
+      timestamp: '7200',
+      active_device_id: localHex,
+      devices: {
+        [localHex]: {
+          name: 'Web Player (Chrome)',
+          device_type: 'COMPUTER',
+          capabilities: { hidden: true }
+        },
+        'dev-real': { name: 'Real Speaker', device_type: 'SPEAKER', volume: 32768 }
+      }
+    })
+    expect(spotifySession.getSnapshot().localDeviceId).toBe(localHex)
+    expect(applicationStore.getState().activeDeviceId).toBe(localHex)
+    expect(applicationStore.getState().device).toBeNull()
+    expect(applicationStore.getState().connectDevices.map((d) => d.id)).toEqual(['dev-real'])
+
+    // 3. Late hobs_ discovery after local player was already active also scrubs state.device -> null
+    const localHex2 = '8'.repeat(40)
+    spotifySession.reset({ wipeToken: true })
+    handleSpotifyClusterData({
+      timestamp: '7300',
+      active_device_id: localHex2,
+      devices: {
+        [localHex2]: { name: 'Web Player (Chrome)', device_type: 'COMPUTER', volume: 65535 }
+      }
+    })
+    expect(applicationStore.getState().device?.name).toBe('Web Player (Chrome)')
+    spotifySession.setLocalDeviceIdPrefix(localHex2.slice(0, 35))
+    expect(spotifySession.getSnapshot().localDeviceId).toBe(localHex2)
+    expect(applicationStore.getState().device).toBeNull()
+    expect(applicationStore.getState().connectDevices).toEqual([])
+  })
 })

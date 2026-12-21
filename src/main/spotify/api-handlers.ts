@@ -8,15 +8,18 @@ import {
   Images,
   SpotilocalAuthor,
   SpotilocalCanvasType,
+  SpotilocalConnectDevice,
   SpotilocalContext,
   SpotilocalContextType,
   SpotilocalDevice,
   SpotilocalRepeatMode,
   SpotilocalShuffleMode,
+  SpotifyPlayerRestrictions,
   Track
 } from '@shared/types/state'
 import { isSafeHttpsUrl, isSafeSpotifyKey, isSyntheticTrack, spotifyImageToUrl } from './image-url'
 import { extendedMetadataCache } from './extended-metadata'
+import { spotifySession } from './session'
 
 type UnknownRecord = Record<string, unknown>
 
@@ -219,7 +222,7 @@ const EXPLICIT_CONTENT_RATING_LABELS = new Set([
   'SPOTIFY_EIGHTEEN_PLUS'
 ])
 
-const parseV2ContentRatingExplicit = (label: unknown): boolean | undefined => {
+export const parseV2ContentRatingExplicit = (label: unknown): boolean | undefined => {
   if (typeof label !== 'string') {
     return undefined
   }
@@ -1039,7 +1042,7 @@ export const handleSpotifyTrackDataV1 = (tracks: TrackDataV1[] | undefined) => {
   )
 }
 
-const parseCoverArtSources = (sources: unknown): Images | null => {
+export const parseCoverArtSources = (sources: unknown): Images | null => {
   if (!Array.isArray(sources)) {
     return null
   }
@@ -1252,6 +1255,139 @@ export const handleSpotifyCanvasData = (data: CanvasData) => {
 }
 
 const MAX_SPOTIFY_VOLUME = 65_535
+const VALID_CONNECT_DEVICE_ID_RE = /^[A-Za-z0-9._-]{1,128}$/
+
+const sanitizeActiveDeviceId = (raw: unknown): string | null => {
+  if (typeof raw !== 'string') {
+    return null
+  }
+  const trimmed = raw.trim()
+  if (
+    !trimmed ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    FORBIDDEN_OBJECT_KEYS.has(trimmed) ||
+    trimmed.toLowerCase().startsWith('hobs_') ||
+    !VALID_CONNECT_DEVICE_ID_RE.test(trimmed)
+  ) {
+    return null
+  }
+  return trimmed
+}
+
+const sanitizeAliasId = (raw: unknown): string | null => {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw !== 0) {
+    return String(Math.trunc(raw))
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (trimmed && trimmed !== '0') {
+      return trimmed
+    }
+  }
+  return null
+}
+
+const hasNonEmptyReasons = (value: unknown): boolean =>
+  Array.isArray(value) && value.some((item) => typeof item === 'string' && item.trim().length > 0)
+
+const parseSmartShuffleDisallowed = (restrictions: UnknownRecord): boolean => {
+  const containers = [restrictions.disallow_setting_modes, restrictions.mode_restrictions]
+  for (const container of containers) {
+    if (!isRecord(container)) {
+      continue
+    }
+    const enhancement = container.context_enhancement
+    if (!isRecord(enhancement)) {
+      continue
+    }
+    const values = isRecord(enhancement.values) ? enhancement.values : enhancement
+    const rec = values.RECOMMENDATION
+    if (isRecord(rec) && hasNonEmptyReasons(rec.reasons)) {
+      return true
+    }
+  }
+  return false
+}
+
+const parsePlayerRestrictions = (raw: unknown): SpotifyPlayerRestrictions => {
+  const r = isRecord(raw) ? raw : {}
+  return {
+    disallowSeeking: hasNonEmptyReasons(r.disallow_seeking_reasons),
+    disallowTogglingShuffle: hasNonEmptyReasons(r.disallow_toggling_shuffle_reasons),
+    disallowSmartShuffle: parseSmartShuffleDisallowed(r),
+    disallowTogglingRepeatContext: hasNonEmptyReasons(r.disallow_toggling_repeat_context_reasons),
+    disallowTogglingRepeatTrack: hasNonEmptyReasons(r.disallow_toggling_repeat_track_reasons),
+    disallowAddToQueue: hasNonEmptyReasons(r.disallow_add_to_queue_reasons),
+    disallowSetQueue: hasNonEmptyReasons(r.disallow_set_queue_reasons)
+  }
+}
+
+const sanitizeContextTrackList = (raw: unknown[]): ContextTrack[] => {
+  const sanitized: ContextTrack[] = []
+  for (const rawItem of raw) {
+    if (!isRecord(rawItem) || !isSafeSpotifyKey(rawItem.uri)) {
+      continue
+    }
+    const sanitizedItem: ContextTrack = {
+      uri: rawItem.uri
+    }
+    if (typeof rawItem.uid === 'string' && rawItem.uid.length > 0) {
+      sanitizedItem.uid = rawItem.uid
+    }
+    if (typeof rawItem.provider === 'string' && rawItem.provider.length > 0) {
+      sanitizedItem.provider = rawItem.provider
+    }
+    if (Array.isArray(rawItem.removed)) {
+      const removed = rawItem.removed.filter(
+        (entry): entry is string => typeof entry === 'string' && entry.length > 0
+      )
+      if (removed.length > 0) {
+        sanitizedItem.removed = removed
+      }
+    }
+    const itemMeta = sanitizeStringRecord(rawItem.metadata)
+    if (itemMeta !== undefined) {
+      sanitizedItem.metadata = itemMeta
+    }
+    sanitized.push(sanitizedItem)
+  }
+  return sanitized
+}
+
+const parseActiveDeviceTarget = (
+  cluster: unknown
+): {
+  activeDeviceId: string | null
+  activeDeviceAliasId: string | null
+  hasActiveIdInfo: boolean
+} => {
+  if (!isRecord(cluster)) {
+    return { activeDeviceId: null, activeDeviceAliasId: null, hasActiveIdInfo: false }
+  }
+  const hasActiveField = 'active_device_id' in cluster
+  const hasDevicesMap = isRecord(cluster.devices)
+  const rawActiveId = sanitizeActiveDeviceId(cluster.active_device_id)
+  if (!rawActiveId) {
+    // Only clear activeDeviceId when cluster explicitly reports device fields or empty active_device_id.
+    return {
+      activeDeviceId: null,
+      activeDeviceAliasId: null,
+      hasActiveIdInfo: hasActiveField || hasDevicesMap
+    }
+  }
+  if (hasDevicesMap) {
+    const devices = cluster.devices as UnknownRecord
+    if (!Object.hasOwn(devices, rawActiveId)) {
+      return { activeDeviceId: null, activeDeviceAliasId: null, hasActiveIdInfo: true }
+    }
+    const active = devices[rawActiveId]
+    const aliasId = isRecord(active) ? sanitizeAliasId(active.selected_alias_id) : null
+    return { activeDeviceId: rawActiveId, activeDeviceAliasId: aliasId, hasActiveIdInfo: true }
+  }
+  // Partial cluster with active_device_id but no devices map: keep activeDeviceId, preserve alias.
+  return { activeDeviceId: rawActiveId, activeDeviceAliasId: null, hasActiveIdInfo: true }
+}
 
 const hasClusterDeviceFields = (cluster: unknown): cluster is UnknownRecord =>
   isRecord(cluster) &&
@@ -1260,27 +1396,34 @@ const hasClusterDeviceFields = (cluster: unknown): cluster is UnknownRecord =>
     'server_timestamp_ms' in cluster ||
     'not_playing_since_timestamp' in cluster)
 
-const parseActiveDevice = (cluster: unknown): SpotilocalDevice | null => {
-  if (!isRecord(cluster)) {
+const parseDeviceBase = (
+  rawDevice: unknown
+): {
+  device: SpotilocalDevice
+  isRestricted: boolean
+  aliasId: string | null
+  isHiddenOrObserver: boolean
+} | null => {
+  if (!isRecord(rawDevice) || typeof rawDevice.name !== 'string' || !rawDevice.name) {
     return null
   }
-  const activeId = typeof cluster.active_device_id === 'string' ? cluster.active_device_id : ''
-  const devices = cluster.devices
-  if (!activeId || !isRecord(devices) || !Object.hasOwn(devices, activeId)) {
-    return null
-  }
-  const active = devices[activeId]
-  if (!isRecord(active) || typeof active.name !== 'string' || !active.name) {
-    return null
-  }
-  const capabilities = isRecord(active.capabilities) ? active.capabilities : undefined
+  const capabilities = isRecord(rawDevice.capabilities) ? rawDevice.capabilities : undefined
+  const type =
+    typeof rawDevice.device_type === 'string' && rawDevice.device_type
+      ? rawDevice.device_type.toLowerCase()
+      : 'unknown'
+  const isHiddenOrObserver =
+    type === 'observer' ||
+    capabilities?.hidden === true ||
+    capabilities?.is_observable === false ||
+    capabilities?.can_be_player === false
   const volumeDisabled = capabilities?.disable_volume === true
   const hasVolumeSteps =
     typeof capabilities?.volume_steps === 'number' && capabilities.volume_steps > 0
   // Proto3 JSON may omit `volume: 0` when muted on a volume-capable device.
   const rawVolume =
-    typeof active.volume === 'number' && Number.isFinite(active.volume)
-      ? active.volume
+    typeof rawDevice.volume === 'number' && Number.isFinite(rawDevice.volume)
+      ? rawDevice.volume
       : !volumeDisabled && hasVolumeSteps
         ? 0
         : null
@@ -1289,16 +1432,110 @@ const parseActiveDevice = (cluster: unknown): SpotilocalDevice | null => {
     supportsVolume && rawVolume !== null
       ? Math.round(Math.min(1, Math.max(0, rawVolume / MAX_SPOTIFY_VOLUME)) * 10_000) / 10_000
       : null
-  const type =
-    typeof active.device_type === 'string' && active.device_type
-      ? active.device_type.toLowerCase()
-      : 'unknown'
+  const isRestricted =
+    rawDevice.is_restricted === true ||
+    rawDevice.can_play === false ||
+    capabilities?.is_controllable === false ||
+    capabilities?.restrict_to_local === true ||
+    capabilities?.connect_disabled === true ||
+    capabilities?.disable_connect === true
+  const aliasId = sanitizeAliasId(rawDevice.selected_alias_id)
   return {
-    name: active.name,
-    type,
-    volume,
-    supportsVolume
+    device: {
+      name: rawDevice.name,
+      type,
+      volume,
+      supportsVolume
+    },
+    isRestricted,
+    aliasId,
+    isHiddenOrObserver
   }
+}
+
+const parseActiveDevice = (cluster: unknown): SpotilocalDevice | null => {
+  if (!isRecord(cluster)) {
+    return null
+  }
+  const activeId = sanitizeActiveDeviceId(cluster.active_device_id)
+  const devices = cluster.devices
+  if (!activeId || !isRecord(devices) || !Object.hasOwn(devices, activeId)) {
+    return null
+  }
+  if (spotifySession.matchAndPromoteLocalDeviceId(activeId)) {
+    return null
+  }
+  return parseDeviceBase(devices[activeId])?.device ?? null
+}
+
+const sortConnectDevices = (devices: SpotilocalConnectDevice[]): SpotilocalConnectDevice[] =>
+  devices.sort((a, b) => {
+    if (a.isActive !== b.isActive) return a.isActive ? -1 : 1
+    const nameCmp = a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+    if (nameCmp !== 0) return nameCmp
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+  })
+
+const parseConnectDevices = (
+  cluster: unknown,
+  activeDeviceId: string | null,
+  prevDevices: readonly SpotilocalConnectDevice[],
+  prevAliasMap: Record<string, string>
+): {
+  hasDeviceListInfo: boolean
+  devices: SpotilocalConnectDevice[]
+  aliasMap: Record<string, string>
+} => {
+  if (!isRecord(cluster)) {
+    return { hasDeviceListInfo: false, devices: [...prevDevices], aliasMap: prevAliasMap }
+  }
+  if (isRecord(cluster.devices)) {
+    const rawDevices = cluster.devices as UnknownRecord
+    const devices: SpotilocalConnectDevice[] = []
+    const aliasMap: Record<string, string> = {}
+    for (const rawId of Object.keys(rawDevices)) {
+      const id = sanitizeActiveDeviceId(rawId)
+      if (!id || id !== rawId) {
+        continue
+      }
+      const parsed = parseDeviceBase(rawDevices[rawId])
+      if (!parsed) {
+        continue
+      }
+      if (parsed.aliasId !== null) {
+        aliasMap[id] = parsed.aliasId
+      }
+      const isLocal = spotifySession.matchAndPromoteLocalDeviceId(id)
+      if (parsed.isHiddenOrObserver || isLocal) {
+        continue
+      }
+      devices.push({
+        id,
+        ...parsed.device,
+        isActive: activeDeviceId !== null && id === activeDeviceId,
+        isRestricted: parsed.isRestricted
+      })
+    }
+    return {
+      hasDeviceListInfo: true,
+      devices: sortConnectDevices(devices),
+      aliasMap
+    }
+  }
+  if ('active_device_id' in cluster) {
+    const updated = prevDevices
+      .filter((d) => !spotifySession.matchAndPromoteLocalDeviceId(d.id))
+      .map((d) => {
+        const nextActive = activeDeviceId !== null && d.id === activeDeviceId
+        return d.isActive === nextActive ? d : { ...d, isActive: nextActive }
+      })
+    return {
+      hasDeviceListInfo: true,
+      devices: sortConnectDevices(updated),
+      aliasMap: prevAliasMap
+    }
+  }
+  return { hasDeviceListInfo: false, devices: [...prevDevices], aliasMap: prevAliasMap }
 }
 
 const deviceEqual = (a: SpotilocalDevice | null, b: SpotilocalDevice | null): boolean => {
@@ -1311,6 +1548,60 @@ const deviceEqual = (a: SpotilocalDevice | null, b: SpotilocalDevice | null): bo
     a.supportsVolume === b.supportsVolume
   )
 }
+
+const connectDeviceEqual = (a: SpotilocalConnectDevice, b: SpotilocalConnectDevice): boolean =>
+  a.id === b.id &&
+  a.name === b.name &&
+  a.type === b.type &&
+  a.volume === b.volume &&
+  a.supportsVolume === b.supportsVolume &&
+  a.isActive === b.isActive &&
+  a.isRestricted === b.isRestricted
+
+const connectDevicesEqual = (
+  a: readonly SpotilocalConnectDevice[],
+  b: readonly SpotilocalConnectDevice[]
+): boolean =>
+  a === b || (a.length === b.length && a.every((item, idx) => connectDeviceEqual(item, b[idx])))
+
+const stringRecordEqual = (a: Record<string, string>, b: Record<string, string>): boolean => {
+  if (a === b) return true
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  for (const key of keysB) {
+    if (!Object.hasOwn(a, key) || a[key] !== b[key]) {
+      return false
+    }
+  }
+  return true
+}
+
+spotifySession.subscribeLocalDeviceId(() => {
+  if (!spotifySession.hasLocalDeviceIdentity()) {
+    return
+  }
+  const state = applicationStore.getState()
+  const patch: Partial<ApplicationState> = {}
+  if (state.connectDevices.length > 0) {
+    const filtered = state.connectDevices.filter(
+      (d) => !spotifySession.matchAndPromoteLocalDeviceId(d.id)
+    )
+    if (filtered.length !== state.connectDevices.length) {
+      patch.connectDevices = filtered
+    }
+  }
+  if (
+    state.device !== null &&
+    state.activeDeviceId &&
+    spotifySession.matchAndPromoteLocalDeviceId(state.activeDeviceId)
+  ) {
+    patch.device = null
+  }
+  if (Object.keys(patch).length > 0) {
+    applicationStore.setState(patch)
+  }
+})
 
 const parseSafeInt = (value: unknown): number => {
   if (typeof value === 'number') {
@@ -1331,6 +1622,97 @@ const parseClusterTimestamp = (cluster: unknown): number => {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : NaN
 }
 
+const computeClusterDevicePatch = (
+  cluster: UnknownRecord,
+  state: Pick<
+    ApplicationState,
+    'device' | 'activeDeviceId' | 'activeDeviceAliasId' | 'connectDevices' | 'connectDeviceAliasMap'
+  >
+): Partial<
+  Pick<
+    ApplicationState,
+    'device' | 'activeDeviceId' | 'activeDeviceAliasId' | 'connectDevices' | 'connectDeviceAliasMap'
+  >
+> => {
+  const hasDevicesMap = isRecord(cluster.devices)
+  const nextTarget = parseActiveDeviceTarget(cluster)
+  const effectiveActiveId = nextTarget.hasActiveIdInfo
+    ? nextTarget.activeDeviceId
+    : state.activeDeviceId
+  const nextConnect = parseConnectDevices(
+    cluster,
+    effectiveActiveId,
+    state.connectDevices,
+    state.connectDeviceAliasMap
+  )
+
+  let nextDevice = state.device
+  let hasDeviceUpdate = false
+  if (hasDevicesMap) {
+    nextDevice = parseActiveDevice(cluster)
+    hasDeviceUpdate = true
+  } else if (nextTarget.hasActiveIdInfo) {
+    hasDeviceUpdate = true
+    if (effectiveActiveId === null) {
+      nextDevice = null
+    } else {
+      const matched = nextConnect.devices.find((d) => d.id === effectiveActiveId)
+      if (matched) {
+        nextDevice = {
+          name: matched.name,
+          type: matched.type,
+          volume: matched.volume,
+          supportsVolume: matched.supportsVolume
+        }
+      } else if (effectiveActiveId !== state.activeDeviceId) {
+        nextDevice = null
+      }
+    }
+  }
+
+  let nextActiveAliasId = state.activeDeviceAliasId ?? null
+  let hasActiveAliasUpdate = false
+  if (nextTarget.hasActiveIdInfo) {
+    hasActiveAliasUpdate = true
+    if (hasDevicesMap || nextTarget.activeDeviceId === null) {
+      nextActiveAliasId = nextTarget.activeDeviceAliasId
+    } else if (Object.hasOwn(nextConnect.aliasMap, nextTarget.activeDeviceId)) {
+      nextActiveAliasId = nextConnect.aliasMap[nextTarget.activeDeviceId]
+    } else if (nextTarget.activeDeviceId !== state.activeDeviceId) {
+      nextActiveAliasId = null
+    }
+  }
+
+  const patch: Partial<
+    Pick<
+      ApplicationState,
+      | 'device'
+      | 'activeDeviceId'
+      | 'activeDeviceAliasId'
+      | 'connectDevices'
+      | 'connectDeviceAliasMap'
+    >
+  > = {}
+  if (hasDeviceUpdate && !deviceEqual(state.device, nextDevice)) {
+    patch.device = nextDevice
+  }
+  if (nextTarget.hasActiveIdInfo && state.activeDeviceId !== nextTarget.activeDeviceId) {
+    patch.activeDeviceId = nextTarget.activeDeviceId
+  }
+  if (hasActiveAliasUpdate && (state.activeDeviceAliasId ?? null) !== nextActiveAliasId) {
+    patch.activeDeviceAliasId = nextActiveAliasId
+  }
+  if (nextConnect.hasDeviceListInfo) {
+    if (!connectDevicesEqual(state.connectDevices, nextConnect.devices)) {
+      patch.connectDevices = nextConnect.devices
+    }
+    if (!stringRecordEqual(state.connectDeviceAliasMap, nextConnect.aliasMap)) {
+      patch.connectDeviceAliasMap = nextConnect.aliasMap
+    }
+  }
+  return patch
+}
+
 export const handleSpotifyClusterData = (cluster: unknown, source: 'ws' | 'http' = 'ws') => {
   if (!hasClusterDeviceFields(cluster)) {
     return
@@ -1344,14 +1726,10 @@ export const handleSpotifyClusterData = (cluster: unknown, source: 'ws' | 'http'
       return
     }
   }
-  const nextDevice = parseActiveDevice(cluster)
   const notPlayingSince = parseSafeInt(cluster.not_playing_since_timestamp)
   const isClusterNotPlaying = Number.isFinite(notPlayingSince) && notPlayingSince > 0
 
-  const patch: Partial<ApplicationState> = {}
-  if (!deviceEqual(state.device, nextDevice)) {
-    patch.device = nextDevice
-  }
+  const patch: Partial<ApplicationState> = computeClusterDevicePatch(cluster, state)
   if (isClusterNotPlaying && (state.rawIsPlaying || state.rawIsBuffering)) {
     patch.rawIsPlaying = false
     patch.rawIsBuffering = false
@@ -1407,15 +1785,33 @@ export const handleSpotifyPlayerState = (
     currentServerTs !== undefined &&
     (!hasValidTimestamp || effectiveTimestamp < currentServerTs)
   ) {
+    // If `player_state.timestamp` is older than `currentServerTs` (e.g. after a volume change
+    // or paused transfer where playback position did not advance) while `cluster.timestamp` is
+    // fresh, still apply the cluster device updates without regressing player_state.
+    if (cluster && Number.isFinite(clusterTimestamp) && clusterTimestamp >= currentServerTs) {
+      handleSpotifyClusterData(cluster, source)
+    }
     return
   }
 
   applicationStore.setState(
     produce<ApplicationState>((state) => {
       if (hasClusterDeviceFields(cluster)) {
-        const nextDevice = parseActiveDevice(cluster)
-        if (!deviceEqual(state.device, nextDevice)) {
-          state.device = nextDevice
+        const devicePatch = computeClusterDevicePatch(cluster, state)
+        if ('device' in devicePatch) {
+          state.device = devicePatch.device!
+        }
+        if ('activeDeviceId' in devicePatch) {
+          state.activeDeviceId = devicePatch.activeDeviceId!
+        }
+        if ('activeDeviceAliasId' in devicePatch) {
+          state.activeDeviceAliasId = devicePatch.activeDeviceAliasId
+        }
+        if ('connectDevices' in devicePatch) {
+          state.connectDevices = devicePatch.connectDevices!
+        }
+        if ('connectDeviceAliasMap' in devicePatch) {
+          state.connectDeviceAliasMap = devicePatch.connectDeviceAliasMap!
         }
       }
       if (hasValidTimestamp) {
@@ -1501,36 +1897,26 @@ export const handleSpotifyPlayerState = (
       ) {
         state.currentPlaybackId = player_state.playback_id
       }
+      if (
+        typeof player_state.queue_revision === 'string' &&
+        player_state.queue_revision.length > 0
+      ) {
+        state.queueRevision = player_state.queue_revision
+      } else if (nextTrackUri) {
+        state.queueRevision = undefined
+      }
+      if (isRecord(player_state.restrictions)) {
+        state.playerRestrictions = parsePlayerRestrictions(player_state.restrictions)
+      } else if (nextTrackUri) {
+        state.playerRestrictions = parsePlayerRestrictions(undefined)
+      }
+      if (Array.isArray(player_state.prev_tracks)) {
+        state.queuePrevTracks = sanitizeContextTrackList(player_state.prev_tracks)
+      } else if (nextTrackUri) {
+        state.queuePrevTracks = []
+      }
       if (Array.isArray(player_state.next_tracks)) {
-        const sanitizedQueue: ContextTrack[] = []
-        for (const rawItem of player_state.next_tracks) {
-          if (!isRecord(rawItem) || !isSafeSpotifyKey(rawItem.uri)) {
-            continue
-          }
-          const sanitizedItem: ContextTrack = {
-            uri: rawItem.uri
-          }
-          if (typeof rawItem.uid === 'string' && rawItem.uid.length > 0) {
-            sanitizedItem.uid = rawItem.uid
-          }
-          if (typeof rawItem.provider === 'string' && rawItem.provider.length > 0) {
-            sanitizedItem.provider = rawItem.provider
-          }
-          if (Array.isArray(rawItem.removed)) {
-            const removed = rawItem.removed.filter(
-              (entry): entry is string => typeof entry === 'string' && entry.length > 0
-            )
-            if (removed.length > 0) {
-              sanitizedItem.removed = removed
-            }
-          }
-          const itemMeta = sanitizeStringRecord(rawItem.metadata)
-          if (itemMeta !== undefined) {
-            sanitizedItem.metadata = itemMeta
-          }
-          sanitizedQueue.push(sanitizedItem)
-        }
-        state.queueNextTracks = sanitizedQueue
+        state.queueNextTracks = sanitizeContextTrackList(player_state.next_tracks)
         for (const nextItem of state.queueNextTracks) {
           const nextRequestedUri = nextItem.metadata?.requested_uri
           if (typeof nextRequestedUri === 'string') {
