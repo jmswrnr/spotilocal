@@ -3,7 +3,7 @@ import {
   decodeSpotilocalMeta,
   getPlaybackFrame,
   parseSpotilocalMessage,
-  toSpotifyUri,
+  parseSpotifyUri,
   type SpotilocalPlaybackFrame,
   type SpotilocalPlaybackFrameOptions
 } from './helpers.js'
@@ -13,9 +13,12 @@ import {
   type SpotilocalApiErrorCode,
   type SpotilocalCommand,
   type SpotilocalHealthResponse,
+  type SpotilocalLookupMetaField,
+  type SpotilocalLookupResponse,
   type SpotilocalMetaField,
   type SpotilocalMetaFieldSpec,
   type SpotilocalMetaScope,
+  type SpotilocalQueueAddResult,
   type SpotilocalQueuePlacement,
   type SpotilocalQueuePosition,
   type SpotilocalRepeatMode,
@@ -166,8 +169,13 @@ export interface SpotilocalSkipPreviousOptions extends SpotilocalRequestOptions 
   allowSeeking?: boolean
 }
 
-export type SpotilocalQueueAddOptions = SpotilocalRequestOptions &
-  (
+export type SpotilocalQueueAddOptions = SpotilocalRequestOptions & {
+  /**
+   * Whether to wait (up to 10 s) for Spotify to confirm the queued item's `uid` (default `true`).
+   * Pass `false` for instant fire-and-forget once Spotify accepts the command (`Promise<void>`).
+   */
+  waitForUid?: boolean
+} & (
     | { position?: SpotilocalQueuePosition; beforeUid?: never; afterUid?: never }
     | { beforeUid: string; position?: never; afterUid?: never }
     | { afterUid: string; position?: never; beforeUid?: never }
@@ -182,8 +190,45 @@ export interface SpotilocalSearchOptions extends SpotilocalRequestOptions {
   offset?: number
 }
 
+export interface SpotilocalLookupOptions extends SpotilocalRequestOptions {
+  /**
+   * Opt in to extended metadata (`res.meta`): `true` (all track/album/artist fields),
+   * an array of fields (e.g. `['artist', 'catalog', 'album']`), or a field map.
+   * Requires *Allow fetching extra metadata* in Preferences.
+   */
+  meta?:
+    | boolean
+    | readonly SpotilocalLookupMetaField[]
+    | Partial<Record<SpotilocalLookupMetaField, boolean>>
+  /** Downsample `waveform` and `vocals` to `1..4096` max-pooled bins on the server. */
+  waveformBins?: number
+}
+
 export interface SpotilocalQueueController {
-  add(target: SpotilocalUriTarget, options?: SpotilocalQueueAddOptions): Promise<void>
+  /**
+   * Add a track, episode, or chapter URI (or `{ uri }` object) to the queue without waiting for
+   * Spotify's `uid` echo (fire-and-forget). Use `toSpotifyUri()` first for `open.spotify.com` links.
+   */
+  add(
+    target: SpotilocalUriTarget,
+    options: SpotilocalQueueAddOptions & { waitForUid: false }
+  ): Promise<void>
+  /**
+   * Add a track, episode, or chapter URI (or `{ uri }` object) to the queue and wait (up to 10 s)
+   * for Spotify to confirm its queue `uid`. Use `toSpotifyUri()` first for `open.spotify.com` links.
+   *
+   * Returns `{ uid: null }` (without throwing) if Spotify accepted the add (`200 OK`) but no `uid`
+   * was echoed (e.g. appended beyond Spotify Connect's rolling visible queue window, or the active
+   * device did not respond within 10 s). Do not retry on `uid: null`.
+   */
+  add(
+    target: SpotilocalUriTarget,
+    options?: SpotilocalQueueAddOptions & { waitForUid?: true }
+  ): Promise<SpotilocalQueueAddResult>
+  add(
+    target: SpotilocalUriTarget,
+    options?: SpotilocalQueueAddOptions
+  ): Promise<SpotilocalQueueAddResult | void>
   move(uid: string, options: SpotilocalQueueMoveOptions): Promise<void>
   remove(uid: string, options?: SpotilocalRequestOptions): Promise<void>
   clear(options?: SpotilocalRequestOptions): Promise<void>
@@ -242,7 +287,7 @@ export interface SpotilocalClient {
   ): () => void
   onStatusChange(listener: (status: SpotilocalConnectionStatus) => void): () => void
   onError(listener: (error: SpotilocalClientError) => void): () => void
-  /** Start playing a track, album, playlist, episode, or other playable Spotify URI/link. */
+  /** Start playing a track, album, playlist, episode, or other playable Spotify URI (or `{ uri }` object). Convert links with `toSpotifyUri()` first. */
   play(target: SpotilocalUriTarget, options?: SpotilocalPlayOptions): Promise<void>
   /** Resume paused playback on the active (or specified) Spotify Connect device. */
   resume(options?: SpotilocalDeviceTargetOptions): Promise<void>
@@ -276,8 +321,31 @@ export interface SpotilocalClient {
   readonly queue: SpotilocalQueueController
   /** Search Spotify's track catalog (requires *Allow catalog search* in Preferences). */
   search(query: string, options?: SpotilocalSearchOptions): Promise<SpotilocalSearchResponse>
+  /**
+   * Look up a single Spotify track by its `spotify:track:...` URI (or `{ uri }` object) with
+   * optional extended metadata (`options.meta`). Convert links with `toSpotifyUri()` first.
+   */
+  lookup(
+    target: SpotilocalUriTarget,
+    options?: SpotilocalLookupOptions
+  ): Promise<SpotilocalLookupResponse>
   /** Send a raw `SpotilocalCommand` payload to `POST /api/command`. */
-  sendCommand(command: SpotilocalCommand, options?: SpotilocalRequestOptions): Promise<void>
+  sendCommand(
+    command: Extract<SpotilocalCommand, { command: 'queue_add' }> & { waitForUid: false },
+    options?: SpotilocalRequestOptions
+  ): Promise<void>
+  sendCommand(
+    command: Extract<SpotilocalCommand, { command: 'queue_add' }> & { waitForUid?: true },
+    options?: SpotilocalRequestOptions
+  ): Promise<SpotilocalQueueAddResult>
+  sendCommand(
+    command: Exclude<SpotilocalCommand, { command: 'queue_add' }>,
+    options?: SpotilocalRequestOptions
+  ): Promise<void>
+  sendCommand(
+    command: SpotilocalCommand,
+    options?: SpotilocalRequestOptions
+  ): Promise<SpotilocalQueueAddResult | void>
   /** Fetch `/health` using this client's configured HTTP endpoint. */
   fetchHealth(options?: SpotilocalRequestOptions): Promise<SpotilocalHealthResponse>
   /** Fetch `/api/state` using this client's configured HTTP endpoint and default state query options. */
@@ -548,8 +616,35 @@ const resolveUriTarget = (target: SpotilocalUriTarget): string => {
   if (typeof raw !== 'string') {
     return ''
   }
-  const normalized = toSpotifyUri(raw)
-  return normalized ?? raw.trim()
+  const trimmed = raw.trim()
+  if (trimmed.toLowerCase().startsWith('spotify:')) {
+    return parseSpotifyUri(trimmed)?.uri ?? trimmed
+  }
+  return trimmed
+}
+
+const serializeLookupMetaQuery = (meta: SpotilocalLookupOptions['meta']): string | null => {
+  if (!meta) return null
+  if (meta === true) return 'all'
+  if (Array.isArray(meta)) {
+    const parts: string[] = []
+    for (const field of meta) {
+      if (typeof field !== 'string') continue
+      const trimmed = field.trim()
+      if (trimmed) parts.push(trimmed)
+    }
+    return parts.length > 0 ? parts.join(',') : null
+  }
+  if (typeof meta === 'object') {
+    const parts: string[] = []
+    for (const [field, enabled] of Object.entries(meta)) {
+      if (enabled === true) {
+        parts.push(field)
+      }
+    }
+    return parts.length > 0 ? parts.join(',') : null
+  }
+  return null
 }
 
 export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): SpotilocalClient => {
@@ -968,7 +1063,7 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
       return sendSpotilocalCommand(command, buildHttpOptions(transferOptions))
     },
     queue: {
-      add: (target, addOptions) => {
+      add: ((target: SpotilocalUriTarget, addOptions?: SpotilocalQueueAddOptions) => {
         const uri = resolveUriTarget(target)
         const payload: Record<string, unknown> = { command: 'queue_add', uri }
         if (addOptions && typeof addOptions === 'object') {
@@ -981,12 +1076,15 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
           if ('position' in addOptions && addOptions.position !== undefined) {
             payload.position = addOptions.position
           }
+          if (addOptions.waitForUid !== undefined) {
+            payload.waitForUid = addOptions.waitForUid
+          }
         }
         return sendSpotilocalCommand(
           payload as unknown as Extract<SpotilocalCommand, { command: 'queue_add' }>,
           buildHttpOptions(addOptions)
         )
-      },
+      }) as SpotilocalQueueController['add'],
       move: (uid, moveOptions) => {
         const payload: Record<string, unknown> = { command: 'queue_move', uid }
         if (moveOptions && typeof moveOptions === 'object') {
@@ -1016,8 +1114,17 @@ export const createSpotilocalClient = (options: SpotilocalClientOptions = {}): S
         limit: searchOptions?.limit,
         offset: searchOptions?.offset
       }),
-    sendCommand: (command, reqOptions) =>
-      sendSpotilocalCommand(command, buildHttpOptions(reqOptions)),
+    lookup: (target, lookupOptions) =>
+      lookupSpotilocal(target, {
+        ...buildHttpOptions(lookupOptions),
+        meta: lookupOptions?.meta,
+        waveformBins: lookupOptions?.waveformBins
+      }),
+    sendCommand: ((command: SpotilocalCommand, reqOptions?: SpotilocalRequestOptions) =>
+      sendSpotilocalCommand(
+        command,
+        buildHttpOptions(reqOptions)
+      )) as SpotilocalClient['sendCommand'],
     fetchHealth: (reqOptions) => fetchSpotilocalHealth(buildHttpOptions(reqOptions)),
     fetchState: (stateOptions) =>
       fetchSpotilocalState({
@@ -1231,10 +1338,26 @@ export const fetchSpotilocalState = async (
   return decoded as unknown as SpotilocalState
 }
 
-export const sendSpotilocalCommand = async (
+export function sendSpotilocalCommand(
+  command: Extract<SpotilocalCommand, { command: 'queue_add' }> & { waitForUid: false },
+  options?: SpotilocalHttpOptions
+): Promise<void>
+export function sendSpotilocalCommand(
+  command: Extract<SpotilocalCommand, { command: 'queue_add' }> & { waitForUid?: true },
+  options?: SpotilocalHttpOptions
+): Promise<SpotilocalQueueAddResult>
+export function sendSpotilocalCommand(
+  command: Exclude<SpotilocalCommand, { command: 'queue_add' }>,
+  options?: SpotilocalHttpOptions
+): Promise<void>
+export function sendSpotilocalCommand(
+  command: SpotilocalCommand,
+  options?: SpotilocalHttpOptions
+): Promise<SpotilocalQueueAddResult | void>
+export async function sendSpotilocalCommand(
   command: SpotilocalCommand,
   options: SpotilocalHttpOptions = {}
-): Promise<void> => {
+): Promise<SpotilocalQueueAddResult | void> {
   const fetchImpl = options.fetch ?? globalThis.fetch
   const response = await fetchImpl(`${resolveBaseUrl(options)}/api/command`, {
     method: 'POST',
@@ -1251,6 +1374,10 @@ export const sendSpotilocalCommand = async (
       'invalid_message',
       'Spotilocal /api/command returned an invalid command response'
     )
+  }
+  if (command.command === 'queue_add' && command.waitForUid !== false) {
+    const uid = typeof json.uid === 'string' && json.uid.length > 0 ? json.uid : null
+    return { uid }
   }
 }
 
@@ -1292,4 +1419,55 @@ export const searchSpotilocal = async (
     )
   }
   return json as unknown as SpotilocalSearchResponse
+}
+
+export interface SpotilocalFetchLookupOptions
+  extends SpotilocalHttpOptions, SpotilocalLookupOptions {}
+
+/**
+ * Look up a single Spotify track by its `spotify:track:...` URI (or `{ uri }` object) via
+ * `GET /api/lookup`, auto-decoding any Base64 `waveform`, `beats`, and `vocals` timelines.
+ * Convert `open.spotify.com` share links with `toSpotifyUri()` first.
+ */
+export const lookupSpotilocal = async (
+  target: SpotilocalUriTarget,
+  options: SpotilocalFetchLookupOptions = {}
+): Promise<SpotilocalLookupResponse> => {
+  const fetchImpl = options.fetch ?? globalThis.fetch
+  const params = new URLSearchParams()
+  params.set('uri', resolveUriTarget(target))
+  const serializedMeta = serializeLookupMetaQuery(options.meta)
+  if (serializedMeta) {
+    params.set('meta', serializedMeta)
+  }
+  if (
+    typeof options.waveformBins === 'number' &&
+    Number.isFinite(options.waveformBins) &&
+    options.waveformBins >= 1
+  ) {
+    params.set('waveformBins', String(Math.min(4096, Math.floor(options.waveformBins))))
+  }
+  const response = await fetchImpl(`${resolveBaseUrl(options)}/api/lookup?${params.toString()}`, {
+    signal: options.signal
+  })
+  if (!response.ok) {
+    throw await createHttpErrorFromResponse(response, '/api/lookup')
+  }
+  const json = await parseJsonResponse(response, '/api/lookup')
+  if (
+    !isRecord(json) ||
+    !isRecord(json.item) ||
+    json.item.type !== 'track' ||
+    typeof json.item.uri !== 'string'
+  ) {
+    throw new SpotilocalClientError(
+      'invalid_message',
+      'Spotilocal /api/lookup returned an invalid lookup payload'
+    )
+  }
+  const decoded =
+    'meta' in json && json.meta !== undefined
+      ? { ...json, meta: decodeSpotilocalMeta(json.meta) }
+      : json
+  return decoded as unknown as SpotilocalLookupResponse
 }

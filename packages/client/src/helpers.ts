@@ -15,6 +15,7 @@ import {
   type SpotilocalCurvePoint,
   type SpotilocalImages,
   type SpotilocalImageSize,
+  type SpotilocalLookupResponse,
   type SpotilocalLyricLine,
   type SpotilocalLyrics,
   type SpotilocalMeta,
@@ -716,6 +717,142 @@ export function getPlaybackFrame(
   }
 }
 
+// --- Playback capabilities ---
+
+/**
+ * Effective playback and queue command capabilities for the active Spotify Connect device,
+ * derived 1:1 from `state.device` and `state.restrictions` (matching `POST /api/command` checks).
+ */
+export type SpotilocalPlaybackCapabilities = {
+  /** `true` when an active, unrestricted Spotify Connect device is available. */
+  readonly control: boolean
+  /** `true` when `client.seek()` is allowed (`control && !restrictions.disallowSeeking`). */
+  readonly seek: boolean
+  /** `true` when `client.setVolume()` on the active device is supported (`control && device.supportsVolume`). */
+  readonly volume: boolean
+  readonly shuffle: {
+    /** `true` when `client.setShuffle(boolean | 'off' | 'on')` is allowed (`control && !restrictions.disallowTogglingShuffle`). */
+    readonly toggle: boolean
+    /** `true` when `client.setShuffle('smart')` is allowed (`shuffle.toggle && !restrictions.disallowSmartShuffle`). */
+    readonly smart: boolean
+  }
+  readonly repeat: {
+    /** `true` when `client.setRepeat('off')` is allowed (`control`). */
+    readonly off: boolean
+    /** `true` when `client.setRepeat('context')` is allowed (`control && !restrictions.disallowTogglingRepeatContext`). */
+    readonly context: boolean
+    /** `true` when `client.setRepeat('track')` is allowed (`control && !restrictions.disallowTogglingRepeatTrack`). */
+    readonly track: boolean
+  }
+  readonly queue: {
+    /** `true` when `client.queue.add(target)` (default / `position: 'end'`) is allowed (`control && !restrictions.disallowAddToQueue`). */
+    readonly append: boolean
+    /** `true` when positioned `client.queue.add(target, { position: 'front' | beforeUid | afterUid })` is allowed (`control && !restrictions.disallowSetQueue`). */
+    readonly insert: boolean
+    /** `true` when `client.queue.move()` is allowed (`control && !restrictions.disallowSetQueue`). */
+    readonly move: boolean
+    /** `true` when `client.queue.remove()` is allowed (`control && !restrictions.disallowSetQueue`). */
+    readonly remove: boolean
+    /** `true` when `client.queue.clear()` is allowed (`control && !restrictions.disallowSetQueue`). */
+    readonly clear: boolean
+  }
+}
+
+const NO_PLAYBACK_CAPABILITIES: SpotilocalPlaybackCapabilities = Object.freeze({
+  control: false,
+  seek: false,
+  volume: false,
+  shuffle: Object.freeze({
+    toggle: false,
+    smart: false
+  }),
+  repeat: Object.freeze({
+    off: false,
+    context: false,
+    track: false
+  }),
+  queue: Object.freeze({
+    append: false,
+    insert: false,
+    move: false,
+    remove: false,
+    clear: false
+  })
+})
+
+let playbackCapabilitiesCache: Array<SpotilocalPlaybackCapabilities | undefined> | null = null
+
+/**
+ * Compute effective playback and queue command capabilities for the active Spotify Connect device
+ * from `state.device` and `state.restrictions`, matching server-side `POST /api/command` checks 1:1.
+ *
+ * Returns a deeply frozen all-`false` constant when `state` is null/undefined, no active device is
+ * present (`state.device === null`), or the active device is restricted (`state.device.isRestricted`).
+ * Cached by capability bitmask for zero-allocation, reference-stable (`===`) reads in 60fps `onFrame`
+ * and UI render loops.
+ */
+export const getPlaybackCapabilities = (
+  state: Pick<SpotilocalState, 'device' | 'restrictions'> | null | undefined
+): SpotilocalPlaybackCapabilities => {
+  if (!isRecord(state)) {
+    return NO_PLAYBACK_CAPABILITIES
+  }
+  const device = state.device
+  if (!isRecord(device) || device.isRestricted) {
+    return NO_PLAYBACK_CAPABILITIES
+  }
+  const rawRestrictions = state.restrictions
+  const restrictions = isRecord(rawRestrictions) ? rawRestrictions : null
+  const seek = !restrictions?.disallowSeeking
+  const volume = device.supportsVolume === true
+  const shuffleToggle = !restrictions?.disallowTogglingShuffle
+  const shuffleSmart = shuffleToggle && !restrictions?.disallowSmartShuffle
+  const repeatContext = !restrictions?.disallowTogglingRepeatContext
+  const repeatTrack = !restrictions?.disallowTogglingRepeatTrack
+  const queueAppend = !restrictions?.disallowAddToQueue
+  const queueSet = !restrictions?.disallowSetQueue
+
+  const mask =
+    (seek ? 1 : 0) |
+    (volume ? 2 : 0) |
+    (shuffleToggle ? 4 : 0) |
+    (shuffleSmart ? 8 : 0) |
+    (repeatContext ? 16 : 0) |
+    (repeatTrack ? 32 : 0) |
+    (queueAppend ? 64 : 0) |
+    (queueSet ? 128 : 0)
+
+  if (!playbackCapabilitiesCache) {
+    playbackCapabilitiesCache = new Array<SpotilocalPlaybackCapabilities | undefined>(256)
+  }
+  let cached = playbackCapabilitiesCache[mask]
+  if (!cached) {
+    cached = Object.freeze({
+      control: true,
+      seek,
+      volume,
+      shuffle: Object.freeze({
+        toggle: shuffleToggle,
+        smart: shuffleSmart
+      }),
+      repeat: Object.freeze({
+        off: true,
+        context: repeatContext,
+        track: repeatTrack
+      }),
+      queue: Object.freeze({
+        append: queueAppend,
+        insert: queueSet,
+        move: queueSet,
+        remove: queueSet,
+        clear: queueSet
+      })
+    })
+    playbackCapabilitiesCache[mask] = cached
+  }
+  return cached
+}
+
 // --- Lossless `metaPatch` & state patching ---
 
 const applyFlatBucketPatch = <T>(
@@ -1002,6 +1139,16 @@ export type ParsedSpotifyUri = {
 }
 
 const STANDARD_SPOTIFY_URI_RE = /^spotify:([a-z0-9_-]+):([A-Za-z0-9_-]+)$/i
+const CATALOG_BASE62_TYPES = new Set([
+  'track',
+  'album',
+  'artist',
+  'playlist',
+  'episode',
+  'show',
+  'audiobook',
+  'chapter'
+])
 const isDotPathSegment = (segment: string): boolean => {
   const lower = segment.toLowerCase()
   return (
@@ -1016,67 +1163,96 @@ const isDotPathSegment = (segment: string): boolean => {
 
 const USER_PROFILE_URI_RE = /^spotify:user:([A-Za-z0-9_.+~%-]+)$/i
 const STATION_URI_RE = /^spotify:station:([^:\s]+(?::[^:\s]+)*)$/i
-const USER_PLAYLIST_URI_RE = /^spotify:user:([^:\s]+):playlist:([A-Za-z0-9]+)$/i
-const USER_COLLECTION_RE = /^spotify:user:([^:\s]+):collection(?::([a-z0-9-]+))?$/i
-const USER_LOCAL_RE = /^spotify:user:([^:\s]+):local$/i
+const PLAYABLE_STATION_ID_RE = /^[A-Za-z0-9_.:-]+$/
+const USER_PLAYLIST_URI_RE = /^spotify:user:([A-Za-z0-9_.+~%-]+):playlist:([A-Za-z0-9]+)$/i
+const USER_COLLECTION_RE = /^spotify:user:([A-Za-z0-9_.+~%-]+):collection(?::([a-z0-9-]+))?$/i
+const USER_LOCAL_RE = /^spotify:user:([A-Za-z0-9_.+~%-]+):local$/i
 
 /**
  * Parse a Spotify URI (or an object with `{ uri }`) into its structural components.
+ * Does not accept `open.spotify.com` URLs; convert URLs with `toSpotifyUri()` first.
  */
 export const parseSpotifyUri = (
   uriOrItem: string | { uri: string | null } | null | undefined
 ): ParsedSpotifyUri | null => {
-  const uri = typeof uriOrItem === 'string' ? uriOrItem : uriOrItem?.uri
-  if (!uri || !uri.startsWith('spotify:')) {
+  const raw = typeof uriOrItem === 'string' ? uriOrItem : uriOrItem?.uri
+  if (typeof raw !== 'string') {
     return null
   }
-
-  if (uri.startsWith('spotify:local:')) {
-    return { type: 'local', id: null, uri }
+  const uri = raw.trim()
+  if (!uri || !uri.toLowerCase().startsWith('spotify:')) {
+    return null
   }
-  if (uri === 'spotify:local-files') {
-    return { type: 'local_files', id: null, uri }
+  const lower = uri.toLowerCase()
+
+  if (lower.startsWith('spotify:local:')) {
+    return { type: 'local', id: null, uri: `spotify:local:${uri.slice('spotify:local:'.length)}` }
+  }
+  if (lower === 'spotify:local-files') {
+    return { type: 'local_files', id: null, uri: 'spotify:local-files' }
   }
   const userLocal = USER_LOCAL_RE.exec(uri)
   if (userLocal) {
-    return { type: 'local_files', id: null, user: userLocal[1], uri }
+    if (isDotPathSegment(userLocal[1])) {
+      return null
+    }
+    return {
+      type: 'local_files',
+      id: null,
+      user: userLocal[1],
+      uri: `spotify:user:${userLocal[1]}:local`
+    }
   }
 
   const userPlaylist = USER_PLAYLIST_URI_RE.exec(uri)
   if (userPlaylist) {
-    return { type: 'playlist', id: userPlaylist[2], user: userPlaylist[1], uri }
+    if (isDotPathSegment(userPlaylist[1])) {
+      return null
+    }
+    return {
+      type: 'playlist',
+      id: userPlaylist[2],
+      user: userPlaylist[1],
+      uri: `spotify:user:${userPlaylist[1]}:playlist:${userPlaylist[2]}`
+    }
   }
 
-  if (uri === 'spotify:collection:tracks') {
-    return { type: 'liked_songs', id: null, uri }
+  if (lower === 'spotify:collection:tracks') {
+    return { type: 'liked_songs', id: null, uri: 'spotify:collection:tracks' }
   }
-  if (uri === 'spotify:collection:your-episodes') {
-    return { type: 'your_episodes', id: null, uri }
+  if (lower === 'spotify:collection:your-episodes') {
+    return { type: 'your_episodes', id: null, uri: 'spotify:collection:your-episodes' }
   }
 
   const userCollection = USER_COLLECTION_RE.exec(uri)
   if (userCollection) {
+    if (isDotPathSegment(userCollection[1])) {
+      return null
+    }
     const sub = userCollection[2]?.toLowerCase()
+    const canonicalUri = sub
+      ? `spotify:user:${userCollection[1]}:collection:${sub}`
+      : `spotify:user:${userCollection[1]}:collection`
     if (!sub || sub === 'tracks') {
-      return { type: 'liked_songs', id: null, user: userCollection[1], uri }
+      return { type: 'liked_songs', id: null, user: userCollection[1], uri: canonicalUri }
     }
     if (sub === 'your-episodes') {
-      return { type: 'your_episodes', id: null, user: userCollection[1], uri }
+      return { type: 'your_episodes', id: null, user: userCollection[1], uri: canonicalUri }
     }
-    return { type: 'collection', id: sub, user: userCollection[1], uri }
+    return { type: 'collection', id: sub, user: userCollection[1], uri: canonicalUri }
   }
 
-  if (uri.startsWith('spotify:search:')) {
+  if (lower.startsWith('spotify:search:')) {
     const query = uri.slice('spotify:search:'.length)
     if (!query || !query.trim()) {
       return null
     }
-    return { type: 'search', id: query, uri }
+    return { type: 'search', id: query, uri: `spotify:search:${query}` }
   }
 
   const station = STATION_URI_RE.exec(uri)
   if (station) {
-    return { type: 'station', id: station[1], uri }
+    return { type: 'station', id: station[1], uri: `spotify:station:${station[1]}` }
   }
 
   const userProfile = USER_PROFILE_URI_RE.exec(uri)
@@ -1084,15 +1260,91 @@ export const parseSpotifyUri = (
     if (isDotPathSegment(userProfile[1])) {
       return null
     }
-    return { type: 'user', id: userProfile[1], uri }
+    return { type: 'user', id: userProfile[1], uri: `spotify:user:${userProfile[1]}` }
   }
 
   const std = STANDARD_SPOTIFY_URI_RE.exec(uri)
   if (std) {
-    return { type: std[1].toLowerCase(), id: std[2], uri }
+    const type = std[1].toLowerCase()
+    const id = std[2]
+    if (CATALOG_BASE62_TYPES.has(type) && !SPOTIFY_BASE62_ID_RE.test(id)) {
+      return null
+    }
+    return { type, id, uri: `spotify:${type}:${id}` }
   }
 
   return null
+}
+
+const QUEUEABLE_URI_TYPES = new Set(['track', 'episode', 'chapter'])
+const PLAYABLE_CONTEXT_URI_TYPES = new Set(['album', 'playlist', 'artist', 'show', 'audiobook'])
+
+/**
+ * Return `true` if `uriOrItem` is a valid Spotify URI accepted by `client.play()`
+ * (`track`, `episode`, `chapter`, `album`, `playlist`, `artist`, `show`, `audiobook`,
+ * `genre`, `liked_songs`, `your_episodes`, or `station`).
+ *
+ * Strictly checks Spotify URIs (or `{ uri }` objects); call `toSpotifyUri(url)` first
+ * when validating `open.spotify.com` links.
+ */
+export const canPlaySpotifyUri = (
+  uriOrItem: string | { uri: string | null } | null | undefined
+): boolean => {
+  const parsed = parseSpotifyUri(uriOrItem)
+  if (!parsed) {
+    return false
+  }
+  if (QUEUEABLE_URI_TYPES.has(parsed.type) || PLAYABLE_CONTEXT_URI_TYPES.has(parsed.type)) {
+    return typeof parsed.id === 'string' && SPOTIFY_BASE62_ID_RE.test(parsed.id)
+  }
+  if (parsed.type === 'genre') {
+    return typeof parsed.id === 'string' && SPOTIFY_GENRE_ID_RE.test(parsed.id)
+  }
+  if (parsed.type === 'liked_songs' || parsed.type === 'your_episodes') {
+    return true
+  }
+  if (parsed.type === 'station') {
+    return typeof parsed.id === 'string' && PLAYABLE_STATION_ID_RE.test(parsed.id)
+  }
+  return false
+}
+
+/**
+ * Return `true` if `uriOrItem` is a valid Spotify URI accepted by `client.queue.add()`
+ * (`track`, `episode`, or `chapter` only).
+ *
+ * Strictly checks Spotify URIs (or `{ uri }` objects); call `toSpotifyUri(url)` first
+ * when validating `open.spotify.com` links.
+ */
+export const canQueueSpotifyUri = (
+  uriOrItem: string | { uri: string | null } | null | undefined
+): boolean => {
+  const parsed = parseSpotifyUri(uriOrItem)
+  return Boolean(
+    parsed &&
+    QUEUEABLE_URI_TYPES.has(parsed.type) &&
+    typeof parsed.id === 'string' &&
+    SPOTIFY_BASE62_ID_RE.test(parsed.id)
+  )
+}
+
+/**
+ * Return `true` if `uriOrItem` is a valid Spotify URI accepted by `client.lookup()` /
+ * `lookupSpotilocal()` (`spotify:track:<base62>` only).
+ *
+ * Strictly checks Spotify URIs (or `{ uri }` objects); call `toSpotifyUri(url)` first
+ * when validating `open.spotify.com` links.
+ */
+export const canLookupSpotifyUri = (
+  uriOrItem: string | { uri: string | null } | null | undefined
+): boolean => {
+  const parsed = parseSpotifyUri(uriOrItem)
+  return Boolean(
+    parsed &&
+    parsed.type === 'track' &&
+    typeof parsed.id === 'string' &&
+    SPOTIFY_BASE62_ID_RE.test(parsed.id)
+  )
 }
 
 const SHAREABLE_WEB_PATHS = new Map<string, string>([
@@ -1184,7 +1436,7 @@ const WEB_URL_RESOURCE_TYPES = new Set([
 ])
 const SPOTIFY_BASE62_ID_RE = /^[A-Za-z0-9]+$/
 const SPOTIFY_GENRE_ID_RE = /^[A-Za-z0-9_-]+$/
-const INTL_LOCALE_SEGMENT_RE = /^intl-[a-z]{2}(?:-[a-z]{2,4})?$/i
+const INTL_LOCALE_SEGMENT_RE = /^intl-[a-z]{2,3}(?:-[a-z0-9]{2,4}){0,2}$/i
 const SAFE_USER_SEGMENT_RE = /^[A-Za-z0-9_.+~%-]+$/
 
 /**
@@ -1203,26 +1455,28 @@ export const toSpotifyUri = (
   if (!trimmed) {
     return null
   }
-  if (trimmed.startsWith('spotify:')) {
+  if (trimmed.toLowerCase().startsWith('spotify:')) {
     const parsed = parseSpotifyUri(trimmed)
     return parsed ? parsed.uri : null
   }
   // Reject raw dot path segments (`/.`, `/..`, `/%2e`, etc.) and backslashes before `new URL()`
-  // normalizes them away (e.g. `/user/../playlist/abc` -> `/playlist/abc`).
+  // normalizes them away (e.g. `/user/../playlist/abc` or `https://open.spotify.com\..\track/abc`).
   const schemeSep = trimmed.indexOf('://')
   if (schemeSep === -1) {
     return null
   }
-  const afterAuthorityStart = trimmed.indexOf('/', schemeSep + 3)
+  const afterScheme = trimmed.slice(schemeSep + 3)
+  const rawQueryOrHashInAuthority = afterScheme.search(/[?#]/)
+  const rawAuthorityAndPath =
+    rawQueryOrHashInAuthority === -1 ? afterScheme : afterScheme.slice(0, rawQueryOrHashInAuthority)
+  if (rawAuthorityAndPath.includes('\\')) {
+    return null
+  }
+  const afterAuthorityStart = rawAuthorityAndPath.indexOf('/')
   if (afterAuthorityStart === -1) {
     return null
   }
-  const rawTail = trimmed.slice(afterAuthorityStart)
-  const rawQueryOrHash = rawTail.search(/[?#]/)
-  const rawPath = rawQueryOrHash === -1 ? rawTail : rawTail.slice(0, rawQueryOrHash)
-  if (rawPath.includes('\\')) {
-    return null
-  }
+  const rawPath = rawAuthorityAndPath.slice(afterAuthorityStart)
   for (const rawSeg of rawPath.split('/')) {
     if (rawSeg.length > 0 && isDotPathSegment(rawSeg)) {
       return null
@@ -1321,6 +1575,13 @@ export const getCollectionUrl = (
 
 // --- Extended metadata lookup helpers ---
 
+export type SpotilocalMetaSource = SpotilocalState | SpotilocalLookupResponse
+
+const getDefaultMetaItem = (
+  source: SpotilocalMetaSource
+): SpotilocalCurrent | SpotilocalPlayableItem | null =>
+  'current' in source ? source.current : source.item
+
 const extractUri = (
   uriOrObj: string | { uri: string | null } | null | undefined
 ): string | null => {
@@ -1330,23 +1591,25 @@ const extractUri = (
 }
 
 export const getTrackMeta = (
-  state: SpotilocalState | null | undefined,
+  stateOrLookup: SpotilocalMetaSource | null | undefined,
   itemOrUri?: string | { uri: string | null } | null
 ): SpotilocalTrackMeta | null => {
-  if (!state?.meta?.tracks) return null
-  const uri = itemOrUri === undefined ? extractUri(state.current) : extractUri(itemOrUri)
-  if (!uri || !isSafeKey(uri) || !Object.hasOwn(state.meta.tracks, uri)) {
+  if (!stateOrLookup?.meta?.tracks) return null
+  const uri =
+    itemOrUri === undefined ? extractUri(getDefaultMetaItem(stateOrLookup)) : extractUri(itemOrUri)
+  if (!uri || !isSafeKey(uri) || !Object.hasOwn(stateOrLookup.meta.tracks, uri)) {
     return null
   }
-  return state.meta.tracks[uri] ?? null
+  return stateOrLookup.meta.tracks[uri] ?? null
 }
 
 export const getAlbumMeta = (
-  state: SpotilocalState | null | undefined,
+  stateOrLookup: SpotilocalMetaSource | null | undefined,
   albumOrTrackOrUri?: string | SpotilocalAlbum | SpotilocalCurrent | SpotilocalPlayableItem | null
 ): SpotilocalAlbumMeta | null => {
-  if (!state?.meta?.albums) return null
-  const source = albumOrTrackOrUri === undefined ? state.current : albumOrTrackOrUri
+  if (!stateOrLookup?.meta?.albums) return null
+  const source =
+    albumOrTrackOrUri === undefined ? getDefaultMetaItem(stateOrLookup) : albumOrTrackOrUri
   if (!source) return null
   let uri: string | null = null
   if (typeof source === 'string') {
@@ -1358,18 +1621,19 @@ export const getAlbumMeta = (
   } else {
     uri = source.uri
   }
-  if (!uri || !isSafeKey(uri) || !Object.hasOwn(state.meta.albums, uri)) {
+  if (!uri || !isSafeKey(uri) || !Object.hasOwn(stateOrLookup.meta.albums, uri)) {
     return null
   }
-  return state.meta.albums[uri] ?? null
+  return stateOrLookup.meta.albums[uri] ?? null
 }
 
 export const getArtistMeta = (
-  state: SpotilocalState | null | undefined,
+  stateOrLookup: SpotilocalMetaSource | null | undefined,
   artistOrTrackOrUri?: string | SpotilocalArtist | SpotilocalCurrent | SpotilocalPlayableItem | null
 ): SpotilocalArtistMeta | null => {
-  if (!state?.meta?.artists) return null
-  const source = artistOrTrackOrUri === undefined ? state.current : artistOrTrackOrUri
+  if (!stateOrLookup?.meta?.artists) return null
+  const source =
+    artistOrTrackOrUri === undefined ? getDefaultMetaItem(stateOrLookup) : artistOrTrackOrUri
   if (!source) return null
   let uri: string | null = null
   if (typeof source === 'string') {
@@ -1382,10 +1646,58 @@ export const getArtistMeta = (
   } else {
     uri = source.uri
   }
-  if (!uri || !isSafeKey(uri) || !Object.hasOwn(state.meta.artists, uri)) {
+  if (!uri || !isSafeKey(uri) || !Object.hasOwn(stateOrLookup.meta.artists, uri)) {
     return null
   }
-  return state.meta.artists[uri] ?? null
+  return stateOrLookup.meta.artists[uri] ?? null
+}
+
+/**
+ * Resolve all available non-null `SpotilocalArtistMeta` entries for a track item
+ * (defaulting to `state.current` or `lookup.item`, or an explicitly passed track/queue/history item).
+ * Deduplicates artist URIs while preserving track artist order; returns `[]` when unavailable or non-track.
+ */
+export const getArtistsMeta = (
+  stateOrLookup: SpotilocalMetaSource | null | undefined,
+  item?: SpotilocalCurrent | SpotilocalPlayableItem | null
+): SpotilocalArtistMeta[] => {
+  if (!isRecord(stateOrLookup)) return []
+  const metaRecord = stateOrLookup.meta
+  if (!isRecord(metaRecord)) return []
+  const artistsMap = metaRecord.artists
+  if (!isRecord(artistsMap)) return []
+  const source = item === undefined ? getDefaultMetaItem(stateOrLookup) : item
+  if (!isRecord(source) || ('type' in source && source.type !== 'track')) {
+    return []
+  }
+  const artists = source.artists
+  if (!Array.isArray(artists) || artists.length === 0) {
+    return []
+  }
+  const result: SpotilocalArtistMeta[] = []
+  let firstUri: string | null = null
+  let seen: Set<string> | null = null
+  for (const artist of artists) {
+    if (!isRecord(artist)) continue
+    const uri = artist.uri
+    if (typeof uri !== 'string' || !isSafeKey(uri) || !Object.hasOwn(artistsMap, uri)) continue
+    if (firstUri === null) {
+      firstUri = uri
+    } else if (uri === firstUri) {
+      continue
+    } else {
+      if (!seen) {
+        seen = new Set([firstUri])
+      }
+      if (seen.has(uri)) continue
+      seen.add(uri)
+    }
+    const meta = artistsMap[uri]
+    if (isRecord(meta)) {
+      result.push(meta)
+    }
+  }
+  return result
 }
 
 export const getContextMeta = (
@@ -1411,30 +1723,42 @@ export const getContextMeta = (
 }
 
 export const getCanvasMeta = (
-  state: SpotilocalState | null | undefined,
+  stateOrLookup: SpotilocalMetaSource | null | undefined,
   itemOrUri?: string | SpotilocalCurrent | SpotilocalPlayableItem | null
 ): SpotilocalCanvasMeta | null => {
-  const trackMeta = getTrackMeta(state, itemOrUri)
+  const trackMeta = getTrackMeta(stateOrLookup, itemOrUri)
   return trackMeta?.canvas ?? null
 }
 
 /**
- * Resolve the Canvas `.mp4` URL for an item (defaulting to `state.current`), preferring
- * opt-in `state.meta.tracks[uri].canvas.url` and falling back to passive `item.canvas`.
+ * Resolve the Canvas `.mp4` URL for an item (defaulting to `state.current` or `lookup.item`),
+ * preferring opt-in `meta.tracks[uri].canvas.url` and falling back to passive `item.canvas`.
  */
 export const getCanvasUrl = (
-  state: SpotilocalState | null | undefined,
+  stateOrLookup: SpotilocalMetaSource | null | undefined,
   itemOrUri?: string | SpotilocalCurrent | SpotilocalPlayableItem | null
 ): string | null => {
-  const fromMeta = getCanvasMeta(state, itemOrUri)?.url
+  const fromMeta = getCanvasMeta(stateOrLookup, itemOrUri)?.url
   if (fromMeta) {
     return fromMeta
   }
-  const item = itemOrUri === undefined ? state?.current : itemOrUri
+  const item =
+    itemOrUri === undefined ? (stateOrLookup ? getDefaultMetaItem(stateOrLookup) : null) : itemOrUri
   if (item && typeof item === 'object' && 'type' in item && item.type === 'track') {
     return item.canvas ?? null
   }
-  if (typeof item === 'string' && state) {
+  if (typeof item === 'string' && stateOrLookup) {
+    if ('item' in stateOrLookup) {
+      if (
+        stateOrLookup.item?.type === 'track' &&
+        stateOrLookup.item.uri === item &&
+        stateOrLookup.item.canvas
+      ) {
+        return stateOrLookup.item.canvas
+      }
+      return null
+    }
+    const state = stateOrLookup
     if (state.current?.type === 'track' && state.current.uri === item && state.current.canvas) {
       return state.current.canvas
     }

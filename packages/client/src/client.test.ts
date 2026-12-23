@@ -6,6 +6,9 @@ import {
   applySpotilocalMessage,
   applySpotilocalMetaPatch,
   applySpotilocalPatch,
+  canLookupSpotifyUri,
+  canPlaySpotifyUri,
+  canQueueSpotifyUri,
   createBeatTracker,
   createSpotilocalClient,
   downsampleWaveform,
@@ -14,6 +17,7 @@ import {
   fetchSpotilocalState,
   getAlbumMeta,
   getArtistMeta,
+  getArtistsMeta,
   getArtworkUrl,
   getBeatStateAt,
   getCanvasMeta,
@@ -22,22 +26,35 @@ import {
   getContextMeta,
   getDisplaySubtitle,
   getLyricLineAt,
+  getPlaybackCapabilities,
   getPlaybackFrame,
   getPositionMs,
   getProgress,
   getSpotifyUrl,
   getTrackMeta,
   getWaveformWindow,
+  lookupSpotilocal,
   parseSpotilocalMessage,
   parseSpotifyUri,
   sampleVocalsAt,
   sampleWaveformAt,
   sendSpotilocalCommand,
   toSpotifyUri,
+  type SpotilocalArtistMeta,
   type SpotilocalCurrent,
   type SpotilocalCurrentPlayable,
+  type SpotilocalDevice,
+  type SpotilocalLookupResponse,
+  type SpotilocalMeta,
+  type SpotilocalPlayableItem,
+  type SpotilocalPlaybackCapabilities,
+  type SpotilocalPlaybackRestrictions,
+  type SpotilocalQueueAddOptions,
+  type SpotilocalQueueAddResult,
+  type SpotilocalQueueItem,
   type SpotilocalQueuedItem,
   type SpotilocalState,
+  type SpotilocalTrack,
   type SpotilocalWaveformPoolMode,
   type SpotilocalWebSocketConstructor,
   type SpotilocalWebSocketLike
@@ -3410,8 +3427,8 @@ describe('v3 client features, metadata decoding, and helpers', () => {
       onError: (err) => wsErrors.push(err)
     })
 
-    await client.play('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT', {
-      contextUri: 'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M',
+    await client.play(toSpotifyUri('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT')!, {
+      contextUri: toSpotifyUri('https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M')!,
       positionMs: 12000
     })
     await client.resume()
@@ -3739,5 +3756,905 @@ describe('v3 client features, metadata decoding, and helpers', () => {
       },
       { command: 'queue_move', uid: 'q2', afterUid: 'q1', position: 'end' }
     ])
+  })
+
+  it('provides strict URI-only canPlaySpotifyUri/canQueueSpotifyUri, lookupSpotilocal/client.lookup with metadata decoding, widened get*Meta on lookup responses, and overloaded queue.add / sendCommand return types', async () => {
+    // 1. Tightened URI parsing & strict URI-only helpers (no silent URL coercion)
+    expect(parseSpotifyUri('  SPOTIFY:TRACK:4cOdK2wGLETKBW3PvgPWqT  ')).toEqual({
+      type: 'track',
+      id: '4cOdK2wGLETKBW3PvgPWqT',
+      uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT'
+    })
+    expect(parseSpotifyUri('spotify:track:not-base62!')).toBeNull()
+    expect(parseSpotifyUri('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT')).toBeNull()
+
+    expect(canPlaySpotifyUri('spotify:track:4cOdK2wGLETKBW3PvgPWqT')).toBe(true)
+    expect(canPlaySpotifyUri('spotify:album:2noRn2Aes5aoNVsU6iWThc')).toBe(true)
+    expect(canPlaySpotifyUri('spotify:user:spotify:playlist:37i9dQZF1DXcBWIGoYBM5M')).toBe(true)
+    expect(canPlaySpotifyUri('spotify:user:spotify:collection')).toBe(true)
+    expect(canPlaySpotifyUri('spotify:user:spotify')).toBe(false)
+    expect(canPlaySpotifyUri('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT')).toBe(false)
+
+    expect(canQueueSpotifyUri('spotify:track:4cOdK2wGLETKBW3PvgPWqT')).toBe(true)
+    expect(canQueueSpotifyUri('spotify:episode:512ojhOuo1ktJprKbVcKyQ')).toBe(true)
+    expect(canQueueSpotifyUri('spotify:chapter:4cOdK2wGLETKBW3PvgPWqT')).toBe(true)
+    expect(canQueueSpotifyUri({ uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT' })).toBe(true)
+    expect(canQueueSpotifyUri('spotify:album:2noRn2Aes5aoNVsU6iWThc')).toBe(false)
+    expect(canQueueSpotifyUri('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT')).toBe(false)
+
+    // 2. lookupSpotilocal & client.lookup serialize params, auto-decode Base64 waveforms, and work with widened get*Meta/getCanvasUrl
+    const peakBytes = new Uint8Array([10, 128, 255])
+    const b64Peaks = Buffer.from(peakBytes).toString('base64')
+    const wireLookupPayload = {
+      item: {
+        type: 'track',
+        uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+        name: 'Never Gonna Give You Up',
+        durationMs: 213_573,
+        isLocal: false,
+        isExplicit: false,
+        canvas: 'https://canvaz.scdn.co/passive.mp4',
+        images: null,
+        album: {
+          uri: 'spotify:album:2noRn2Aes5aoNVsU6iWThc',
+          name: 'Whenever You Need Somebody',
+          images: null
+        },
+        artists: [{ uri: 'spotify:artist:0gxyHStUsqpMadRV0Di1Qt', name: 'Rick Astley' }],
+        isPlayable: true
+      },
+      meta: {
+        tracks: {
+          'spotify:track:4cOdK2wGLETKBW3PvgPWqT': {
+            catalog: {
+              isrc: 'GBARL9300135',
+              label: 'RCA',
+              releaseDate: '1987-11-16',
+              releaseDatePrecision: 'day',
+              popularity: 84,
+              discNumber: 1,
+              trackNumber: 1,
+              durationMs: 213_573,
+              languages: ['en'],
+              canonicalUri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+              originalTitle: 'Never Gonna Give You Up',
+              versionTitle: '2022 Remaster'
+            },
+            waveform: {
+              sampleRate: 44100,
+              sampleWindowSizeMs: 20,
+              sampleCount: 3,
+              durationMs: 60,
+              peaks: b64Peaks,
+              lows: b64Peaks,
+              mids: b64Peaks,
+              highs: b64Peaks
+            }
+          }
+        },
+        albums: {
+          'spotify:album:2noRn2Aes5aoNVsU6iWThc': {
+            releaseType: 'ALBUM',
+            releaseDate: '1987-11-16',
+            releaseDatePrecision: 'day',
+            label: 'RCA',
+            upc: '0078635682229',
+            copyrights: [],
+            trackCount: 10,
+            discCount: 2,
+            totalDurationMs: 2_000_000,
+            originalTitle: 'Whenever You Need Somebody',
+            versionTitle: 'Deluxe Edition'
+          }
+        },
+        artists: {
+          'spotify:artist:0gxyHStUsqpMadRV0Di1Qt': {
+            name: 'Rick Astley',
+            description: null,
+            images: null,
+            banner: null,
+            colors: null,
+            followers: 5_000_000,
+            monthlyListeners: 10_000_000,
+            isVerified: true,
+            aiPersona: null
+          }
+        },
+        contexts: {}
+      }
+    }
+
+    const calls: Array<{ url: string; init?: RequestInit }> = []
+    const mockFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init })
+      if (url.includes('/api/lookup')) {
+        if (url.includes('missing')) {
+          return {
+            ok: false,
+            status: 404,
+            headers: new Headers(),
+            json: async () => ({
+              ok: false,
+              error: { code: 'not_found', message: 'Track was not found on Spotify' }
+            })
+          } as unknown as Response
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => wireLookupPayload
+        } as unknown as Response
+      }
+      const parsedBody = init?.body ? JSON.parse(String(init.body)) : {}
+      if (parsedBody.command === 'queue_add') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({ ok: true, uid: parsedBody.waitForUid === false ? null : 'q-uid-42' })
+        } as unknown as Response
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({ ok: true })
+      } as unknown as Response
+    }) as unknown as typeof globalThis.fetch
+
+    const lookedUp: SpotilocalLookupResponse = await lookupSpotilocal(
+      'spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+      { meta: ['catalog', 'album', 'artist', 'waveform'], waveformBins: 128, fetch: mockFetch }
+    )
+    expect(calls[0].url).toBe(
+      'http://127.0.0.1:24872/api/lookup?uri=spotify%3Atrack%3A4cOdK2wGLETKBW3PvgPWqT&meta=catalog%2Calbum%2Cartist%2Cwaveform&waveformBins=128'
+    )
+    expect(getTrackMeta(lookedUp)?.catalog?.versionTitle).toBe('2022 Remaster')
+    expect(getTrackMeta(lookedUp)?.waveform?.peaks).toBeInstanceOf(Uint8Array)
+    expect(Array.from(getTrackMeta(lookedUp)!.waveform!.peaks)).toEqual([10, 128, 255])
+    expect(getAlbumMeta(lookedUp)?.discCount).toBe(2)
+    expect(getArtistMeta(lookedUp)?.name).toBe('Rick Astley')
+    expect(getCanvasMeta(lookedUp)).toBeNull()
+    expect(getCanvasUrl(lookedUp)).toBe('https://canvaz.scdn.co/passive.mp4')
+
+    await expect(
+      lookupSpotilocal('spotify:track:missing000000000000000', { fetch: mockFetch })
+    ).rejects.toMatchObject({
+      code: 'http_error',
+      status: 404,
+      apiCode: 'not_found'
+    })
+
+    // 3. Overloaded queue.add & sendCommand / sendSpotilocalCommand return { uid } vs void
+    const client = createSpotilocalClient({ fetch: mockFetch })
+    const resObj = await client.lookup(lookedUp.item, { meta: true })
+    expect(resObj.item.uri).toBe('spotify:track:4cOdK2wGLETKBW3PvgPWqT')
+
+    const addResult: SpotilocalQueueAddResult = await client.queue.add(lookedUp.item)
+    expect(addResult).toEqual({ uid: 'q-uid-42' })
+
+    const fireForgetResult: void = await client.queue.add(lookedUp.item, { waitForUid: false })
+    expect(fireForgetResult).toBeUndefined()
+
+    const cmdAddResult: SpotilocalQueueAddResult = await sendSpotilocalCommand(
+      { command: 'queue_add', uri: lookedUp.item.uri },
+      { fetch: mockFetch }
+    )
+    expect(cmdAddResult).toEqual({ uid: 'q-uid-42' })
+
+    const cmdFireForget: void = await sendSpotilocalCommand(
+      { command: 'queue_add', uri: lookedUp.item.uri, waitForUid: false },
+      { fetch: mockFetch }
+    )
+    expect(cmdFireForget).toBeUndefined()
+
+    const pauseResult: void = await client.sendCommand({ command: 'pause' })
+    expect(pauseResult).toBeUndefined()
+
+    // 4. BCP-47 numeric/script region codes convert via toSpotifyUri; backslash/dot-segment bypasses rejected
+    expect(
+      toSpotifyUri('https://open.spotify.com/intl-es-419/track/4cOdK2wGLETKBW3PvgPWqT?si=abc')
+    ).toBe('spotify:track:4cOdK2wGLETKBW3PvgPWqT')
+    expect(
+      toSpotifyUri('https://open.spotify.com/intl-zh-Hans-CN/track/4cOdK2wGLETKBW3PvgPWqT')
+    ).toBe('spotify:track:4cOdK2wGLETKBW3PvgPWqT')
+    expect(toSpotifyUri('https://open.spotify.com/intl-fil/track/4cOdK2wGLETKBW3PvgPWqT')).toBe(
+      'spotify:track:4cOdK2wGLETKBW3PvgPWqT'
+    )
+    expect(toSpotifyUri('https://open.spotify.com\\..\\track/4cOdK2wGLETKBW3PvgPWqT')).toBeNull()
+    expect(toSpotifyUri('https://open.spotify.com\\track/4cOdK2wGLETKBW3PvgPWqT')).toBeNull()
+
+    // 5. Dynamic boolean waitForUid & optional options wrapper narrow cleanly to SpotilocalQueueAddResult | void
+    const dynamicWait = false as boolean
+    const dynamicQueueAdd = await client.queue.add(lookedUp.item, { waitForUid: dynamicWait })
+    const forwardQueueAdd = (opts?: SpotilocalQueueAddOptions) =>
+      client.queue.add(lookedUp.item, opts)
+    const forwardedResult = await forwardQueueAdd(undefined)
+    expect(forwardedResult).toEqual({ uid: 'q-uid-42' })
+    const dynamicSendCmd = await client.sendCommand({
+      command: 'queue_add',
+      uri: lookedUp.item.uri,
+      waitForUid: dynamicWait
+    })
+    const dynamicStandalone = await sendSpotilocalCommand(
+      { command: 'queue_add', uri: lookedUp.item.uri, waitForUid: dynamicWait },
+      { fetch: mockFetch }
+    )
+    expect(dynamicQueueAdd).toBeUndefined()
+    expect(dynamicSendCmd).toBeUndefined()
+    expect(dynamicStandalone).toBeUndefined()
+    // Compile-time check: accessing .uid directly on dynamic boolean result must be rejected by TS
+    type IsExactUnion<T, Expected> = [T] extends [Expected]
+      ? [Expected] extends [T]
+        ? true
+        : false
+      : false
+    const assertQueueAddUnion: IsExactUnion<
+      typeof dynamicQueueAdd,
+      SpotilocalQueueAddResult | void
+    > = true
+    const assertForwardedUnion: IsExactUnion<
+      typeof forwardedResult,
+      SpotilocalQueueAddResult | void
+    > = true
+    const assertSendCmdUnion: IsExactUnion<typeof dynamicSendCmd, SpotilocalQueueAddResult | void> =
+      true
+    const assertStandaloneUnion: IsExactUnion<
+      typeof dynamicStandalone,
+      SpotilocalQueueAddResult | void
+    > = true
+    expect(
+      assertQueueAddUnion && assertForwardedUnion && assertSendCmdUnion && assertStandaloneUnion
+    ).toBe(true)
+  })
+})
+
+describe('getArtistsMeta, canLookupSpotifyUri, and getPlaybackCapabilities', () => {
+  const makeArtistMeta = (
+    name: string,
+    overrides: Partial<SpotilocalArtistMeta> = {}
+  ): SpotilocalArtistMeta => ({
+    name,
+    description: null,
+    images: null,
+    banner: null,
+    colors: null,
+    followers: 10_000,
+    monthlyListeners: 50_000,
+    isVerified: true,
+    aiPersona: null,
+    ...overrides
+  })
+
+  it('resolves all non-null artist metadata entries in order, deduplicates URIs, supports queue/lookup items, and guards unsafe keys', () => {
+    const artistA = makeArtistMeta('Primary Artist', { aiPersona: null })
+    const artistB = makeArtistMeta('Featured AI Artist', { aiPersona: 'confirmed' })
+    const artistC = makeArtistMeta('Queue Artist', { aiPersona: 'likely' })
+    const artistProto = makeArtistMeta('Prototype Polluted')
+
+    const protoArtists = Object.create({ 'spotify:artist:inherited': artistProto }) as Record<
+      string,
+      SpotilocalArtistMeta | null
+    >
+    protoArtists['spotify:artist:a'] = artistA
+    protoArtists['spotify:artist:b'] = artistB
+    protoArtists['spotify:artist:c'] = artistC
+    protoArtists['spotify:artist:nullMeta'] = null
+
+    const currentTrack: SpotilocalCurrentPlayable = {
+      type: 'track',
+      uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+      name: 'Collab Track',
+      durationMs: 200_000,
+      uid: 'uid-cur',
+      source: 'context',
+      playbackId: 'pb-cur',
+      isLocal: false,
+      isExplicit: false,
+      canvas: null,
+      images: null,
+      album: { uri: 'spotify:album:alb1', name: 'Alb', images: null },
+      artists: [
+        { uri: 'spotify:artist:a', name: 'Primary Artist' },
+        { uri: 'spotify:artist:nullMeta', name: 'Null Meta Artist' },
+        { uri: null, name: 'No URI Artist' },
+        { uri: 'spotify:artist:missing', name: 'Pending Artist' },
+        { uri: 'spotify:artist:b', name: 'Featured AI Artist' },
+        { uri: 'spotify:artist:a', name: 'Primary Artist Duplicate' },
+        { uri: 'spotify:artist:b', name: 'Featured AI Duplicate' },
+        { uri: '__proto__', name: 'Proto' },
+        { uri: 'constructor', name: 'Constructor' },
+        { uri: 'prototype', name: 'Prototype' },
+        { uri: 'toString', name: 'Inherited toString' },
+        { uri: 'spotify:artist:inherited', name: 'Inherited Proto Key' },
+        { uri: '', name: 'Empty URI' }
+      ]
+    }
+
+    const queueTrack: SpotilocalQueueItem = {
+      type: 'track',
+      uri: 'spotify:track:queuedTrack123456789012',
+      name: 'Queued Track',
+      durationMs: 180_000,
+      uid: 'uid-q1',
+      source: 'queue',
+      isLocal: false,
+      isExplicit: false,
+      canvas: null,
+      images: null,
+      album: { uri: 'spotify:album:alb2', name: 'Alb 2', images: null },
+      artists: [
+        { uri: 'spotify:artist:c', name: 'Queue Artist' },
+        { uri: 'spotify:artist:a', name: 'Primary Artist' }
+      ],
+      transitionIn: null
+    }
+
+    const state = makeTrackState({
+      current: currentTrack,
+      queue: [queueTrack],
+      meta: {
+        tracks: {},
+        albums: {},
+        artists: protoArtists,
+        contexts: {}
+      }
+    })
+
+    // 1. Default to state.current: preserves order, deduplicates, skips null/missing/unsafe/inherited
+    expect(getArtistsMeta(state)).toEqual([artistA, artistB])
+    expect(getArtistsMeta(state).some((a) => a.aiPersona != null)).toBe(true)
+    // Singular getArtistMeta still works unchanged
+    expect(getArtistMeta(state)).toBe(artistA)
+    expect(getArtistMeta(state, 'spotify:artist:b')).toBe(artistB)
+    expect(getArtistMeta(state, queueTrack)).toBe(artistC)
+
+    // 2. Explicit queue item & lookup response support
+    expect(getArtistsMeta(state, queueTrack)).toEqual([artistC, artistA])
+
+    const lookupRes: SpotilocalLookupResponse = {
+      item: {
+        type: 'track',
+        uri: currentTrack.uri,
+        name: currentTrack.name,
+        durationMs: currentTrack.durationMs,
+        isLocal: false,
+        isExplicit: false,
+        canvas: null,
+        images: null,
+        album: currentTrack.album,
+        artists: [
+          { uri: 'spotify:artist:a', name: 'Primary Artist' },
+          { uri: 'spotify:artist:b', name: 'Featured AI Artist' }
+        ],
+        isPlayable: true
+      },
+      meta: {
+        tracks: {},
+        albums: {},
+        artists: {
+          'spotify:artist:a': artistA,
+          'spotify:artist:b': artistB
+        },
+        contexts: {}
+      }
+    }
+    expect(getArtistsMeta(lookupRes)).toEqual([artistA, artistB])
+    expect(getArtistsMeta(lookupRes).some((a) => a.aiPersona != null)).toBe(true)
+
+    // 3. Single-artist fast path and duplicate-first-artist ordering ([A, A], [A, A, B])
+    const makeItemWithArtists = (artists: SpotilocalTrack['artists']): SpotilocalTrack => ({
+      type: 'track',
+      uri: 'spotify:track:single1234567890123456',
+      name: 'Track',
+      durationMs: 100_000,
+      isLocal: false,
+      isExplicit: false,
+      canvas: null,
+      images: null,
+      album: { uri: null, name: 'Alb', images: null },
+      artists
+    })
+    expect(
+      getArtistsMeta(state, makeItemWithArtists([{ uri: 'spotify:artist:a', name: 'A' }]))
+    ).toEqual([artistA])
+    expect(
+      getArtistsMeta(
+        state,
+        makeItemWithArtists([
+          { uri: 'spotify:artist:a', name: 'A1' },
+          { uri: 'spotify:artist:a', name: 'A2' }
+        ])
+      )
+    ).toEqual([artistA])
+    expect(
+      getArtistsMeta(
+        state,
+        makeItemWithArtists([
+          { uri: 'spotify:artist:a', name: 'A1' },
+          { uri: 'spotify:artist:a', name: 'A2' },
+          { uri: 'spotify:artist:c', name: 'C' }
+        ])
+      )
+    ).toEqual([artistA, artistC])
+
+    // 4. Explicit null item does NOT fall back to state.current; non-tracks & unavailable return fresh []
+    expect(getArtistsMeta(state, null)).toEqual([])
+    expect(getArtistsMeta(null)).toEqual([])
+    expect(getArtistsMeta(undefined)).toEqual([])
+    expect(getArtistsMeta(makeTrackState())).toEqual([]) // no state.meta
+    expect(getArtistsMeta(makeTrackState({ current: null, meta: state.meta }))).toEqual([])
+    expect(getArtistsMeta(state, makeItemWithArtists([]))).toEqual([])
+    expect(
+      getArtistsMeta(state, {
+        type: 'episode',
+        uri: 'spotify:episode:512ojhOuo1ktJprKbVcKyQ',
+        name: 'Ep',
+        durationMs: 60_000,
+        isExplicit: false,
+        images: null,
+        show: { uri: 'spotify:show:1', name: 'Show', publisher: null, images: null }
+      })
+    ).toEqual([])
+    expect(
+      getArtistsMeta(state, {
+        type: 'chapter',
+        uri: 'spotify:chapter:4cOdK2wGLETKBW3PvgPWqT',
+        name: 'Ch',
+        durationMs: 60_000,
+        isExplicit: false,
+        images: null,
+        audiobook: { uri: 'spotify:audiobook:1', name: 'Book', authors: [], images: null }
+      })
+    ).toEqual([])
+    expect(
+      getArtistsMeta(state, {
+        type: 'ad',
+        uri: 'spotify:ad:1',
+        name: 'Ad',
+        images: null,
+        playbackId: null,
+        uid: null
+      })
+    ).toEqual([])
+    expect(
+      getArtistsMeta(state, {
+        type: 'unknown',
+        uri: 'spotify:unknown:1',
+        name: null,
+        subtitle: null,
+        durationMs: null,
+        images: null
+      })
+    ).toEqual([])
+
+    // Mutating returned empty or populated array does not affect subsequent calls
+    const emptyA = getArtistsMeta(null)
+    emptyA.push(artistA)
+    expect(getArtistsMeta(null)).toEqual([])
+    const populatedA = getArtistsMeta(lookupRes)
+    populatedA.pop()
+    expect(getArtistsMeta(lookupRes)).toEqual([artistA, artistB])
+
+    // 5. Defensive single-read handling for getters (TOCTOU), sparse arrays, null-proto maps,
+    // non-record meta values, non-record stateOrLookup, and non-track items with stray `artists`
+    let uriReads = 0
+    const flakyUriArtist = {
+      name: 'Flaky URI',
+      get uri() {
+        uriReads += 1
+        return uriReads === 1 ? 'spotify:artist:a' : null
+      }
+    }
+    expect(
+      getArtistsMeta(state, {
+        ...makeItemWithArtists([]),
+        artists: [flakyUriArtist] as unknown as SpotilocalTrack['artists']
+      })
+    ).toEqual([artistA])
+    expect(uriReads).toBe(1)
+
+    let artistsPropReads = 0
+    const flakyArtistsTrack = {
+      type: 'track' as const,
+      uri: 'spotify:track:flaky1234567890123456',
+      name: 'Flaky Track',
+      durationMs: 100_000,
+      isLocal: false,
+      isExplicit: false,
+      canvas: null,
+      images: null,
+      album: { uri: null, name: 'Alb', images: null },
+      get artists() {
+        artistsPropReads += 1
+        return artistsPropReads === 1 ? [{ uri: 'spotify:artist:a', name: 'A' }] : null
+      }
+    }
+    expect(getArtistsMeta(state, flakyArtistsTrack as unknown as SpotilocalTrack)).toEqual([
+      artistA
+    ])
+    expect(artistsPropReads).toBe(1)
+
+    let mapReads = 0
+    const flakyMapState = makeTrackState({
+      current: currentTrack,
+      meta: {
+        tracks: {},
+        albums: {},
+        get artists() {
+          mapReads += 1
+          return mapReads === 1 ? { 'spotify:artist:a': artistA } : null
+        },
+        contexts: {}
+      } as unknown as SpotilocalMeta
+    })
+    expect(getArtistsMeta(flakyMapState)).toEqual([artistA])
+    expect(mapReads).toBe(1)
+
+    const nullProtoArtists = Object.create(null) as Record<string, SpotilocalArtistMeta | null>
+    nullProtoArtists['spotify:artist:a'] = artistA
+    ;(nullProtoArtists as Record<string, unknown>)['spotify:artist:badPrim'] = 'invalid'
+    ;(nullProtoArtists as Record<string, unknown>)['spotify:artist:badArr'] = []
+    const sparseArtists: SpotilocalTrack['artists'] = []
+    sparseArtists[2] = { uri: 'spotify:artist:badPrim', name: 'Bad Prim' }
+    sparseArtists[4] = { uri: 'spotify:artist:badArr', name: 'Bad Arr' }
+    sparseArtists[6] = { uri: 'spotify:artist:a', name: 'A' }
+    expect(
+      getArtistsMeta(
+        makeTrackState({
+          current: null,
+          meta: { tracks: {}, albums: {}, artists: nullProtoArtists, contexts: {} }
+        }),
+        makeItemWithArtists(sparseArtists)
+      )
+    ).toEqual([artistA])
+
+    // Non-track object with stray `artists` field and non-record `stateOrLookup` return []
+    expect(
+      getArtistsMeta(state, {
+        type: 'episode',
+        uri: 'spotify:episode:512ojhOuo1ktJprKbVcKyQ',
+        name: 'Ep',
+        durationMs: 60_000,
+        isExplicit: false,
+        images: null,
+        show: { uri: 'spotify:show:1', name: 'Show', publisher: null, images: null },
+        artists: [{ uri: 'spotify:artist:a', name: 'Stray' }]
+      } as unknown as SpotilocalPlayableItem)
+    ).toEqual([])
+    const fnSource = Object.assign(() => undefined, {
+      current: currentTrack,
+      meta: state.meta
+    })
+    expect(getArtistsMeta(fnSource as unknown as SpotilocalState)).toEqual([])
+  })
+
+  it('strictly validates lookupable track URIs via canLookupSpotifyUri without accepting links or non-tracks', () => {
+    // Valid track URIs and { uri } objects
+    expect(canLookupSpotifyUri('spotify:track:4cOdK2wGLETKBW3PvgPWqT')).toBe(true)
+    expect(canLookupSpotifyUri('  SPOTIFY:TRACK:4cOdK2wGLETKBW3PvgPWqT  ')).toBe(true)
+    expect(canLookupSpotifyUri({ uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT' })).toBe(true)
+    expect(canLookupSpotifyUri(makeTrackState().current)).toBe(true)
+
+    // Rejects open.spotify.com links (must normalize via toSpotifyUri first)
+    expect(canLookupSpotifyUri('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT')).toBe(false)
+    expect(
+      canLookupSpotifyUri('https://open.spotify.com/intl-en/track/4cOdK2wGLETKBW3PvgPWqT?si=abc')
+    ).toBe(false)
+    expect(canLookupSpotifyUri('https://open.spotify.com/embed/track/4cOdK2wGLETKBW3PvgPWqT')).toBe(
+      false
+    )
+    expect(
+      canLookupSpotifyUri(
+        toSpotifyUri('https://open.spotify.com/intl-en/track/4cOdK2wGLETKBW3PvgPWqT?si=abc')
+      )
+    ).toBe(true)
+
+    // Rejects non-track Spotify URIs (including episode/chapter accepted by canQueueSpotifyUri)
+    expect(canLookupSpotifyUri('spotify:episode:512ojhOuo1ktJprKbVcKyQ')).toBe(false)
+    expect(canLookupSpotifyUri('spotify:chapter:4cOdK2wGLETKBW3PvgPWqT')).toBe(false)
+    expect(canLookupSpotifyUri('spotify:album:2noRn2Aes5aoNVsU6iWThc')).toBe(false)
+    expect(canLookupSpotifyUri('spotify:playlist:37i9dQZF1DXcBWIGoYBM5M')).toBe(false)
+    expect(canLookupSpotifyUri('spotify:user:spotify:playlist:37i9dQZF1DXcBWIGoYBM5M')).toBe(false)
+    expect(canLookupSpotifyUri('spotify:artist:0gxyHStUsqpMadRV0Di1Qt')).toBe(false)
+    expect(canLookupSpotifyUri('spotify:show:4rOoJ6Egrf8K2IrywzwOMk')).toBe(false)
+    expect(canLookupSpotifyUri('spotify:audiobook:7iHfbu1YPACw6oZPAFJtqe')).toBe(false)
+    expect(canLookupSpotifyUri('spotify:genre:hip-hop')).toBe(false)
+    expect(canLookupSpotifyUri('spotify:station:track:4cOdK2wGLETKBW3PvgPWqT')).toBe(false)
+    expect(canLookupSpotifyUri('spotify:collection:tracks')).toBe(false)
+    expect(canLookupSpotifyUri('spotify:local:Artist:Album:Track:180')).toBe(false)
+    expect(canLookupSpotifyUri('spotify:ad:12345')).toBe(false)
+
+    // Rejects malformed / empty / non-base62 inputs
+    expect(canLookupSpotifyUri('spotify:track:')).toBe(false)
+    expect(canLookupSpotifyUri('spotify:track:not-base62')).toBe(false)
+    expect(canLookupSpotifyUri('spotify:track:bad_id')).toBe(false)
+    expect(canLookupSpotifyUri('spotify:track:bad!')).toBe(false)
+    expect(canLookupSpotifyUri({ uri: null })).toBe(false)
+    expect(
+      canLookupSpotifyUri({ uri: 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT' })
+    ).toBe(false)
+    expect(
+      canLookupSpotifyUri({
+        ...(makeTrackState().current as SpotilocalCurrentPlayable),
+        uri: 'spotify:local:Artist:Album:Title:180',
+        isLocal: true
+      } as SpotilocalCurrentPlayable)
+    ).toBe(false)
+    expect(canLookupSpotifyUri('spotify:track:4cOdK2wGLETKBW3PvgPWqT:extra')).toBe(false)
+    expect(canLookupSpotifyUri(123 as unknown as string)).toBe(false)
+    expect(canLookupSpotifyUri('' as string)).toBe(false)
+    expect(canLookupSpotifyUri(null)).toBe(false)
+    expect(canLookupSpotifyUri(undefined)).toBe(false)
+  })
+
+  it('derives frozen, bitmask-cached playback capabilities matching server commands.ts 1:1', () => {
+    const unrestrictedDevice: SpotilocalDevice = {
+      name: 'Studio Speakers',
+      type: 'speaker',
+      volume: 0.65,
+      supportsVolume: true,
+      isRestricted: false
+    }
+    const allAllowedRestrictions: SpotilocalPlaybackRestrictions = {
+      disallowSeeking: false,
+      disallowTogglingShuffle: false,
+      disallowSmartShuffle: false,
+      disallowTogglingRepeatContext: false,
+      disallowTogglingRepeatTrack: false,
+      disallowAddToQueue: false,
+      disallowSetQueue: false
+    }
+
+    const expectedAllFalse: SpotilocalPlaybackCapabilities = {
+      control: false,
+      seek: false,
+      volume: false,
+      shuffle: { toggle: false, smart: false },
+      repeat: { off: false, context: false, track: false },
+      queue: { append: false, insert: false, move: false, remove: false, clear: false }
+    }
+
+    // 1. Disabled / missing / restricted states share a single deeply frozen all-false constant
+    const capsNull = getPlaybackCapabilities(null)
+    const capsUndef = getPlaybackCapabilities(undefined)
+    const capsNoDevice = getPlaybackCapabilities(makeTrackState({ device: null }))
+    const capsRestricted = getPlaybackCapabilities(
+      makeTrackState({
+        device: { ...unrestrictedDevice, isRestricted: true, supportsVolume: true },
+        restrictions: allAllowedRestrictions
+      })
+    )
+    expect(capsNull).toEqual(expectedAllFalse)
+    expect(capsUndef).toBe(capsNull)
+    expect(capsNoDevice).toBe(capsNull)
+    expect(capsRestricted).toBe(capsNull)
+    expect(Object.isFrozen(capsNull)).toBe(true)
+    expect(Object.isFrozen(capsNull.shuffle)).toBe(true)
+    expect(Object.isFrozen(capsNull.repeat)).toBe(true)
+    expect(Object.isFrozen(capsNull.queue)).toBe(true)
+    expect(() => {
+      ;(capsNull as { control: boolean }).control = true
+    }).toThrow(TypeError)
+
+    // 2. Full unrestricted active device -> all true
+    const fullState = makeTrackState({
+      device: unrestrictedDevice,
+      restrictions: allAllowedRestrictions
+    })
+    const capsFull = getPlaybackCapabilities(fullState)
+    expect(capsFull).toEqual({
+      control: true,
+      seek: true,
+      volume: true,
+      shuffle: { toggle: true, smart: true },
+      repeat: { off: true, context: true, track: true },
+      queue: { append: true, insert: true, move: true, remove: true, clear: true }
+    })
+    expect(Object.isFrozen(capsFull)).toBe(true)
+    expect(Object.isFrozen(capsFull.shuffle)).toBe(true)
+    expect(Object.isFrozen(capsFull.repeat)).toBe(true)
+    expect(Object.isFrozen(capsFull.queue)).toBe(true)
+
+    // 3. Reference stability across different state snapshots (60fps onFrame & WS patches)
+    const patchedState = applySpotilocalPatch(fullState, { positionMs: 45_000 })
+    expect(patchedState).not.toBe(fullState)
+    expect(getPlaybackCapabilities(patchedState)).toBe(capsFull)
+    expect(
+      getPlaybackCapabilities({ device: unrestrictedDevice, restrictions: allAllowedRestrictions })
+    ).toBe(capsFull)
+
+    // 4. Shuffle coupling: disallowTogglingShuffle blocks BOTH toggle and smart even when disallowSmartShuffle is false
+    const noShuffle = getPlaybackCapabilities(
+      makeTrackState({
+        device: unrestrictedDevice,
+        restrictions: {
+          ...allAllowedRestrictions,
+          disallowTogglingShuffle: true,
+          disallowSmartShuffle: false
+        }
+      })
+    )
+    expect(noShuffle.shuffle).toEqual({ toggle: false, smart: false })
+
+    const noSmartOnly = getPlaybackCapabilities(
+      makeTrackState({
+        device: unrestrictedDevice,
+        restrictions: {
+          ...allAllowedRestrictions,
+          disallowTogglingShuffle: false,
+          disallowSmartShuffle: true
+        }
+      })
+    )
+    expect(noSmartOnly.shuffle).toEqual({ toggle: true, smart: false })
+
+    // 5. Queue append vs set_queue nuance (add_to_queue vs set_queue commands)
+    const appendOnly = getPlaybackCapabilities(
+      makeTrackState({
+        device: unrestrictedDevice,
+        restrictions: {
+          ...allAllowedRestrictions,
+          disallowAddToQueue: false,
+          disallowSetQueue: true
+        }
+      })
+    )
+    expect(appendOnly.queue).toEqual({
+      append: true,
+      insert: false,
+      move: false,
+      remove: false,
+      clear: false
+    })
+
+    const setQueueOnly = getPlaybackCapabilities(
+      makeTrackState({
+        device: unrestrictedDevice,
+        restrictions: {
+          ...allAllowedRestrictions,
+          disallowAddToQueue: true,
+          disallowSetQueue: false
+        }
+      })
+    )
+    expect(setQueueOnly.queue).toEqual({
+      append: false,
+      insert: true,
+      move: true,
+      remove: true,
+      clear: true
+    })
+
+    // 6. Repeat off stays true whenever control is true, even if both context & track repeat are disallowed
+    const noRepeat = getPlaybackCapabilities(
+      makeTrackState({
+        device: { ...unrestrictedDevice, supportsVolume: false },
+        restrictions: {
+          disallowSeeking: true,
+          disallowTogglingShuffle: true,
+          disallowSmartShuffle: true,
+          disallowTogglingRepeatContext: true,
+          disallowTogglingRepeatTrack: true,
+          disallowAddToQueue: true,
+          disallowSetQueue: true
+        }
+      })
+    )
+    expect(noRepeat).toEqual({
+      control: true,
+      seek: false,
+      volume: false,
+      shuffle: { toggle: false, smart: false },
+      repeat: { off: true, context: false, track: false },
+      queue: { append: false, insert: false, move: false, remove: false, clear: false }
+    })
+    expect(noRepeat).not.toBe(capsNull)
+
+    // Shuffle cache collapse: when disallowTogglingShuffle is true, disallowSmartShuffle true/false
+    // resolve to the exact same frozen cached instance
+    const noShuffleBoth = getPlaybackCapabilities(
+      makeTrackState({
+        device: unrestrictedDevice,
+        restrictions: {
+          ...allAllowedRestrictions,
+          disallowTogglingShuffle: true,
+          disallowSmartShuffle: true
+        }
+      })
+    )
+    expect(noShuffleBoth).toBe(noShuffle)
+
+    // 7. Defensive handling for malformed/partial JS objects and getter TOCTOU
+    expect(
+      getPlaybackCapabilities({
+        device: unrestrictedDevice,
+        restrictions: undefined
+      } as unknown as SpotilocalState)
+    ).toBe(capsFull)
+    expect(getPlaybackCapabilities('invalid' as unknown as SpotilocalState)).toBe(capsNull)
+    expect(getPlaybackCapabilities({ device: 'invalid' } as unknown as SpotilocalState)).toBe(
+      capsNull
+    )
+    expect(
+      getPlaybackCapabilities({
+        device: { ...unrestrictedDevice, supportsVolume: 1 as unknown as boolean },
+        restrictions: allAllowedRestrictions
+      }).volume
+    ).toBe(false)
+
+    let restrictionsReads = 0
+    const flakyRestrictionsState = {
+      device: unrestrictedDevice,
+      get restrictions() {
+        restrictionsReads += 1
+        return restrictionsReads === 1
+          ? { ...allAllowedRestrictions, disallowSeeking: true }
+          : ('invalid' as unknown as SpotilocalPlaybackRestrictions)
+      }
+    }
+    expect(getPlaybackCapabilities(flakyRestrictionsState).seek).toBe(false)
+    expect(restrictionsReads).toBe(1)
+
+    // 8. Exhaustive check across all 256 combinations of (supportsVolume + 7 restriction flags)
+    for (let bits = 0; bits < 256; bits++) {
+      const supportsVolume = Boolean(bits & 1)
+      const disallowSeeking = Boolean(bits & 2)
+      const disallowTogglingShuffle = Boolean(bits & 4)
+      const disallowSmartShuffle = Boolean(bits & 8)
+      const disallowTogglingRepeatContext = Boolean(bits & 16)
+      const disallowTogglingRepeatTrack = Boolean(bits & 32)
+      const disallowAddToQueue = Boolean(bits & 64)
+      const disallowSetQueue = Boolean(bits & 128)
+
+      const snapshot = {
+        device: { ...unrestrictedDevice, supportsVolume },
+        restrictions: {
+          disallowSeeking,
+          disallowTogglingShuffle,
+          disallowSmartShuffle,
+          disallowTogglingRepeatContext,
+          disallowTogglingRepeatTrack,
+          disallowAddToQueue,
+          disallowSetQueue
+        }
+      }
+      const caps = getPlaybackCapabilities(snapshot)
+
+      expect(caps).toEqual({
+        control: true,
+        seek: !disallowSeeking,
+        volume: supportsVolume,
+        shuffle: {
+          toggle: !disallowTogglingShuffle,
+          smart: !disallowTogglingShuffle && !disallowSmartShuffle
+        },
+        repeat: {
+          off: true,
+          context: !disallowTogglingRepeatContext,
+          track: !disallowTogglingRepeatTrack
+        },
+        queue: {
+          append: !disallowAddToQueue,
+          insert: !disallowSetQueue,
+          move: !disallowSetQueue,
+          remove: !disallowSetQueue,
+          clear: !disallowSetQueue
+        }
+      })
+      expect(getPlaybackCapabilities({ ...snapshot })).toBe(caps)
+      expect(Object.isFrozen(caps)).toBe(true)
+      expect(Object.isFrozen(caps.shuffle)).toBe(true)
+      expect(Object.isFrozen(caps.repeat)).toBe(true)
+      expect(Object.isFrozen(caps.queue)).toBe(true)
+    }
+  })
+
+  it('re-exports getArtistsMeta, canLookupSpotifyUri, and getPlaybackCapabilities from ./helpers subpath', async () => {
+    const helpers = await import('./helpers.js')
+    expect(helpers.getArtistsMeta).toBe(getArtistsMeta)
+    expect(helpers.canLookupSpotifyUri).toBe(canLookupSpotifyUri)
+    expect(helpers.getPlaybackCapabilities).toBe(getPlaybackCapabilities)
   })
 })
