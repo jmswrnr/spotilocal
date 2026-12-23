@@ -46,14 +46,22 @@ client.connect()
 
 For single-card overlays, skip the `frame.transition` branch and render `frame.item` and `frame.progress`. By default `switchAt` is `0` (matches `state.current`). Pass `{ switchAt: 0.5 }` to keep the outgoing track on screen until halfway through a transition.
 
-## Playback control, queue, and search
+## Playback control, queue, search, and lookup
 
-Playback control requires **Allow playback control** and search requires **Allow catalog search** under Preferences > **Local Server & Widget** > **Advanced**.
+Playback control requires **Allow playback control**, catalog search requires **Allow catalog search**, and track lookup requires either **Allow catalog search** or **Allow fetching extra metadata** (with `meta` on lookup requiring **Allow fetching extra metadata**) under Preferences > **Local Server & Widget** > **Advanced**.
 
 Every HTTP method works on `client` even without `client.connect()`, reusing `host`, `port`, `baseUrl`, `url`, and `fetch`. HTTP errors reject only the returned Promise and do not fire `client.onError`.
 
+`client.play()`, `client.queue.add()`, and `client.lookup()` require canonical `spotify:...` URIs (or objects with a `.uri` field). Normalize `open.spotify.com` links explicitly with `toSpotifyUri()` first.
+
 ```ts
-import { createSpotilocalClient } from '@spotilocal/client'
+import {
+  createSpotilocalClient,
+  getArtistsMeta,
+  getPlaybackCapabilities,
+  parseSpotifyUri,
+  toSpotifyUri
+} from '@spotilocal/client'
 
 const client = createSpotilocalClient({ port: 24872, queue: 20, devices: true })
 
@@ -79,8 +87,9 @@ if (idleSpeaker) {
   await client.togglePlay({ deviceId: idleSpeaker.id })
 }
 
-// Start playback (accepts Spotify URIs or open.spotify.com links)
-await client.play('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT')
+// Start playback (convert open.spotify.com URLs explicitly with toSpotifyUri first)
+const trackUri = toSpotifyUri('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT')
+if (trackUri) await client.play(trackUri)
 await client.play('spotify:track:4cOdK2wGLETKBW3PvgPWqT', {
   contextUri: 'spotify:playlist:37i9dQZF1DXcBWIGoYBM5M',
   positionMs: 15_000,
@@ -91,18 +100,36 @@ await client.play('spotify:track:4cOdK2wGLETKBW3PvgPWqT', {
 const nextUid = client.getState()?.queue[2]?.uid
 if (nextUid) await client.skipTo(nextUid)
 
-// Search and queue edits
+// Search, track lookup, and queue edits
 const hits = await client.search('Daft Punk', { limit: 5 })
 const first = hits.items[0]
 if (first) {
-  await client.queue.add(first) // end of user queue
+  const { uid } = await client.queue.add(first) // waits up to 10s for Spotify's queue uid
   await client.queue.add(first, { position: 'front' })
   await client.queue.add(first, { afterUid: 'q123' })
+  await client.queue.add(first, { waitForUid: false }) // fire-and-forget (returns void)
+  if (uid) await client.queue.move(uid, { position: 'front' })
 }
-await client.queue.move('q456', { position: 'front' })
 await client.queue.remove('q456')
 await client.queue.clear()
+
+// Song request check: normalize link -> require track URI -> inspect track/artists -> queue
+const requestedUri = toSpotifyUri('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=abc')
+if (requestedUri && parseSpotifyUri(requestedUri)?.type === 'track') {
+  const result = await client.lookup(requestedUri, { meta: ['catalog', 'artist'] })
+  const caps = getPlaybackCapabilities(client.getState())
+  const hasAiArtist = getArtistsMeta(result).some((a) => a.aiPersona != null)
+
+  if (caps.queue.append && result.item.isPlayable && !result.item.isExplicit && !hasAiArtist) {
+    const { uid } = await client.queue.add(result.item)
+    console.log('Queued with uid:', uid)
+  }
+}
 ```
+
+By default, `client.queue.add()` waits up to 10 seconds for Spotify Connect to publish the new item's queue `uid` and resolves to `{ uid: string | null }`. Pass `{ waitForUid: false }` to skip waiting and return `void` as soon as Spotify accepts the request. `uid` can be `null` if Spotify's rolling visible queue window is full (Spotify Desktop caps visible `next_tracks` at ~80 items, though items appended past that are still queued by Spotify) or if live state sync is temporarily interrupted.
+
+Use `getPlaybackCapabilities(state)` to know in real time which commands are allowed on the active device (`control`, `seek`, `volume`, `shuffle.{toggle,smart}`, `repeat.{off,context,track}`, `queue.{append,insert,move,remove,clear}`). `queue.append` reflects default / `position: 'end'` `queue.add()` (`!disallowAddToQueue`), while `queue.insert`, `queue.move`, `queue.remove`, and `queue.clear` reflect positioned inserts and queue edits (`!disallowSetQueue`). Returns a frozen all-`false` constant when `state` is `null` or `state.device` is missing/restricted, and caches active combinations by bitmask for zero-allocation, reference-stable (`===`) reads inside `onFrame` or UI render loops.
 
 ### Standalone HTTP functions
 
@@ -110,8 +137,10 @@ For one-off scripts without a client instance, import the standalone HTTP helper
 
 ```ts
 import {
+  canLookupSpotifyUri,
   fetchSpotilocalHealth,
   fetchSpotilocalState,
+  lookupSpotilocal,
   searchSpotilocal,
   sendSpotilocalCommand,
   toSpotifyUri
@@ -128,11 +157,19 @@ const state = await fetchSpotilocalState({
 if (health.capabilities.search && health.capabilities.playbackControl) {
   const results = await searchSpotilocal('Daft Punk', { limit: 5 })
   if (results.items[0]) {
-    await sendSpotilocalCommand({ command: 'queue_add', uri: results.items[0].uri })
+    const { uid } = await sendSpotilocalCommand({
+      command: 'queue_add',
+      uri: results.items[0].uri
+    })
+    console.log('Queued uid:', uid)
   }
 }
 
 const uri = toSpotifyUri('https://open.spotify.com/intl-en/track/4cOdK2wGLETKBW3PvgPWqT?si=abc')
+if (uri && canLookupSpotifyUri(uri) && health.capabilities.lookup) {
+  const lookedUp = await lookupSpotilocal(uri, { meta: ['catalog', 'artist'] })
+  console.log(lookedUp.item.name, lookedUp.item.isPlayable)
+}
 ```
 
 For the underlying HTTP and WebSocket protocol:
@@ -278,6 +315,7 @@ Exported from both `@spotilocal/client` and `@spotilocal/client/helpers`:
 | Function                              | Description                                                                             |
 | ------------------------------------- | --------------------------------------------------------------------------------------- |
 | `getPlaybackFrame(state, nowOrOpts?)` | Computes a `SpotilocalPlaybackFrame` (`now` ms or `{ switchAt?: 0..1, now?: number }`). |
+| `getPlaybackCapabilities(state)`      | Active-device command capabilities (`control`, `seek`, `volume`, `shuffle`, `repeat`, `queue`), cached for 60fps render loops. |
 | `getPositionMs(state, now?)`          | Extrapolates live playback position in ms (frozen when paused).                         |
 | `getProgress(state, now?)`            | Normalized `[0, 1]` playback progress for `state.current`.                              |
 | `evaluateCurve(points, progress)`     | Samples a Spotify Mix polyline at `[0, 1]` (`null` if missing).                         |
@@ -288,21 +326,25 @@ Exported from both `@spotilocal/client` and `@spotilocal/client/helpers`:
 | --------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | `getArtworkUrl(source, size?)`    | Best artwork URL (`'large'`, `'medium'`, `'small'`) for items, containers, visual assets, or image maps. |
 | `getDisplaySubtitle(item)`        | Artists for tracks, show/publisher for episodes, audiobook/authors for chapters.                         |
-| `parseSpotifyUri(uriOrItem)`      | Parses a Spotify URI into `{ type, id, user?, uri }`.                                                    |
-| `toSpotifyUri(input)`             | Normalizes a Spotify URI, `open.spotify.com` link (including `/intl-xx/` and `/embed/`), or `{ uri }`.   |
-| `getSpotifyUrl(uriOrItem, opts?)` | Converts a URI or item to an `https://open.spotify.com/...` URL.                                         |
-| `getCollectionUrl(item, opts?)`   | Returns the `open.spotify.com` URL for an item's album, show, or audiobook.                              |
+| `toSpotifyUri(input)`             | Converts a Spotify URI, `open.spotify.com` link (including `/intl-xx/` and `/embed/`), or `{ uri }` into a canonical URI. |
+| `parseSpotifyUri(uriOrItem)`      | Parses a canonical Spotify URI or `{ uri }` into `{ type, id, user?, uri }`.                                               |
+| `canPlaySpotifyUri(uriOrItem)`    | Returns `true` if a canonical Spotify URI (or `{ uri }`) is supported by `client.play()`.                                  |
+| `canQueueSpotifyUri(uriOrItem)`   | Returns `true` if a canonical Spotify URI (or `{ uri }`) is supported by `client.queue.add()` (track, episode, chapter).   |
+| `canLookupSpotifyUri(uriOrItem)`  | Returns `true` if a canonical Spotify URI (or `{ uri }`) is supported by `client.lookup()` (`spotify:track:<id>`).         |
+| `getSpotifyUrl(uriOrItem, opts?)` | Converts a canonical URI or item to an `https://open.spotify.com/...` URL.                                                 |
+| `getCollectionUrl(item, opts?)`   | Returns the `open.spotify.com` URL for an item's album, show, or audiobook.                                                |
 
 ### Extended metadata lookups
 
-| Function                                    | Description                                                                                |
-| ------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `getTrackMeta(state, itemOrUri?)`           | Looks up `state.meta.tracks[uri]` (defaults to `state.current`).                           |
-| `getAlbumMeta(state, albumOrTrackOrUri?)`   | Looks up `state.meta.albums[albumUri]` (defaults to `state.current`).                      |
-| `getArtistMeta(state, artistOrTrackOrUri?)` | Looks up `state.meta.artists[artistUri]` (accepts track for `artists[0]`, artist, or URI). |
-| `getContextMeta(state, contextOrUri?)`      | Looks up `state.meta.contexts[contextUri]` (defaults to `state.context`).                  |
-| `getCanvasMeta(state, itemOrUri?)`          | Looks up full `SpotilocalCanvasMeta` (defaults to `state.current`).                        |
-| `getCanvasUrl(state, itemOrUri?)`           | Resolves the Canvas `.mp4` URL, falling back to passive `track.canvas`.                    |
+| Function                                           | Description                                                                                                          |
+| -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `getTrackMeta(stateOrLookup, itemOrUri?)`          | Looks up `meta.tracks[uri]` on `SpotilocalState` or `SpotilocalLookupResponse` (defaults to `current` / `item`).     |
+| `getAlbumMeta(stateOrLookup, albumOrTrackOrUri?)`  | Looks up `meta.albums[albumUri]` on `SpotilocalState` or `SpotilocalLookupResponse` (defaults to `current` / `item`).|
+| `getArtistMeta(stateOrLookup, artistOrTrackOrUri?)`| Looks up `meta.artists[artistUri]` on `SpotilocalState` or `SpotilocalLookupResponse` (defaults to primary artist).  |
+| `getArtistsMeta(stateOrLookup, item?)`             | Returns all resolved non-null `SpotilocalArtistMeta` entries for a track/queue item (defaults to `current` / `item`).|
+| `getContextMeta(state, contextOrUri?)`             | Looks up `state.meta.contexts[contextUri]` (defaults to `state.context`).                                            |
+| `getCanvasMeta(stateOrLookup, itemOrUri?)`         | Looks up full `SpotilocalCanvasMeta` on `SpotilocalState` or `SpotilocalLookupResponse`.                             |
+| `getCanvasUrl(stateOrLookup, itemOrUri?)`          | Resolves the Canvas `.mp4` URL, falling back to passive `track.canvas`.                                              |
 
 ### Audio timelines and lyrics
 
@@ -408,7 +450,7 @@ requestAnimationFrame(draw)
 | Playback transport | `play(target, opts?)`, `resume(opts?)`, `pause(opts?)`, `togglePlay(opts?)`, `skipNext(opts?)`, `skipPrevious(opts?)`, `skipTo(uid, opts?)`, `seek(ms, opts?)` |
 | Mixing and devices | `setVolume(0..1, opts?)`, `setShuffle(mode, opts?)`, `setRepeat(mode, opts?)`, `transfer(deviceId, opts?)`                                                     |
 | Queue              | `queue.add(target, opts?)`, `queue.move(uid, opts)`, `queue.remove(uid, opts?)`, `queue.clear(opts?)`                                                          |
-| Search and HTTP    | `search(query, opts?)`, `sendCommand(cmd, opts?)`, `fetchHealth(opts?)`, `fetchState(opts?)`                                                                   |
+| Search, lookup, HTTP | `search(query, opts?)`, `lookup(target, opts?)`, `sendCommand(cmd, opts?)`, `fetchHealth(opts?)`, `fetchState(opts?)` |
 
 ### Subpath exports
 

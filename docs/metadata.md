@@ -1,6 +1,6 @@
 # Extended Metadata Reference
 
-Request extended metadata (`state.meta`) by passing `meta` to `createSpotilocalClient` or `fetchSpotilocalState`, or `?meta=` on `/api/state` and WebSocket connections. When omitted, `state.meta` is absent.
+Request extended metadata (`state.meta`) by passing `meta` to `createSpotilocalClient` or `fetchSpotilocalState`, or `?meta=` on `/api/state` and WebSocket connections. You can also request track metadata on demand via `GET /api/lookup?uri=...&meta=...` (`client.lookup()` / `lookupSpotilocal()`, supporting all fields except `context`). When omitted, `meta` is absent.
 
 All fields live inside four URI-keyed buckets on `state.meta` (each field's full sample payload is shown in the sections below):
 
@@ -36,10 +36,10 @@ All fields live inside four URI-keyed buckets on `state.meta` (each field's full
 | [`vocals`](#vocals)         | Active                   | Tracks                     | `getTrackMeta(state)?.vocals`                  |
 | [`lyrics`](#lyrics)         | Passive only             | Tracks                     | `getTrackMeta(state)?.lyrics`                  |
 | [`album`](#album)           | Active                   | Tracks                     | `getAlbumMeta(state)`                          |
-| [`artist`](#artist)         | Active (visuals passive) | All track artists          | `getArtistMeta(state)`                         |
+| [`artist`](#artist)         | Active (visuals passive) | All track artists          | `getArtistMeta(state)` / `getArtistsMeta(state)` |
 | [`context`](#context)       | Active (visuals passive) | Active `state.context`     | `getContextMeta(state)`                        |
 
-All lookup helpers default to `state.current` (or `state.context` for `getContextMeta`) when the second argument is omitted.
+All lookup helpers default to `state.current` (or `lookup.item` on a `SpotilocalLookupResponse`, and `state.context` for `getContextMeta`) when the second argument is omitted. Pass any item from `state.queue`, `state.previous`, or `state.transition` as the second argument to inspect other scoped items (use `state.queue[0] ?? null` when indexing into a possibly empty array so `undefined` does not fall back to `state.current`). Singular helpers (`getTrackMeta`, `getAlbumMeta`, `getArtistMeta`, `getCanvasMeta`, `getCanvasUrl`, and `getContextMeta`) also accept a matching entity object or URI; `getArtistsMeta` takes a track item. Every track/album/artist/canvas helper accepts either `SpotilocalState` or `SpotilocalLookupResponse`.
 
 ## Request syntax and scopes
 
@@ -76,7 +76,7 @@ Behavior notes:
 - Playback state emits right away over WebSockets. Metadata arrives later via `metaPatch` updates while keeping unchanged object references identical (`===`).
 - One-shot `GET /api/state?meta=...` calls do not run background lookahead. On a cold cache with active fetching on, the server waits up to 1.5 seconds before replying.
 - Inside `state.meta`, an omitted (`undefined`) field means pending or active fetching is off; `null` means Spotify confirmed the field is unavailable.
-- `getTrackMeta(state)?.audio` preserves `undefined` vs `null`. `getCanvasMeta`, `getAlbumMeta`, `getArtistMeta`, and `getContextMeta` return `null` in both cases.
+- `getTrackMeta(state)?.audio` preserves `undefined` vs `null`. `getCanvasMeta`, `getAlbumMeta`, `getArtistMeta`, and `getContextMeta` return `null` in both cases (`getArtistsMeta` omits pending/`null` entries and returns `[]` when none are resolved).
 - Setting `waveformBins` (`1..4096`) max-pools both `waveform` and `vocals` on the server. Without `waveformBins`, unbinned `waveform` and `vocals` over WebSocket are capped to the top 5 prioritized tracks.
 - On `/api/state` and `?patches=false` WebSockets, `waveform`, `beats`, and `vocals` cap `queue` and `all` scopes to `next`.
 - In JSON responses, binary arrays (`waveform`, `beats`, `vocals`) are Base64 strings. `@spotilocal/client`, `parseSpotilocalMessage`, and `decodeSpotilocalMeta` decode them into TypedArrays automatically.
@@ -272,22 +272,26 @@ Active · `state.meta.tracks[uri].catalog` · `getTrackMeta(state, itemOrUri?)?.
   "trackNumber": 4,
   "durationMs": 218400,
   "languages": ["en"],
-  "canonicalUri": "spotify:track:1a2b3c4d5e6f7g8h9i0j1k"
+  "canonicalUri": "spotify:track:1a2b3c4d5e6f7g8h9i0j1k",
+  "originalTitle": "Midnight Signal",
+  "versionTitle": "Extended Mix"
 }
 ```
 
-| Field                  | Type                                 | Description                                                             |
-| ---------------------- | ------------------------------------ | ----------------------------------------------------------------------- |
-| `isrc`                 | `string \| null`                     | International Standard Recording Code.                                  |
-| `label`                | `string \| null`                     | Record label name.                                                      |
-| `releaseDate`          | `string \| null`                     | Release date formatted as `YYYY`, `YYYY-MM`, or `YYYY-MM-DD`.           |
-| `releaseDatePrecision` | `'year' \| 'month' \| 'day' \| null` | Precision of `releaseDate`.                                             |
-| `popularity`           | `number \| null`                     | Spotify popularity index (`0` to `100`).                                |
-| `discNumber`           | `number \| null`                     | 1-based disc number.                                                    |
-| `trackNumber`          | `number \| null`                     | 1-based track number on the disc.                                       |
-| `durationMs`           | `number \| null`                     | Full uncropped catalog track length in milliseconds.                    |
-| `languages`            | `string[]`                           | ISO language codes (empty array when unreported).                       |
-| `canonicalUri`         | `string \| null`                     | Canonical track URI (differs from the played URI on relinked releases). |
+| Field                  | Type                                 | Description                                                                        |
+| ---------------------- | ------------------------------------ | ---------------------------------------------------------------------------------- |
+| `isrc`                 | `string \| null`                     | International Standard Recording Code.                                             |
+| `label`                | `string \| null`                     | Record label name.                                                                 |
+| `releaseDate`          | `string \| null`                     | Release date formatted as `YYYY`, `YYYY-MM`, or `YYYY-MM-DD`.                      |
+| `releaseDatePrecision` | `'year' \| 'month' \| 'day' \| null` | Precision of `releaseDate`.                                                        |
+| `popularity`           | `number \| null`                     | Spotify popularity index (`0` to `100`).                                           |
+| `discNumber`           | `number \| null`                     | 1-based disc number.                                                               |
+| `trackNumber`          | `number \| null`                     | 1-based track number on the disc.                                                  |
+| `durationMs`           | `number \| null`                     | Full uncropped catalog track length in milliseconds.                               |
+| `languages`            | `string[]`                           | ISO language codes (empty array when unreported).                                  |
+| `canonicalUri`         | `string \| null`                     | Canonical track URI (differs from the played URI on relinked releases).            |
+| `originalTitle`        | `string \| null`                     | Base track title without version qualifiers (when reported by Spotify).            |
+| `versionTitle`         | `string \| null`                     | Version or edition qualifier (such as `"Remix"` or `"Radio Edit"`, when reported). |
 
 ### `waveform`
 
@@ -427,7 +431,10 @@ Active · `state.meta.albums[albumUri]` · `getAlbumMeta(state, albumOrTrackOrUr
   "upc": "00810000012345",
   "copyrights": ["© 2024 Starlight Audio", "℗ 2024 Starlight Audio"],
   "trackCount": 11,
-  "totalDurationMs": 2542000
+  "discCount": 1,
+  "totalDurationMs": 2542000,
+  "originalTitle": "Neon Horizons",
+  "versionTitle": "Deluxe Edition"
 }
 ```
 
@@ -440,11 +447,14 @@ Active · `state.meta.albums[albumUri]` · `getAlbumMeta(state, albumOrTrackOrUr
 | `upc`                  | `string \| null`                     | UPC barcode (falls back to EAN when Spotify reports EAN).                                 |
 | `copyrights`           | `string[]`                           | Copyright and phonographic credit lines.                                                  |
 | `trackCount`           | `number \| null`                     | Total number of tracks on the release.                                                    |
+| `discCount`            | `number \| null`                     | Total number of discs in the release.                                                     |
 | `totalDurationMs`      | `number \| null`                     | Combined runtime of the album in milliseconds.                                            |
+| `originalTitle`        | `string \| null`                     | Base album title without edition qualifiers (when reported by Spotify).                   |
+| `versionTitle`         | `string \| null`                     | Edition or version qualifier (such as `"Deluxe Edition"`, when reported).                 |
 
 ### `artist`
 
-Active (visuals passive) · `state.meta.artists[artistUri]` · `getArtistMeta(state, artistOrTrackOrUri?)` · All artists on scoped tracks
+Active (visuals passive) · `state.meta.artists[artistUri]` · `getArtistMeta(state, artistOrTrackOrUri?)` / `getArtistsMeta(state, item?)` · All artists on scoped tracks
 
 ```json
 {
@@ -493,7 +503,7 @@ Active (visuals passive) · `state.meta.artists[artistUri]` · `getArtistMeta(st
 | `isVerified`       | `boolean`                         | Whether Spotify marks the artist as verified.                                                      |
 | `aiPersona`        | `'confirmed' \| 'likely' \| null` | Spotify AI-artist classification flag when present.                                                |
 
-Spotilocal fetches every artist on scoped tracks. `getArtistMeta(state, track)` returns the primary artist (`track.artists[0]`); pass `track.artists[i]` or an artist URI for featured artists.
+Spotilocal fetches every artist on scoped tracks. `getArtistMeta(state, track)` returns the primary artist (`track.artists[0]`; pass `track.artists[i]` or an artist URI for a specific artist), and `getArtistsMeta(state, track)` returns all resolved non-null artist metadata entries in track order (deduplicated by URI).
 
 ### `context`
 

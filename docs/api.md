@@ -13,6 +13,7 @@ For JavaScript and TypeScript apps, use [`@spotilocal/client`](../packages/clien
 | `/`            | WebSocket | Local server           | Read-only live stream of `state` and `patch` messages.         |
 | `/api/command` | HTTP POST | Allow playback control | Playback transport, device transfer, and queue edits.          |
 | `/api/search`  | HTTP GET  | Allow catalog search   | Track catalog search.                                          |
+| `/api/lookup`  | HTTP GET  | Allow catalog search or extra metadata | Track lookup by URI with optional extended metadata.           |
 | `/web-widget/` | HTTP GET  | Local server           | Built-in OBS Studio browser source widget.                     |
 | `/debug/`      | HTTP GET  | Local server           | Built-in API playground and live state inspector.              |
 
@@ -23,7 +24,7 @@ Returns server status and which opt-in features are enabled in Preferences.
 ```json
 {
   "ok": true,
-  "version": "1.0.0-beta.4",
+  "version": "1.0.0-beta.5",
   "schemaVersion": 3,
   "isLoggedIn": true,
   "isPlaying": true,
@@ -31,7 +32,8 @@ Returns server status and which opt-in features are enabled in Preferences.
     "extraMetadata": false,
     "passiveLyrics": true,
     "playbackControl": false,
-    "search": false
+    "search": false,
+    "lookup": false
   }
 }
 ```
@@ -64,6 +66,15 @@ Response from `GET /api/state?devices=true` (when `?devices=true` is omitted, `d
   "isTransitionPreview": false,
   "shuffleMode": "off",
   "repeatMode": "context",
+  "restrictions": {
+    "disallowSeeking": false,
+    "disallowTogglingShuffle": false,
+    "disallowSmartShuffle": false,
+    "disallowTogglingRepeatContext": false,
+    "disallowTogglingRepeatTrack": false,
+    "disallowAddToQueue": false,
+    "disallowSetQueue": false
+  },
   "positionMs": 42180,
   "durationMs": 218400,
   "playbackSpeed": 1,
@@ -78,7 +89,8 @@ Response from `GET /api/state?devices=true` (when `?devices=true` is omitted, `d
     "name": "Studio Speakers",
     "type": "speaker",
     "volume": 0.65,
-    "supportsVolume": true
+    "supportsVolume": true,
+    "isRestricted": false
   },
   "devices": [
     {
@@ -133,13 +145,14 @@ Response from `GET /api/state?devices=true` (when `?devices=true` is omitted, `d
 | `isPlaying`           | `boolean`                       | `true` while audio is advancing.                                                                                                          |
 | `isTransitionPreview` | `boolean`                       | `true` while previewing a transition in Spotify's Mix Editor.                                                                             |
 | `shuffleMode`         | `'off' \| 'on' \| 'smart'`      | Current shuffle mode.                                                                                                                     |
-| `repeatMode`          | `'off' \| 'track' \| 'context'` | Current repeat mode.                                                                                                                      |
-| `positionMs`          | `number`                        | Playback position in ms as of `lastUpdatedAt`.                                                                                            |
-| `durationMs`          | `number`                        | Current item duration in ms (`0` if unknown; may be cropped during Mix/Crossfade).                                                        |
-| `playbackSpeed`       | `number`                        | Playback rate (`0` when paused).                                                                                                          |
-| `lastUpdatedAt`       | `number \| null`                | Clock-drift-adjusted epoch timestamp (ms) for extrapolating live position.                                                                |
-| `context`             | `SpotilocalContext \| null`     | Active playlist, album, artist, show, audiobook, or collection (`{ type, uri, name, isAutoplay }`).                                       |
-| `device`              | `SpotilocalDevice \| null`      | Active Spotify Connect device (`name`, `type`, `volume` in `0..1`, `supportsVolume`), or `null` when idle.                                |
+| `repeatMode`          | `'off' \| 'track' \| 'context'`  | Current repeat mode.                                                                                                                      |
+| `restrictions`        | `SpotilocalPlaybackRestrictions` | Realtime Spotify Connect command restrictions (1:1 with `POST /api/command` `409 command_restricted` checks).                             |
+| `positionMs`          | `number`                         | Playback position in ms as of `lastUpdatedAt`.                                                                                            |
+| `durationMs`          | `number`                         | Current item duration in ms (`0` if unknown; may be cropped during Mix/Crossfade).                                                        |
+| `playbackSpeed`       | `number`                         | Playback rate (`0` when paused).                                                                                                          |
+| `lastUpdatedAt`       | `number \| null`                 | Clock-drift-adjusted epoch timestamp (ms) for extrapolating live position.                                                                |
+| `context`             | `SpotilocalContext \| null`      | Active playlist, album, artist, show, audiobook, or collection (`{ type, uri, name, isAutoplay }`).                                       |
+| `device`              | `SpotilocalDevice \| null`       | Active Spotify Connect device (`name`, `type`, `volume` in `0..1`, `supportsVolume`, `isRestricted`), or `null` when idle.                |
 | `devices`             | `SpotilocalConnectDevice[]`     | Opt-in (`?devices=true`). Online Connect devices (excludes Spotilocal's background player); populated even when idle.                     |
 | `current`             | `SpotilocalCurrent \| null`     | Active item (`'track'`, `'episode'`, `'chapter'`, `'ad'`, or `'unknown'`). Track `images` is track-only art.                              |
 | `transition`          | `SpotilocalTransition \| null`  | Upcoming or active Mix/Crossfade transition with deck timings, handoff ms, and optional `curves`/`effects`.                               |
@@ -148,6 +161,22 @@ Response from `GET /api/state?devices=true` (when `?devices=true` is omitted, `d
 | `meta`                | `SpotilocalMeta`                | Opt-in (`?meta=...`). Four URI-keyed buckets (`tracks`, `albums`, `artists`, `contexts`). See [Extended Metadata Reference](metadata.md). |
 
 Track `images` is usually `null`; fall back to `album.images` (or call `getArtworkUrl(item)` in `@spotilocal/client`).
+
+### Playback restrictions (`state.restrictions`)
+
+Each boolean in `state.restrictions` reflects Spotify Connect's current cluster state and matches the server-side `409 command_restricted` checks in `POST /api/command`:
+
+| Flag                            | Blocked commands when `true`                                                                |
+| ------------------------------- | ------------------------------------------------------------------------------------------- |
+| `disallowSeeking`               | `seek`                                                                                      |
+| `disallowTogglingShuffle`       | `set_shuffle`                                                                               |
+| `disallowSmartShuffle`          | `set_shuffle` with `mode: 'smart'`                                                          |
+| `disallowTogglingRepeatContext` | `set_repeat` with `mode: 'context'`                                                         |
+| `disallowTogglingRepeatTrack`   | `set_repeat` with `mode: 'track'`                                                           |
+| `disallowAddToQueue`            | `queue_add` (default / `position: 'end'`)                                                   |
+| `disallowSetQueue`              | `queue_move`, `queue_remove`, `queue_clear`, and positioned `queue_add` (`front`/`beforeUid`/`afterUid`) |
+
+When `state.device.isRestricted` is `true`, playback control commands targeting that active device also return `409 command_restricted`. In `@spotilocal/client`, use `getPlaybackCapabilities(state)` for a precomputed capability summary (`control`, `seek`, `volume`, `shuffle`, `repeat`, `queue`) combining `state.device` and `state.restrictions`.
 
 ### WebSocket wire protocol
 
@@ -177,9 +206,9 @@ The server allows up to 64 concurrent WebSocket clients, runs a 30-second ping/p
 
 ## `POST /api/command`
 
-Requires **Allow playback control** in Preferences and `Content-Type: application/json` (16 KB max body). Returns HTTP `200` with `{ "ok": true }`.
+Requires **Allow playback control** in Preferences and `Content-Type: application/json` (16 KB max body). Returns HTTP `200` with `{ "ok": true }` (or `{ "ok": true, "uid": string | null }` for `queue_add`).
 
-Direct HTTP payloads require canonical `spotify:...` URIs (`@spotilocal/client` also normalizes `open.spotify.com` links).
+All command payloads require canonical `spotify:...` URIs. In `@spotilocal/client`, normalize `open.spotify.com` links explicitly with `toSpotifyUri()` before calling `play` or `queue.add`.
 
 ```bash
 curl -X POST http://127.0.0.1:24872/api/command \
@@ -215,12 +244,19 @@ Spotilocal excludes its background Web Player from `state.devices`. Explicit `ho
 
 ### Queue commands
 
-| Command        | Payload fields                                                                  | Notes                                                                                                                                                           |
-| -------------- | ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `queue_add`    | `uri`, optional one of `position` (`'front' \| 'end'`), `beforeUid`, `afterUid` | Adds a track, episode, or chapter URI to the user queue (defaults to `'end'`). `beforeUid` and `afterUid` must reference user-queued items (`source: 'queue'`). |
-| `queue_move`   | `uid`, one of `position` (`'front' \| 'end'`), `beforeUid`, `afterUid`          | Moves a user-queued item (`source: 'queue'`) within the user queue.                                                                                             |
-| `queue_remove` | `uid`                                                                           | Removes an upcoming item in `state.queue` by its `uid`.                                                                                                         |
-| `queue_clear`  | none                                                                            | Clears all user-queued items (`source: 'queue'`) while leaving context tracks intact.                                                                           |
+| Command        | Payload fields                                                                                       | Notes                                                                                                                                                                  |
+| -------------- | ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `queue_add`    | `uri`, optional one of `position` (`'front' \| 'end'`), `beforeUid`, `afterUid`, optional `waitForUid` | Adds a track, episode, or chapter URI to the user queue (defaults to `'end'`). `beforeUid` and `afterUid` must reference user-queued items (`source: 'queue'`). Returns `{ "ok": true, "uid": string \| null }`. |
+| `queue_move`   | `uid`, one of `position` (`'front' \| 'end'`), `beforeUid`, `afterUid`                               | Moves a user-queued item (`source: 'queue'`) within the user queue.                                                                                                    |
+| `queue_remove` | `uid`                                                                                                | Removes an upcoming item in `state.queue` by its `uid`.                                                                                                                |
+| `queue_clear`  | none                                                                                                 | Clears all user-queued items (`source: 'queue'`) while leaving context tracks intact.                                                                                  |
+
+By default (`waitForUid: true`), `queue_add` waits up to 10 seconds for Spotify Connect to publish the newly added item's queue `uid` and returns `{ "ok": true, "uid": "q..." }`. Pass `waitForUid: false` to skip waiting and return `{ "ok": true, "uid": null }` immediately after Spotify accepts the add.
+
+Once Spotify returns `200 OK` for `queue_add`, Spotilocal never fails the request if confirmation does not arrive — it resolves with `uid: null`. This can occur when:
+
+- **Visible queue window cap**: Spotify Connect caps how many upcoming tracks it publishes in its rolling visible queue window (for example, Spotify Desktop caps `next_tracks` at ~80 items). Tracks appended past that window are still queued by Spotify and will play in order, but no `uid` is visible until earlier items finish or are removed.
+- **Transient sync interruption**: Spotify's live WebSocket state is briefly disconnected or delayed past the 10-second confirmation window.
 
 ## `GET /api/search`
 
@@ -272,20 +308,100 @@ Sample response for `GET /api/search?q=Midnight+Signal&limit=1`:
 }
 ```
 
+## `GET /api/lookup`
+
+Enabled whenever **Allow catalog search** or **Allow fetching extra metadata** is turned on in Preferences (`health.capabilities.lookup`). Looks up a single Spotify track by canonical URI and returns the same `SpotilocalSearchTrack` shape as `/api/search` (including `isPlayable` and `isExplicit`), with optional extended metadata.
+
+| Param          | Values                       | Default  | Notes                                                                                                                          |
+| -------------- | ---------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `uri`          | `spotify:track:<id>`         | Required | Canonical Spotify track URI (strictly tracks).                                                                                 |
+| `meta`         | `all`, `true`, or `field,...` | Omitted  | Optional extended metadata fields (all fields except `context`; scopes are not accepted). Requires **Allow fetching extra metadata**. |
+| `waveformBins` | `1..4096`                    | Unbinned | Max-pool `waveform` and `vocals` on the server when included in `meta`.                                                        |
+
+Sample response for `GET /api/lookup?uri=spotify:track:1a2b3c4d5e6f7g8h9i0j1k&meta=catalog,artist`:
+
+```json
+{
+  "item": {
+    "type": "track",
+    "uri": "spotify:track:1a2b3c4d5e6f7g8h9i0j1k",
+    "name": "Midnight Signal",
+    "durationMs": 218400,
+    "isLocal": false,
+    "isExplicit": false,
+    "canvas": null,
+    "images": null,
+    "album": {
+      "uri": "spotify:album:2b3c4d5e6f7g8h9i0j1k2l",
+      "name": "Neon Horizons",
+      "images": {
+        "small": "https://i.scdn.co/image/ab67616d00004851example0000000000000000",
+        "medium": "https://i.scdn.co/image/ab67616d00001e02example0000000000000000",
+        "large": "https://i.scdn.co/image/ab67616d0000b273example0000000000000000"
+      }
+    },
+    "artists": [
+      {
+        "uri": "spotify:artist:3c4d5e6f7g8h9i0j1k2l3m",
+        "name": "Nova Pulse"
+      }
+    ],
+    "isPlayable": true
+  },
+  "meta": {
+    "tracks": {
+      "spotify:track:1a2b3c4d5e6f7g8h9i0j1k": {
+        "catalog": {
+          "isrc": "USNPL2400182",
+          "label": "Starlight Audio",
+          "releaseDate": "2024-09-20",
+          "releaseDatePrecision": "day",
+          "popularity": 72,
+          "discNumber": 1,
+          "trackNumber": 4,
+          "durationMs": 218400,
+          "languages": ["en"],
+          "canonicalUri": "spotify:track:1a2b3c4d5e6f7g8h9i0j1k",
+          "originalTitle": "Midnight Signal",
+          "versionTitle": null
+        }
+      }
+    },
+    "albums": {},
+    "artists": {
+      "spotify:artist:3c4d5e6f7g8h9i0j1k2l3m": {
+        "name": "Nova Pulse",
+        "description": "Electronic producer based in Bristol.",
+        "images": null,
+        "banner": null,
+        "colors": null,
+        "followers": 284500,
+        "monthlyListeners": 1420800,
+        "isVerified": true,
+        "aiPersona": null
+      }
+    },
+    "contexts": {}
+  }
+}
+```
+
+When `meta` is omitted, the response contains only `{ "item": ... }`. Unknown or removed track URIs return `404 not_found`. In `@spotilocal/client`, normalize share links with `toSpotifyUri()`, validate lookup URIs with `canLookupSpotifyUri()`, and inspect all resolved artists with `getArtistsMeta(result)`.
+
 ## Security, origins, and rate limits
 
 All endpoints bind to `127.0.0.1` and reject non-loopback `Host` headers.
 
-| Endpoints                              | Allowed callers                                                                                                                          | Blocked callers                                                                                |
-| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `/health`, `/api/state`, WebSocket `/` | Non-browser clients, `http(s)://localhost`, `127.0.0.1`, `[::1]`, `file://` (`Origin: null`), OBS Local file (`http://absolute`).        | Remote browser websites.                                                                       |
-| `POST /api/command`, `GET /api/search` | Non-browser clients (Node, Python, curl, Streamer.bot), `http(s)://localhost`, `127.0.0.1`, `[::1]`, OBS Local file (`http://absolute`). | `Origin: null` (`file://`, sandboxed iframes), `Sec-Fetch-Site: cross-site`, and remote sites. |
+| Endpoints                                              | Allowed callers                                                                                                                          | Blocked callers                                                                                |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `/health`, `/api/state`, WebSocket `/`                 | Non-browser clients, `http(s)://localhost`, `127.0.0.1`, `[::1]`, `file://` (`Origin: null`), OBS Local file (`http://absolute`).        | Remote browser websites.                                                                       |
+| `POST /api/command`, `GET /api/search`, `GET /api/lookup` | Non-browser clients (Node, Python, curl, Streamer.bot), `http(s)://localhost`, `127.0.0.1`, `[::1]`, OBS Local file (`http://absolute`). | `Origin: null` (`file://`, sandboxed iframes), `Sec-Fetch-Site: cross-site`, and remote sites. |
 
-Blocked callers on `/api/command` and `/api/search` receive `403 forbidden_origin`. Debounce continuous volume or seek drags (100 to 200 ms) or commit on pointer release to avoid `429 rate_limited`.
+Blocked callers on `/api/command`, `/api/search`, and `/api/lookup` receive `403 forbidden_origin`. Debounce continuous volume or seek drags (100 to 200 ms) or commit on pointer release to avoid `429 rate_limited`.
 
 ## Error responses
 
-Failed `/api/command` and `/api/search` requests return a JSON error body:
+Failed `/api/command`, `/api/search`, and `/api/lookup` requests return a JSON error body:
 
 ```json
 {
@@ -303,10 +419,11 @@ Failed `/api/command` and `/api/search` requests return a JSON error body:
 | Code                     | HTTP status | Cause                                                                                                          |
 | ------------------------ | ----------- | -------------------------------------------------------------------------------------------------------------- |
 | `invalid_request`        | `400`       | Malformed JSON, unknown command, invalid URI/UID, explicit `hobs_*` `deviceId`, or out-of-range params.        |
-| `forbidden_origin`       | `403`       | Blocked browser `Origin` or cross-site request on `/api/command` or `/api/search`.                             |
-| `feature_disabled`       | `403`       | **Allow playback control** or **Allow catalog search** is turned off in Preferences.                           |
-| `queue_item_not_found`   | `404`       | Queue `uid` was not found in the current upcoming queue.                                                       |
-| `method_not_allowed`     | `405`       | Wrong HTTP verb (use `POST /api/command` and `GET /api/search`).                                               |
+| `forbidden_origin`       | `403`       | Blocked browser `Origin` or cross-site request on `/api/command`, `/api/search`, or `/api/lookup`.                      |
+| `feature_disabled`       | `403`       | Required Preferences toggle (**Allow playback control**, **Allow catalog search**, or **Allow fetching extra metadata**) is off. |
+| `not_found`              | `404`       | Track URI was not found on Spotify (`GET /api/lookup`).                                                                 |
+| `queue_item_not_found`   | `404`       | Queue `uid` was not found in the current upcoming queue.                                                                |
+| `method_not_allowed`     | `405`       | Wrong HTTP verb (use `POST /api/command`, `GET /api/search`, and `GET /api/lookup`).                                    |
 | `no_active_device`       | `409`       | No active Spotify Connect device, or the target `deviceId` is offline.                                         |
 | `volume_unsupported`     | `409`       | Target device uses fixed hardware volume (such as iOS or AirPlay).                                             |
 | `command_restricted`     | `409`       | Spotify disallowed the command in the current state, or target is restricted / Spotilocal's background player. |
