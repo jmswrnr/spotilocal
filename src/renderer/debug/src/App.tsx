@@ -1,15 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   createSpotilocalClient,
+  getAlbumMeta,
+  getArtistMeta,
   getArtworkUrl,
   getDisplaySubtitle,
   getPositionMs,
+  getTrackMeta,
   SPOTILOCAL_DEFAULT_PORT,
   SpotilocalClientError,
+  toSpotifyUri,
   type SpotilocalClient,
   type SpotilocalCommand,
   type SpotilocalConnectionStatus,
   type SpotilocalHealthResponse,
+  type SpotilocalLookupMetaField,
+  type SpotilocalLookupResponse,
   type SpotilocalMetaField,
   type SpotilocalRepeatMode,
   type SpotilocalSearchResponse,
@@ -32,6 +38,22 @@ const ALL_META_FIELDS: ReadonlyArray<SpotilocalMetaField> = [
   'album',
   'artist',
   'context'
+]
+
+const ALL_LOOKUP_META_FIELDS: ReadonlyArray<SpotilocalLookupMetaField> = [
+  'artist',
+  'catalog',
+  'album',
+  'audio',
+  'stats',
+  'genres',
+  'colors',
+  'widescreen',
+  'canvas',
+  'waveform',
+  'beats',
+  'vocals',
+  'lyrics'
 ]
 
 const HEALTH_POLL_INTERVAL_MS = 3_000
@@ -139,6 +161,11 @@ export const deriveDebugControlState = (
   const isLoggedIn = health?.isLoggedIn === true
   const hasPlaybackCap = health?.capabilities.playbackControl === true
   const hasSearchCap = health?.capabilities.search === true
+  const hasLookupCap =
+    health?.capabilities.lookup === true ||
+    health?.capabilities.search === true ||
+    health?.capabilities.extraMetadata === true
+  const hasExtraMetaCap = health?.capabilities.extraMetadata === true
   const hasActiveDevice = Boolean(state?.device)
   const devices = includeDevices ? (state?.devices ?? []) : []
 
@@ -159,6 +186,7 @@ export const deriveDebugControlState = (
   const canControlVolume = canTargetPlay && volumeTargetDevice?.supportsVolume !== false
   const canRawCommand = canControlDevices
   const canSearch = isLoggedIn && hasSearchCap
+  const canLookup = isLoggedIn && hasLookupCap
 
   const deviceLockReason = !isServerUp
     ? 'Server offline'
@@ -182,11 +210,21 @@ export const deriveDebugControlState = (
         ? 'Enable "Allow catalog search" in Preferences'
         : null
 
+  const lookupLockReason = !isServerUp
+    ? 'Server offline'
+    : !isLoggedIn
+      ? 'Not logged in to Spotify'
+      : !hasLookupCap
+        ? 'Enable "Allow catalog search" or "Allow fetching extra metadata" in Preferences'
+        : null
+
   return {
     isServerUp,
     isLoggedIn,
     hasPlaybackCap,
     hasSearchCap,
+    hasLookupCap,
+    hasExtraMetaCap,
     hasActiveDevice,
     devices,
     canControlDevices,
@@ -200,10 +238,12 @@ export const deriveDebugControlState = (
     canControlVolume,
     canRawCommand,
     canSearch,
+    canLookup,
     deviceLockReason,
     controlLockReason,
     targetPlayLockReason,
-    searchLockReason
+    searchLockReason,
+    lookupLockReason
   }
 }
 
@@ -243,12 +283,18 @@ export default function App({
     'end'
   )
   const [queueAnchorUid, setQueueAnchorUid] = useState<string>('')
+  const [queueWaitForUid, setQueueWaitForUid] = useState<boolean>(true)
 
   // Search inputs
   const [searchQuery, setSearchQuery] = useState<string>('')
   const [searchLimit, setSearchLimit] = useState<number>(8)
   const [searchOffset, setSearchOffset] = useState<number>(0)
   const [searchResult, setSearchResult] = useState<SpotilocalSearchResponse | null>(null)
+
+  // Track lookup inputs
+  const [lookupInput, setLookupInput] = useState<string>('')
+  const [lookupMeta, setLookupMeta] = useState<SpotilocalLookupMetaField[]>(['artist', 'catalog'])
+  const [lookupResult, setLookupResult] = useState<SpotilocalLookupResponse | null>(null)
 
   // Bottom drawer state
   const [toolTab, setToolTab] = useState<ToolTab>('log')
@@ -364,7 +410,11 @@ export default function App({
       try {
         const result = await fn(client)
         const elapsed = Math.round(performance.now() - started)
-        pushLog(true, label, `OK · ${elapsed}ms`)
+        const uidSuffix =
+          result && typeof result === 'object' && 'uid' in result
+            ? ` · uid=${String((result as { uid: string | null }).uid)}`
+            : ''
+        pushLog(true, label, `OK${uidSuffix} · ${elapsed}ms`)
         return result
       } catch (error) {
         const elapsed = Math.round(performance.now() - started)
@@ -404,10 +454,17 @@ export default function App({
     )
   }
 
+  const toggleLookupMetaField = (field: SpotilocalLookupMetaField) => {
+    setLookupMeta((prev) =>
+      prev.includes(field) ? prev.filter((item) => item !== field) : [...prev, field]
+    )
+  }
+
   // Derived capability gates
   const {
     hasPlaybackCap,
     hasSearchCap,
+    hasExtraMetaCap,
     hasActiveDevice,
     devices,
     canControlDevices,
@@ -421,11 +478,42 @@ export default function App({
     canControlVolume,
     canRawCommand,
     canSearch,
+    canLookup,
     deviceLockReason,
     controlLockReason,
     targetPlayLockReason,
-    searchLockReason
+    searchLockReason,
+    lookupLockReason
   } = deriveDebugControlState(state, health, selectedDeviceId, includeDevices)
+
+  const runLookup = useCallback(
+    async (rawInput: string) => {
+      const normalized = toSpotifyUri(rawInput) ?? rawInput.trim()
+      if (!normalized) return
+      const meta = hasExtraMetaCap && lookupMeta.length > 0 ? lookupMeta : undefined
+      const res = await runAction(`lookup(${normalized})`, (client) =>
+        client.lookup(normalized, meta ? { meta } : undefined)
+      )
+      if (res) {
+        setLookupResult(res)
+      }
+    },
+    [hasExtraMetaCap, lookupMeta, runAction]
+  )
+
+  const activeRestrictionNames = useMemo(() => {
+    const r = state?.restrictions
+    if (!r) return []
+    const names: string[] = []
+    if (r.disallowSeeking) names.push('seek')
+    if (r.disallowTogglingShuffle) names.push('shuffle')
+    if (r.disallowSmartShuffle) names.push('smartShuffle')
+    if (r.disallowTogglingRepeatContext) names.push('repeatContext')
+    if (r.disallowTogglingRepeatTrack) names.push('repeatTrack')
+    if (r.disallowAddToQueue) names.push('addToQueue')
+    if (r.disallowSetQueue) names.push('setQueue')
+    return names
+  }, [state?.restrictions])
 
   // Clear stale target selection when the device goes offline, becomes restricted, or devices are disabled
   useEffect(() => {
@@ -832,16 +920,19 @@ export default function App({
                     disabled={!canTargetPlay || !playUri.trim()}
                     title={targetPlayLockReason ?? undefined}
                     onClick={() => {
+                      const targetUri = toSpotifyUri(playUri) ?? playUri.trim()
                       const opts: {
                         contextUri?: string
                         positionMs?: number
                         deviceId?: string
                       } = {}
-                      if (playContextUri.trim()) opts.contextUri = playContextUri.trim()
+                      if (playContextUri.trim()) {
+                        opts.contextUri = toSpotifyUri(playContextUri) ?? playContextUri.trim()
+                      }
                       if (playPositionMs.trim()) opts.positionMs = Number(playPositionMs.trim())
                       if (effectiveTargetDeviceId) opts.deviceId = effectiveTargetDeviceId
-                      void runAction(`play(${playUri.trim()}${targetLogSuffix})`, (c) =>
-                        c.play(playUri.trim(), opts)
+                      void runAction(`play(${targetUri}${targetLogSuffix})`, (c) =>
+                        c.play(targetUri, opts)
                       )
                     }}
                   >
@@ -970,8 +1061,10 @@ export default function App({
                             disabled={!canControl}
                             title={controlLockReason ?? 'Play next'}
                             onClick={() =>
-                              void runAction(`queue.add("${track.name}", front)`, (c) =>
-                                c.queue.add(track, { position: 'front' })
+                              void runAction(`queue.add("${track.name}", front)`, async (c) =>
+                                queueWaitForUid
+                                  ? c.queue.add(track, { position: 'front' })
+                                  : c.queue.add(track, { position: 'front', waitForUid: false })
                               )
                             }
                           >
@@ -980,11 +1073,25 @@ export default function App({
                           <button
                             type="button"
                             className="ghost"
+                            disabled={!canLookup}
+                            title={lookupLockReason ?? 'Inspect track via GET /api/lookup'}
+                            onClick={() => {
+                              setLookupInput(track.uri)
+                              void runLookup(track.uri)
+                            }}
+                          >
+                            Lookup
+                          </button>
+                          <button
+                            type="button"
+                            className="ghost"
                             disabled={!canControl}
                             title={controlLockReason ?? 'Add to end of user queue'}
                             onClick={() =>
-                              void runAction(`queue.add("${track.name}")`, (c) =>
-                                c.queue.add(track)
+                              void runAction(`queue.add("${track.name}")`, async (c) =>
+                                queueWaitForUid
+                                  ? c.queue.add(track)
+                                  : c.queue.add(track, { waitForUid: false })
                               )
                             }
                           >
@@ -1022,6 +1129,120 @@ export default function App({
               </>
             ) : null}
           </section>
+
+          <section className="card">
+            <div className="card-header">
+              <h2>Track Lookup</h2>
+              {lookupLockReason ? <span className="lock-note">{lookupLockReason}</span> : null}
+            </div>
+
+            <form
+              className="inline-form"
+              onSubmit={(e) => {
+                e.preventDefault()
+                void runLookup(lookupInput)
+              }}
+            >
+              <input
+                className="grow"
+                type="text"
+                placeholder="Track URI or open.spotify.com/track/… link"
+                disabled={!canLookup}
+                title={lookupLockReason ?? undefined}
+                value={lookupInput}
+                onChange={(e) => setLookupInput(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="primary"
+                disabled={!canLookup || !lookupInput.trim()}
+                title={lookupLockReason ?? undefined}
+              >
+                Lookup
+              </button>
+            </form>
+
+            {hasExtraMetaCap ? (
+              <div className="meta-chips">
+                {ALL_LOOKUP_META_FIELDS.map((field) => {
+                  const active = lookupMeta.includes(field)
+                  return (
+                    <button
+                      key={field}
+                      type="button"
+                      className={`chip ${active ? 'active' : ''}`}
+                      onClick={() => toggleLookupMetaField(field)}
+                    >
+                      {field}
+                    </button>
+                  )
+                })}
+              </div>
+            ) : null}
+
+            {lookupResult ? (
+              <div className="stack">
+                {(() => {
+                  const item = lookupResult.item
+                  const thumb = getArtworkUrl(item, 'small')
+                  const artistMeta = getArtistMeta(lookupResult)
+                  const catalogMeta = getTrackMeta(lookupResult)?.catalog
+                  const albumMeta = getAlbumMeta(lookupResult)
+                  return (
+                    <div className="list-row">
+                      {thumb ? <img className="thumb" src={thumb} alt="" /> : null}
+                      <div className="row-info">
+                        <div className="row-title">
+                          {item.name}
+                          {item.isExplicit ? <span className="tag">E</span> : null}
+                          {item.isPlayable === false ? (
+                            <span className="tag">unplayable</span>
+                          ) : null}
+                          {artistMeta?.aiPersona ? (
+                            <span className="tag accent">AI: {artistMeta.aiPersona}</span>
+                          ) : null}
+                        </div>
+                        <div className="row-sub">
+                          {getDisplaySubtitle(item)} · {formatMs(item.durationMs)}
+                          {catalogMeta?.versionTitle ? ` · ${catalogMeta.versionTitle}` : ''}
+                          {albumMeta?.discCount ? ` · ${albumMeta.discCount} disc(s)` : ''}
+                        </div>
+                      </div>
+                      <div className="row-actions">
+                        <button
+                          type="button"
+                          className="ghost"
+                          disabled={!canTargetPlay}
+                          onClick={() =>
+                            void runAction(`play("${item.name}"${targetLogSuffix})`, (c) =>
+                              c.play(item, targetOpts)
+                            )
+                          }
+                        >
+                          Play
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost"
+                          disabled={!canControl}
+                          onClick={() =>
+                            void runAction(`queue.add("${item.name}")`, async (c) =>
+                              queueWaitForUid
+                                ? c.queue.add(item)
+                                : c.queue.add(item, { waitForUid: false })
+                            )
+                          }
+                        >
+                          +Queue
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })()}
+                <pre className="json">{formatJsonSummary(lookupResult)}</pre>
+              </div>
+            ) : null}
+          </section>
         </div>
 
         {/* Right Column: Queue & Tools Drawer */}
@@ -1029,30 +1250,46 @@ export default function App({
           <section className="card">
             <div className="card-header">
               <h2>Queue ({state?.queue.length ?? 0})</h2>
-              <button
-                type="button"
-                className="ghost danger"
-                disabled={!canControl || !(state?.queue.some((i) => i.source === 'queue') ?? false)}
-                title={controlLockReason ?? 'Clear user-queued tracks'}
-                onClick={() => void runAction('queue.clear()', (c) => c.queue.clear())}
-              >
-                Clear Queue
-              </button>
+              <div className="row-actions">
+                {activeRestrictionNames.length > 0 ? (
+                  <span
+                    className="tag"
+                    title={`Active Spotify restrictions: ${activeRestrictionNames.join(', ')}`}
+                  >
+                    restricted: {activeRestrictionNames.join(', ')}
+                  </span>
+                ) : null}
+                <button
+                  type="button"
+                  className="ghost danger"
+                  disabled={
+                    !canControl || !(state?.queue.some((i) => i.source === 'queue') ?? false)
+                  }
+                  title={controlLockReason ?? 'Clear user-queued tracks'}
+                  onClick={() => void runAction('queue.clear()', (c) => c.queue.clear())}
+                >
+                  Clear Queue
+                </button>
+              </div>
             </div>
 
             <form
               className="inline-form"
               onSubmit={(e) => {
                 e.preventDefault()
-                const uri = queueAddUri.trim()
+                const uri = toSpotifyUri(queueAddUri) ?? queueAddUri.trim()
                 if (!uri) return
-                const opts =
+                const placement =
                   queueAddMode === 'beforeUid'
                     ? { beforeUid: queueAnchorUid.trim() }
                     : queueAddMode === 'afterUid'
                       ? { afterUid: queueAnchorUid.trim() }
                       : { position: queueAddMode }
-                void runAction(`queue.add(${queueAddMode})`, (c) => c.queue.add(uri, opts))
+                void runAction(`queue.add(${queueAddMode})`, async (c) =>
+                  queueWaitForUid
+                    ? c.queue.add(uri, placement)
+                    : c.queue.add(uri, { ...placement, waitForUid: false })
+                )
               }}
             >
               <input
@@ -1096,6 +1333,14 @@ export default function App({
                 Add
               </button>
             </form>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={queueWaitForUid}
+                onChange={(e) => setQueueWaitForUid(e.target.checked)}
+              />
+              Wait for confirmed queue UID (waitForUid)
+            </label>
 
             <div className="list">
               {(state?.queue ?? []).map((item, idx) => {

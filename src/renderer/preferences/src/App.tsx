@@ -1075,7 +1075,7 @@ export const App = ({ initialAdvancedOpen = false }: { initialAdvancedOpen?: boo
                       <div className="section-note">Extra requests using your Spotify session</div>
                       <ToggleRow
                         label="Allow fetching extra metadata"
-                        title="Pre-resolves upcoming queue tracks and fetches opt-in ?meta= details for connected local apps"
+                        title="Pre-resolves upcoming queue tracks and enables ?meta= on /api/state, WebSocket, and GET /api/lookup"
                         checked={allowExtraMetadata}
                         onToggle={() =>
                           window.electron.ipcRenderer.send('set-user-settings', {
@@ -1095,7 +1095,7 @@ export const App = ({ initialAdvancedOpen = false }: { initialAdvancedOpen?: boo
                       />
                       <ToggleRow
                         label="Allow catalog search"
-                        title="Enables local HTTP track search (GET /api/search)"
+                        title="Enables local HTTP track search (GET /api/search) and base track lookup (GET /api/lookup)"
                         checked={allowSearch}
                         onToggle={() =>
                           window.electron.ipcRenderer.send('set-user-settings', {
