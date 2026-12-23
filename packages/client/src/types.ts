@@ -690,6 +690,7 @@ export type SpotilocalHealthCapabilities = {
   passiveLyrics: boolean
   playbackControl: boolean
   search: boolean
+  lookup: boolean
 }
 
 export type SpotilocalHealthResponse = {
@@ -775,6 +776,14 @@ export type SpotilocalSearchResponse = {
   items: SpotilocalSearchTrack[]
 }
 
+export type SpotilocalLookupMetaField = Exclude<SpotilocalMetaField, 'context'>
+
+export type SpotilocalLookupResponse = {
+  item: SpotilocalSearchTrack
+  /** Omitted when `?meta=` is not requested; `{ tracks, albums, artists, contexts }` when requested. */
+  meta?: SpotilocalMeta
+}
+
 export type SpotilocalApiErrorCode =
   | 'forbidden_origin'
   | 'feature_disabled'
@@ -782,6 +791,7 @@ export type SpotilocalApiErrorCode =
   | 'method_not_allowed'
   | 'payload_too_large'
   | 'unsupported_media_type'
+  | 'not_found'
   | 'queue_item_not_found'
   | 'no_active_device'
   | 'volume_unsupported'

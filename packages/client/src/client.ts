@@ -1162,7 +1162,8 @@ export const fetchSpotilocalHealth = async (
     typeof json.capabilities.passiveLyrics !== 'boolean' ||
     (json.capabilities.playbackControl !== undefined &&
       typeof json.capabilities.playbackControl !== 'boolean') ||
-    (json.capabilities.search !== undefined && typeof json.capabilities.search !== 'boolean')
+    (json.capabilities.search !== undefined && typeof json.capabilities.search !== 'boolean') ||
+    (json.capabilities.lookup !== undefined && typeof json.capabilities.lookup !== 'boolean')
   ) {
     throw new SpotilocalClientError(
       'invalid_message',
@@ -1179,7 +1180,8 @@ export const fetchSpotilocalHealth = async (
       extraMetadata: json.capabilities.extraMetadata,
       passiveLyrics: json.capabilities.passiveLyrics,
       playbackControl: json.capabilities.playbackControl === true,
-      search: json.capabilities.search === true
+      search: json.capabilities.search === true,
+      lookup: json.capabilities.lookup === true
     }
   }
 }

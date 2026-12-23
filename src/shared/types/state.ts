@@ -35,6 +35,8 @@ export type {
   SpotilocalHistoryItem,
   SpotilocalImages,
   SpotilocalImageSize,
+  SpotilocalLookupMetaField,
+  SpotilocalLookupResponse,
   SpotilocalLyricLine,
   SpotilocalLyrics,
   SpotilocalMeta,

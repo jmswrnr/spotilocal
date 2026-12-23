@@ -2348,7 +2348,8 @@ describe('v3 client features, metadata decoding, and helpers', () => {
       extraMetadata: true,
       passiveLyrics: true,
       playbackControl: false,
-      search: false
+      search: false,
+      lookup: false
     })
   })
 

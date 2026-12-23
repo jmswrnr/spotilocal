@@ -51,6 +51,7 @@ import {
 } from './spotify/extended-metadata'
 import { SpotifyApiError } from './spotify/api-error'
 import { spotifyCommandController } from './spotify/commands'
+import { spotifyLookupService } from './spotify/lookup'
 import { spotifySearchClient } from './spotify/search'
 import { spotifySession } from './spotify/session'
 
@@ -1428,7 +1429,7 @@ const applyStrictControlCors: express.RequestHandler = (req, res, next) => {
       res,
       403,
       'forbidden_origin',
-      'Origin is not allowed for playback control or search (use localhost, OBS Local file, or a non-browser client)'
+      'Origin is not allowed for playback control, search, or lookup (use localhost, OBS Local file, or a non-browser client)'
     )
     return
   }
@@ -1487,7 +1488,8 @@ app.get('/health', (req, res) => {
       extraMetadata: Boolean(state.userSettings.allowExtraMetadata),
       passiveLyrics: true,
       playbackControl: Boolean(state.userSettings.allowPlaybackControl),
-      search: Boolean(state.userSettings.allowSearch)
+      search: Boolean(state.userSettings.allowSearch),
+      lookup: Boolean(state.userSettings.allowSearch || state.userSettings.allowExtraMetadata)
     }
   }
   res.json(payload)
@@ -1900,6 +1902,96 @@ app.get('/api/search', applyStrictControlCors, async (req, res) => {
 app.all('/api/search', applyStrictControlCors, (_req, res) => {
   res.setHeader('Allow', 'GET, OPTIONS')
   sendApiError(res, 405, 'method_not_allowed', 'Use GET /api/search')
+})
+
+// --- Catalog track lookup (`GET /api/lookup`) ---
+
+app.options('/api/lookup', applyStrictControlCors, (_req, res) => {
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS')
+  res.setHeader('Access-Control-Max-Age', '600')
+  res.sendStatus(204)
+})
+
+app.head('/api/lookup', applyStrictControlCors, (_req, res) => {
+  res.setHeader('Allow', 'GET, OPTIONS')
+  sendApiError(res, 405, 'method_not_allowed', 'Use GET /api/lookup')
+})
+
+app.get('/api/lookup', applyStrictControlCors, async (req, res) => {
+  const settings = applicationStore.getState().userSettings
+  if (!settings.allowSearch && !settings.allowExtraMetadata) {
+    sendApiError(
+      res,
+      403,
+      'feature_disabled',
+      'Track lookup requires Allow catalog search or Allow fetching extra metadata in Spotilocal Preferences'
+    )
+    return
+  }
+
+  if (res.destroyed || res.writableEnded) {
+    return
+  }
+
+  const abortController = new AbortController()
+  let settled = false
+  const cleanup = () => {
+    req.off?.('close', onReqClose)
+    res.off?.('close', onResClose)
+  }
+  const abortIfDisconnected = () => {
+    if (!settled && !abortController.signal.aborted) {
+      abortController.abort()
+    }
+  }
+  const onReqClose = () => {
+    if (!req.complete || res.destroyed) {
+      abortIfDisconnected()
+    }
+  }
+  const onResClose = () => {
+    if (!res.writableEnded) {
+      abortIfDisconnected()
+    }
+  }
+  req.on?.('close', onReqClose)
+  res.on?.('close', onResClose)
+
+  try {
+    const result = await spotifyLookupService.lookup(
+      {
+        uri: req.query?.uri,
+        meta: req.query?.meta,
+        waveformBins: req.query?.waveformBins
+      },
+      { signal: abortController.signal }
+    )
+    settled = true
+    cleanup()
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+      res.status(200).json(result)
+    }
+  } catch (error) {
+    settled = true
+    cleanup()
+    if (abortController.signal.aborted || res.destroyed || res.writableEnded) {
+      return
+    }
+    if (error instanceof SpotifyApiError) {
+      sendApiError(res, error.status, error.code, error.message, {
+        retryAfterMs: error.retryAfterMs,
+        upstreamStatus: error.upstreamStatus
+      })
+      return
+    }
+    logger.warn('web-widget', 'Unexpected error executing /api/lookup', error)
+    sendApiError(res, 502, 'upstream_error', 'Unexpected error executing track lookup')
+  }
+})
+
+app.all('/api/lookup', applyStrictControlCors, (_req, res) => {
+  res.setHeader('Allow', 'GET, OPTIONS')
+  sendApiError(res, 405, 'method_not_allowed', 'Use GET /api/lookup')
 })
 
 app.use((req, res, next) => {
@@ -2784,6 +2876,10 @@ extendedMetadataFetcher.setTrackV4HydrationHandler((entries) => {
   hydrateTracksFromV4Entries(entries, false)
 })
 
+spotifyLookupService.setTrackV4HydrationCallback((entityUri, decoded) => {
+  hydrateTracksFromV4Entries([{ entityUri, decoded }], false)
+})
+
 extendedMetadataCache.subscribe(() => {
   scheduleMetaBroadcast()
 })
@@ -3181,7 +3277,8 @@ applicationStore.subscribe(
   (state) => ({
     enableWebWidget: state.userSettings.enableWebWidget,
     allowPlaybackControl: state.userSettings.allowPlaybackControl,
-    allowSearch: state.userSettings.allowSearch
+    allowSearch: state.userSettings.allowSearch,
+    allowExtraMetadata: state.userSettings.allowExtraMetadata
   }),
   (next, prev) => {
     if (
@@ -3196,6 +3293,14 @@ applicationStore.subscribe(
     }
     if ((!next.enableWebWidget || !next.allowSearch) && prev.enableWebWidget && prev.allowSearch) {
       spotifySearchClient.reset()
+    }
+    const prevLookupEnabled = prev.enableWebWidget && (prev.allowSearch || prev.allowExtraMetadata)
+    const nextLookupEnabled = next.enableWebWidget && (next.allowSearch || next.allowExtraMetadata)
+    if (
+      (!nextLookupEnabled && prevLookupEnabled) ||
+      (!next.allowExtraMetadata && prev.allowExtraMetadata)
+    ) {
+      spotifyLookupService.reset()
     }
   },
   { equalityFn: shallow }

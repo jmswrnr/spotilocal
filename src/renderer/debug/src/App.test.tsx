@@ -20,7 +20,8 @@ const makeHealth = (
     extraMetadata: false,
     passiveLyrics: true,
     playbackControl: true,
-    search: true
+    search: true,
+    lookup: true
   },
   ...overrides
 })
@@ -128,7 +129,8 @@ describe('Debug widget device picker & control gates', () => {
         extraMetadata: false,
         passiveLyrics: true,
         playbackControl: false,
-        search: false
+        search: false,
+        lookup: false
       }
     })
     const disabledDerived = deriveDebugControlState(idleState, disabledCaps, idleSpeaker.id)
@@ -203,7 +205,8 @@ describe('Debug widget device picker & control gates', () => {
             extraMetadata: false,
             passiveLyrics: true,
             playbackControl: false,
-            search: false
+            search: false,
+            lookup: false
           }
         })}
       />

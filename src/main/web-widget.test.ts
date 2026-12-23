@@ -947,7 +947,8 @@ describe('web-widget HTTP & WebSocket server', () => {
       extraMetadata: true,
       passiveLyrics: true,
       playbackControl: false,
-      search: false
+      search: false,
+      lookup: true
     })
 
     // 1. Default HTTP /api/state omits `meta` completely
@@ -1060,7 +1061,8 @@ describe('web-widget HTTP & WebSocket server', () => {
       extraMetadata: false,
       passiveLyrics: true,
       playbackControl: false,
-      search: false
+      search: false,
+      lookup: false
     })
 
     // Closing sockets emits close cleanly without throwing
@@ -1986,7 +1988,8 @@ describe('web-widget HTTP & WebSocket server', () => {
         extraMetadata: true,
         passiveLyrics: true,
         playbackControl: false,
-        search: false
+        search: false,
+        lookup: true
       })
 
       const httpState = await fetchSpotilocalState({
@@ -4238,7 +4241,8 @@ describe('web-widget HTTP & WebSocket server', () => {
       extraMetadata: false,
       passiveLyrics: true,
       playbackControl: true,
-      search: true
+      search: true,
+      lookup: true
     })
 
     // 6. Non-JSON Content-Type -> 415 unsupported_media_type
@@ -4296,7 +4300,7 @@ describe('web-widget HTTP & WebSocket server', () => {
     )
     expect(okCmd.status).toBe(200)
     expect(JSON.parse(okCmd.body)).toEqual({ ok: true })
-    expect(execSpy).toHaveBeenCalledWith({ command: 'pause' })
+    expect(execSpy).toHaveBeenCalledWith({ command: 'pause' }, { signal: expect.any(AbortSignal) })
 
     const limitedCmd = await invokeExpress(
       app,
@@ -4461,7 +4465,8 @@ describe('web-widget HTTP & WebSocket server', () => {
       name: desk.name,
       type: desk.type,
       volume: desk.volume,
-      supportsVolume: true
+      supportsVolume: true,
+      isRestricted: false
     }
     applicationStore.setState({
       isStateHealthy: false,
@@ -4493,7 +4498,8 @@ describe('web-widget HTTP & WebSocket server', () => {
       name: speaker.name,
       type: speaker.type,
       volume: speaker.volume,
-      supportsVolume: true
+      supportsVolume: true,
+      isRestricted: false
     }
     applicationStore.setState({
       isStateHealthy: true,
@@ -4541,11 +4547,14 @@ describe('web-widget HTTP & WebSocket server', () => {
     )
     expect(transferRes.status).toBe(200)
     expect(JSON.parse(transferRes.body)).toEqual({ ok: true })
-    expect(execSpy).toHaveBeenCalledWith({
-      command: 'transfer',
-      deviceId: 'dev-speaker',
-      play: true
-    })
+    expect(execSpy).toHaveBeenCalledWith(
+      {
+        command: 'transfer',
+        deviceId: 'dev-speaker',
+        play: true
+      },
+      { signal: expect.any(AbortSignal) }
+    )
     execSpy.mockRestore()
 
     // 8. ?patches=false&devices=true&meta=colors preserves both devices & meta across meta broadcasts, and logout clears devices without leaking localDeviceId
@@ -4754,7 +4763,13 @@ describe('web-widget HTTP & WebSocket server', () => {
       isLoggedIn: true,
       isStateHealthy: true,
       currentTrackUri: 'spotify:track:prev',
-      device: { name: 'Old Speaker', type: 'speaker', volume: 0.5, supportsVolume: true },
+      device: {
+        name: 'Old Speaker',
+        type: 'speaker',
+        volume: 0.5,
+        supportsVolume: true,
+        isRestricted: false
+      },
       connectDevices: [
         {
           id: 'dev-1',
@@ -4777,7 +4792,13 @@ describe('web-widget HTTP & WebSocket server', () => {
     )
     wsDev.sent.length = 0
 
-    const newDevice = { name: 'New Speaker', type: 'speaker', volume: 0.7, supportsVolume: true }
+    const newDevice = {
+      name: 'New Speaker',
+      type: 'speaker',
+      volume: 0.7,
+      supportsVolume: true,
+      isRestricted: false
+    }
     const newConnectList = [
       {
         id: 'dev-2',
@@ -4836,5 +4857,165 @@ describe('web-widget HTTP & WebSocket server', () => {
       ;(electronApp as { isPackaged: boolean }).isPackaged = prevPackaged
       vi.unstubAllEnvs()
     }
+  })
+
+  it('serves GET /api/lookup (CORS, HEAD/POST 405, Option B gating, 404), returns { ok, uid } on queue_add, and streams state.restrictions over HTTP and WS', async () => {
+    const { spotifyCommandController } = await import('./spotify/commands')
+    const { spotifyLookupService } = await import('./spotify/lookup')
+    const { SpotifyApiError } = await import('./spotify/api-error')
+    const { applicationStore } = await import('./state')
+    const { getWebWidgetApp, getWebWidgetWss } = await import('./web-widget')
+    const app = getWebWidgetApp()
+    const wss = getWebWidgetWss()
+
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      isStateHealthy: true,
+      userSettings: {
+        ...s.userSettings,
+        enableWebWidget: true,
+        allowPlaybackControl: true,
+        allowSearch: false,
+        allowExtraMetadata: false
+      }
+    }))
+
+    // 1. Both search & extraMetadata OFF -> /health.capabilities.lookup is false & /api/lookup returns 403 feature_disabled
+    expect(JSON.parse((await invokeExpress(app, '/health')).body).capabilities.lookup).toBe(false)
+    const disabledLookup = await invokeExpress(
+      app,
+      '/api/lookup?uri=spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+      { origin: 'http://localhost:5173' }
+    )
+    expect(disabledLookup.status).toBe(403)
+    expect(JSON.parse(disabledLookup.body).error.code).toBe('feature_disabled')
+
+    // 2. Method & CORS guards on /api/lookup
+    const headLookup = await invokeExpress(
+      app,
+      '/api/lookup?uri=spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+      { origin: 'http://localhost:5173' },
+      'HEAD'
+    )
+    expect(headLookup.status).toBe(405)
+
+    const postLookup = await invokeExpress(
+      app,
+      '/api/lookup?uri=spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+      { origin: 'http://localhost:5173' },
+      'POST',
+      '{}'
+    )
+    expect(postLookup.status).toBe(405)
+    expect(JSON.parse(postLookup.body).error.code).toBe('method_not_allowed')
+
+    const blockedOriginLookup = await invokeExpress(
+      app,
+      '/api/lookup?uri=spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+      { origin: 'https://evil.example' }
+    )
+    expect(blockedOriginLookup.status).toBe(403)
+    expect(JSON.parse(blockedOriginLookup.body).error.code).toBe('forbidden_origin')
+    expect(JSON.parse(blockedOriginLookup.body).error.message).toContain('lookup')
+
+    const preflightLookup = await invokeExpress(
+      app,
+      '/api/lookup',
+      {
+        origin: 'http://localhost:5173',
+        'access-control-request-method': 'GET'
+      },
+      'OPTIONS'
+    )
+    expect(preflightLookup.status).toBe(204)
+
+    // 3. Option B enabled via allowSearch: /api/lookup succeeds and 404 maps cleanly
+    applicationStore.setState((s) => ({
+      userSettings: { ...s.userSettings, allowSearch: true }
+    }))
+    expect(JSON.parse((await invokeExpress(app, '/health')).body).capabilities.lookup).toBe(true)
+
+    const mockLookupItem = {
+      type: 'track' as const,
+      uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+      name: 'Never Gonna Give You Up',
+      durationMs: 213_573,
+      isLocal: false,
+      isExplicit: false,
+      canvas: null,
+      images: null,
+      album: { uri: 'spotify:album:1234', name: 'Whenever You Need Somebody', images: null },
+      artists: [{ uri: 'spotify:artist:5678', name: 'Rick Astley' }],
+      isPlayable: true
+    }
+    const lookupSpy = vi
+      .spyOn(spotifyLookupService, 'lookup')
+      .mockResolvedValueOnce({ item: mockLookupItem })
+      .mockRejectedValueOnce(
+        new SpotifyApiError(404, 'not_found', 'Track was not found on Spotify')
+      )
+
+    const okLookup = await invokeExpress(
+      app,
+      '/api/lookup?uri=spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+      { origin: 'http://localhost:5173' }
+    )
+    expect(okLookup.status).toBe(200)
+    expect(JSON.parse(okLookup.body)).toEqual({ item: mockLookupItem })
+
+    const notFoundLookup = await invokeExpress(
+      app,
+      '/api/lookup?uri=spotify:track:0000000000000000000000',
+      { origin: 'http://localhost:5173' }
+    )
+    expect(notFoundLookup.status).toBe(404)
+    expect(JSON.parse(notFoundLookup.body).error.code).toBe('not_found')
+    lookupSpy.mockRestore()
+
+    // 4. POST /api/command queue_add returns { ok: true, uid }
+    const execSpy = vi
+      .spyOn(spotifyCommandController, 'execute')
+      .mockResolvedValueOnce({ uid: 'q-confirmed-99' })
+    const qAddRes = await invokeExpress(
+      app,
+      '/api/command',
+      { origin: 'http://localhost:5173', 'content-type': 'application/json' },
+      'POST',
+      JSON.stringify({ command: 'queue_add', uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT' })
+    )
+    expect(qAddRes.status).toBe(200)
+    expect(JSON.parse(qAddRes.body)).toEqual({ ok: true, uid: 'q-confirmed-99' })
+    execSpy.mockRestore()
+
+    // 5. state.restrictions is exposed in HTTP /api/state and patched live over WS (even while unhealthy)
+    const ws = new FakeClientSocket()
+    wss.clients.add(ws as unknown as WebSocket)
+    wss.emit('connection', ws as unknown as WebSocket, { url: '/' } as http.IncomingMessage)
+    const initialSnap = JSON.parse(ws.sent[0])
+    expect(initialSnap.value.restrictions.disallowAddToQueue).toBe(false)
+    ws.sent.length = 0
+
+    const restrictedFlags = {
+      disallowSeeking: false,
+      disallowTogglingShuffle: false,
+      disallowSmartShuffle: true,
+      disallowTogglingRepeatContext: false,
+      disallowTogglingRepeatTrack: false,
+      disallowAddToQueue: true,
+      disallowSetQueue: true
+    }
+    applicationStore.setState({
+      isStateHealthy: false,
+      playerRestrictions: restrictedFlags,
+      restrictions: restrictedFlags
+    })
+    expect(ws.sent).toHaveLength(1)
+    expect(JSON.parse(ws.sent[0])).toEqual({
+      command: 'patch',
+      value: { restrictions: restrictedFlags }
+    })
+    const httpState = JSON.parse((await invokeExpress(app, '/api/state')).body)
+    expect(httpState.restrictions).toEqual(restrictedFlags)
+    wss.clients.clear()
   })
 })
