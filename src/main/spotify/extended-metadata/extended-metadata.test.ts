@@ -55,6 +55,7 @@ import {
   decodeVisualIdentity,
   decodeVocalActivity,
   encodeBeatsWire,
+  EXT_ALBUM_V4,
   EXT_AUDIO_ATTRIBUTES_V2,
   EXT_CANVAS_V1,
   EXT_IDENTITY_TRAIT,
@@ -493,7 +494,10 @@ describe('Extended metadata protobuf & lyrics decoders', () => {
       popularity: 84,
       isrc: 'GBARL9300135',
       languages: ['en', 'fr'],
-      canonicalUri: 'spotify:track:canonical123'
+      canonicalUri: 'spotify:track:canonical123',
+      originalTitle: null,
+      versionTitle: null,
+      isPlayable: null
     })
 
     // 183 PUBLISHING_METADATA_TRAIT (field 1=releaseDate[3=day], 4=copyrights)
@@ -527,7 +531,10 @@ describe('Extended metadata protobuf & lyrics decoders', () => {
     ).toEqual({
       name: 'Whenever You Need Somebody',
       label: 'RCA',
-      upc: '0078635682229'
+      upc: '0078635682229',
+      discCount: null,
+      originalTitle: null,
+      versionTitle: null
     })
 
     // 182 CONSUMPTION_EXPERIENCE_TRAIT
@@ -2998,5 +3005,363 @@ describe('ExtendedMetadataFetcher', () => {
     const noPassiveUri = 'spotify:track:canvas-only-null'
     cache.setLightKind(noPassiveUri, EXT_CANVAS_V1, null, { source: 'active', now: 3_000 })
     expect(cache.getTrackCanvas(noPassiveUri)).toBeNull()
+  })
+
+  it('decodes track originalTitle/versionTitle/isPlayable, album discCount/originalTitle/versionTitle, and unifies fetcher onto SpotifySessionStore', async () => {
+    // 1. Track V4: direct files -> isPlayable: true, originalTitle + versionTitle
+    const playableTrackBytes = concatBytes(
+      pbString(2, 'One More Time - Radio Edit'),
+      pbMessage(12, pbBytes(1, new Uint8Array(20))),
+      pbString(27, 'One More Time'),
+      pbString(28, 'Radio Edit')
+    )
+    expect(decodeTrackV4(playableTrackBytes)).toMatchObject({
+      originalTitle: 'One More Time',
+      versionTitle: 'Radio Edit',
+      isPlayable: true
+    })
+
+    // 2. Track V4: blocked (empty countries_allowed) + playable alternative -> isPlayable: true
+    const relinkedTrackBytes = concatBytes(
+      pbString(2, 'Speak To Me'),
+      pbMessage(11, pbString(2, '')),
+      pbMessage(13, pbMessage(12, pbBytes(1, new Uint8Array(20))))
+    )
+    expect(decodeTrackV4(relinkedTrackBytes)?.isPlayable).toBe(true)
+
+    // 3. Track V4: blocked (empty countries_allowed) with NO alternatives -> isPlayable: false
+    const unplayableTrackBytes = concatBytes(pbString(2, 'Japan'), pbMessage(11, pbString(2, '')))
+    expect(decodeTrackV4(unplayableTrackBytes)?.isPlayable).toBe(false)
+
+    // 4. Album V4: discCount (count of tag 11), originalTitle (18), versionTitle (19)
+    const albumBytes = concatBytes(
+      pbString(2, 'Discovery (Deluxe Edition)'),
+      pbMessage(11, pbSint32(1, 1)),
+      pbMessage(11, pbSint32(1, 2)),
+      pbString(18, 'Discovery'),
+      pbString(19, 'Deluxe Edition')
+    )
+    const decodedAlbum = decodeAlbumV4(albumBytes)
+    expect(decodedAlbum).toMatchObject({
+      name: 'Discovery (Deluxe Edition)',
+      discCount: 2,
+      originalTitle: 'Discovery',
+      versionTitle: 'Deluxe Edition'
+    })
+
+    // 5. Cache surfaces all 5 new fields through getTrackCatalog and getAlbumMeta
+    const cache = new ExtendedMetadataCache()
+    cache.setLightKind('spotify:track:meta5', EXT_TRACK_V4, decodeTrackV4(playableTrackBytes), {
+      source: 'active',
+      now: 1_000
+    })
+    expect(cache.getTrackCatalog('spotify:track:meta5')).toMatchObject({
+      originalTitle: 'One More Time',
+      versionTitle: 'Radio Edit'
+    })
+    cache.setLightKind('spotify:album:meta5', EXT_ALBUM_V4, decodedAlbum, {
+      source: 'active',
+      now: 1_000
+    })
+    expect(cache.getAlbumMeta('spotify:album:meta5')).toMatchObject({
+      discCount: 2,
+      originalTitle: 'Discovery',
+      versionTitle: 'Deluxe Edition'
+    })
+
+    // 6. Fetcher unified with SpotifySessionStore uses spclientOrigin + headers and triggers auth recovery on 401
+    const { SpotifySessionStore } = await import('../session')
+    const session = new SpotifySessionStore()
+    session.setSpclientOrigin('https://guc3-spclient.spotify.com')
+    session.setAccessToken('unified-token-1234567890', { source: 'api-token' })
+    session.setClientToken('unified-ctok-1234567890', { source: 'clienttoken' })
+    const onAuthRecover = vi.fn(() => true)
+    session.setAuthRecoveryHandler(onAuthRecover)
+
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+
+    let capturedUrl = ''
+    let capturedHeaders: Record<string, string> = {}
+    const customFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      capturedUrl = url
+      capturedHeaders = (init?.headers ?? {}) as Record<string, string>
+      return makeBinaryResponse(new Uint8Array(0), { status: 401 })
+    })
+    const fetcher = new ExtendedMetadataFetcher(cache, customFetch, undefined, session)
+    await fetcher.fetchOneShotDemand({
+      tracks: [
+        {
+          exposedUri: 'spotify:track:unified401',
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: ['spotify:track:unified401']
+    })
+
+    expect(capturedUrl).toBe(
+      'https://guc3-spclient.spotify.com/extended-metadata/v0/extended-metadata'
+    )
+    expect(capturedHeaders.Authorization).toBe('Bearer unified-token-1234567890')
+    expect(capturedHeaders['client-token']).toBe('unified-ctok-1234567890')
+    expect(session.isAccessTokenUsable()).toBe(false)
+    expect(onAuthRecover).toHaveBeenCalledTimes(1)
+  })
+
+  it('handles multi-restriction Track V4 playability, skips doomed expired fetches, and avoids spurious 401 backoff when token already rotated', async () => {
+    // 1. Multi-restriction Track V4 (empty countries_allowed for free + non-empty countries_allowed
+    //    for subscription + audio file) decodes isPlayable: true, both directly and on relink alt
+    const multiRestrictionPlayable = concatBytes(
+      pbString(2, 'Premium Only Track'),
+      pbMessage(11, pbString(2, '')),
+      pbMessage(11, pbString(2, 'USGBCA')),
+      pbMessage(12, pbBytes(1, new Uint8Array(20)))
+    )
+    expect(decodeTrackV4(multiRestrictionPlayable)?.isPlayable).toBe(true)
+
+    const multiRestrictionAlt = concatBytes(
+      pbString(2, 'Blocked Primary'),
+      pbMessage(11, pbString(2, '')),
+      pbMessage(
+        13,
+        concatBytes(
+          pbMessage(11, pbString(2, '')),
+          pbMessage(11, pbString(2, 'US')),
+          pbMessage(12, pbBytes(1, new Uint8Array(20)))
+        )
+      )
+    )
+    expect(decodeTrackV4(multiRestrictionAlt)?.isPlayable).toBe(true)
+
+    // 2. Fetcher: already-expired token triggers auth recovery without firing doomed HTTP request
+    const { SpotifySessionStore } = await import('../session')
+    const now = Date.now()
+    const expiredSession = new SpotifySessionStore()
+    expiredSession.setAccessToken('expired-fetcher-token-1234', {
+      source: 'api-token',
+      expiresAtMs: now - 5_000
+    })
+    const onRecoverExpired = vi.fn(() => true)
+    expiredSession.setAuthRecoveryHandler(onRecoverExpired)
+
+    applicationStore.setState((s) => ({
+      isLoggedIn: true,
+      userSettings: { ...s.userSettings, enableWebWidget: true, allowExtraMetadata: true }
+    }))
+
+    const cache = new ExtendedMetadataCache()
+    const expiredFetch = vi.fn()
+    const expiredFetcher = new ExtendedMetadataFetcher(
+      cache,
+      expiredFetch,
+      undefined,
+      expiredSession
+    )
+    await expiredFetcher.fetchOneShotDemand({
+      tracks: [
+        {
+          exposedUri: 'spotify:track:doomedExpired',
+          itemType: 'track',
+          isLocal: false,
+          fields: new Set(['audio']),
+          priority: 'high'
+        }
+      ],
+      albums: [],
+      artists: [],
+      context: null,
+      pinnedUris: ['spotify:track:doomedExpired']
+    })
+    expect(expiredFetch).not.toHaveBeenCalled()
+    expect(onRecoverExpired).toHaveBeenCalledTimes(1)
+
+    // 3. Fetcher: 401 on an already-rotated token does NOT trigger auth recovery or 30s auth backoff
+    vi.useFakeTimers()
+    try {
+      const rotSession = new SpotifySessionStore()
+      rotSession.setAccessToken('old-fetcher-token-1234567890', {
+        source: 'api-token',
+        expiresAtMs: Date.now() + 3_600_000
+      })
+      const onRecoverRot = vi.fn(() => true)
+      rotSession.setAuthRecoveryHandler(onRecoverRot)
+
+      const rotCache = new ExtendedMetadataCache()
+      let fetchCalls = 0
+      const rotFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+        fetchCalls += 1
+        const auth = (init?.headers as Record<string, string>)?.Authorization
+        if (auth === 'Bearer old-fetcher-token-1234567890') {
+          // Simulate a natural token rotation arriving while the older request was in flight
+          rotSession.setAccessToken('fresh-fetcher-token-1234567890', {
+            source: 'api-token',
+            expiresAtMs: Date.now() + 3_600_000
+          })
+          return makeBinaryResponse(new Uint8Array(0), { status: 401 })
+        }
+        return makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_AUDIO_ATTRIBUTES_V2,
+              entityUri: 'spotify:track:rotated401',
+              statusCode: 200,
+              value: pbFloat64(1, 128)
+            }
+          ])
+        )
+      })
+      const rotFetcher = new ExtendedMetadataFetcher(rotCache, rotFetch, undefined, rotSession)
+      rotFetcher.setDemand({
+        tracks: [
+          {
+            exposedUri: 'spotify:track:rotated401',
+            itemType: 'track',
+            isLocal: false,
+            fields: new Set(['audio']),
+            priority: 'high'
+          }
+        ],
+        albums: [],
+        artists: [],
+        context: null,
+        pinnedUris: ['spotify:track:rotated401']
+      })
+
+      await vi.advanceTimersByTimeAsync(200)
+      expect(fetchCalls).toBe(2)
+      expect(onRecoverRot).not.toHaveBeenCalled()
+      expect(rotCache.getTrackAudio('spotify:track:rotated401')?.bpm).toBeCloseTo(128)
+      rotFetcher.resetSession({ wipeToken: true })
+
+      // 4. Fetcher: 403 client-token rejection marks clientToken rejected, triggers recovery,
+      //    arms backoffTimer, and immediately recovers when a fresh clientToken arrives
+      const ct403Session = new SpotifySessionStore()
+      ct403Session.setAccessToken('same-access-tok-123456', {
+        source: 'api-token',
+        expiresAtMs: Date.now() + 3_600_000
+      })
+      ct403Session.setClientToken('stale-fetcher-ctok-111', { source: 'header' })
+      const onCt403Recover = vi.fn(() => true)
+      ct403Session.setAuthRecoveryHandler(onCt403Recover)
+
+      const ct403Cache = new ExtendedMetadataCache()
+      let ct403Calls = 0
+      const ct403Fetch = vi.fn(async (_url: string, init?: RequestInit) => {
+        ct403Calls += 1
+        const ctok = (init?.headers as Record<string, string>)?.['client-token']
+        if (ctok === 'stale-fetcher-ctok-111') {
+          return new Response('{"error":"Invalid client-token"}', { status: 403 })
+        }
+        return makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_AUDIO_ATTRIBUTES_V2,
+              entityUri: 'spotify:track:ct403Recover',
+              statusCode: 200,
+              value: pbFloat64(1, 132)
+            }
+          ])
+        )
+      })
+      const ct403Fetcher = new ExtendedMetadataFetcher(
+        ct403Cache,
+        ct403Fetch,
+        undefined,
+        ct403Session
+      )
+      ct403Fetcher.setDemand({
+        tracks: [
+          {
+            exposedUri: 'spotify:track:ct403Recover',
+            itemType: 'track',
+            isLocal: false,
+            fields: new Set(['audio']),
+            priority: 'high'
+          }
+        ],
+        albums: [],
+        artists: [],
+        context: null,
+        pinnedUris: ['spotify:track:ct403Recover']
+      })
+
+      await vi.advanceTimersByTimeAsync(50)
+      expect(ct403Calls).toBe(1)
+      expect(ct403Session.getSnapshot().clientToken).toBeNull()
+      expect(onCt403Recover).toHaveBeenCalledTimes(1)
+
+      // Fresh clientToken arrives (same accessToken!) -> clears 30s auth backoff and retries immediately
+      ct403Session.setClientToken('fresh-fetcher-ctok-222', {
+        source: 'clienttoken',
+        expiresAtMs: Date.now() + 3_600_000
+      })
+      await vi.advanceTimersByTimeAsync(50)
+      expect(ct403Calls).toBe(2)
+      expect(ct403Cache.getTrackAudio('spotify:track:ct403Recover')?.bpm).toBeCloseTo(132)
+      ct403Fetcher.resetSession({ wipeToken: true })
+
+      // 5. Fetcher: generic 403 arms 30s backoffTimer so permanent demand retries instead of dropping forever
+      const gen403Session = new SpotifySessionStore()
+      gen403Session.setAccessToken('gen403-access-tok-1234', {
+        source: 'api-token',
+        expiresAtMs: Date.now() + 3_600_000
+      })
+      const gen403Cache = new ExtendedMetadataCache()
+      let gen403Calls = 0
+      const gen403Fetch = vi.fn(async () => {
+        gen403Calls += 1
+        if (gen403Calls === 1) {
+          return new Response('forbidden', { status: 403 })
+        }
+        return makeBinaryResponse(
+          buildBatchedResponse([
+            {
+              kind: EXT_AUDIO_ATTRIBUTES_V2,
+              entityUri: 'spotify:track:gen403Retry',
+              statusCode: 200,
+              value: pbFloat64(1, 118)
+            }
+          ])
+        )
+      })
+      const gen403Fetcher = new ExtendedMetadataFetcher(
+        gen403Cache,
+        gen403Fetch,
+        undefined,
+        gen403Session
+      )
+      gen403Fetcher.setDemand({
+        tracks: [
+          {
+            exposedUri: 'spotify:track:gen403Retry',
+            itemType: 'track',
+            isLocal: false,
+            fields: new Set(['audio']),
+            priority: 'high'
+          }
+        ],
+        albums: [],
+        artists: [],
+        context: null,
+        pinnedUris: ['spotify:track:gen403Retry']
+      })
+
+      await vi.advanceTimersByTimeAsync(50)
+      expect(gen403Calls).toBe(1)
+      await vi.advanceTimersByTimeAsync(30_200)
+      expect(gen403Calls).toBe(2)
+      expect(gen403Cache.getTrackAudio('spotify:track:gen403Retry')?.bpm).toBeCloseTo(118)
+      gen403Fetcher.resetSession({ wipeToken: true })
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

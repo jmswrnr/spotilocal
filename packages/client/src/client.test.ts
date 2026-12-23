@@ -1794,7 +1794,10 @@ describe('v3 client features, metadata decoding, and helpers', () => {
             upc: '123',
             copyrights: [],
             trackCount: 10,
-            totalDurationMs: 2_000_000
+            discCount: 1,
+            totalDurationMs: 2_000_000,
+            originalTitle: null,
+            versionTitle: null
           }
         },
         artists: {},
@@ -2064,7 +2067,10 @@ describe('v3 client features, metadata decoding, and helpers', () => {
             upc: '012345678905',
             copyrights: ['1987 RCA'],
             trackCount: 10,
-            totalDurationMs: 2_000_000
+            discCount: 1,
+            totalDurationMs: 2_000_000,
+            originalTitle: null,
+            versionTitle: null
           }
         },
         artists: {

@@ -432,6 +432,8 @@ export type SpotilocalTrackCatalogMeta = {
   durationMs: number | null
   languages: string[]
   canonicalUri: string | null
+  originalTitle: string | null
+  versionTitle: string | null
 }
 
 /**
@@ -546,6 +548,9 @@ export interface SpotilocalAlbumMeta {
   copyrights: string[]
   trackCount: number | null
   totalDurationMs: number | null
+  discCount: number | null
+  originalTitle: string | null
+  versionTitle: string | null
 }
 
 export interface SpotilocalArtistMeta {

@@ -87,6 +87,22 @@ export type DecodedTrackV4Info = {
   }>
 }
 
+export type DecodedTrackV4LookupInfo = {
+  uri: string | null
+  name: string
+  explicit: boolean
+  durationMs: number | null
+  album: {
+    uri: string | null
+    name: string
+    images: DecodedTrackV4Image[]
+  }
+  artists: Array<{
+    uri: string
+    name: string
+  }>
+}
+
 export type DecodedTrackV4 = {
   label: string | null
   releaseDate: DecodedReleaseDate | null
@@ -97,13 +113,20 @@ export type DecodedTrackV4 = {
   isrc: string | null
   languages: string[]
   canonicalUri: string | null
+  originalTitle: string | null
+  versionTitle: string | null
+  isPlayable: boolean | null
   trackInfo?: DecodedTrackV4Info
+  lookupTrackInfo?: DecodedTrackV4LookupInfo
 }
 
 export type DecodedAlbumV4 = {
   name: string | null
   label: string | null
   upc: string | null
+  discCount: number | null
+  originalTitle: string | null
+  versionTitle: string | null
 }
 
 export type DecodedPublishingMetadata = {
@@ -847,7 +870,9 @@ export const hasTrackV4Catalog = (t4: DecodedTrackV4 | null | undefined): t4 is 
       t4.popularity !== null ||
       t4.isrc !== null ||
       t4.languages.length > 0 ||
-      t4.canonicalUri !== null)
+      t4.canonicalUri !== null ||
+      t4.originalTitle !== null ||
+      t4.versionTitle !== null)
   )
 
 export const gidToSpotifyUri = (
@@ -996,6 +1021,50 @@ const decodeExternalId = (reader: ProtoReader): { type: string; id: string } | n
   return type && id ? { type, id } : null
 }
 
+const classifyAllowedCountriesRestriction = (
+  reader: ProtoReader
+): 'empty' | 'non-empty' | 'none' => {
+  let result: 'empty' | 'non-empty' | 'none' = 'none'
+  while (reader.hasMore()) {
+    const tag = reader.readTag()
+    if (!tag) break
+    // spotify.metadata.Restriction field 2 = countries_allowed (empty string = blocked in market)
+    if (tag.fieldNumber === 2 && tag.wireType === 2) {
+      const bytes = reader.readBytes()
+      result = bytes.byteLength === 0 ? 'empty' : 'non-empty'
+    } else {
+      reader.skipField(tag.wireType)
+    }
+  }
+  return result
+}
+
+const isAlternativeTrackPlayable = (reader: ProtoReader): boolean => {
+  let fileCount = 0
+  let sawEmptyAllowedCountries = false
+  let sawNonEmptyAllowedCountries = false
+  while (reader.hasMore()) {
+    const tag = reader.readTag()
+    if (!tag) break
+    if (tag.fieldNumber === 11 && tag.wireType === 2) {
+      const restriction = classifyAllowedCountriesRestriction(reader.readSubReader())
+      if (restriction === 'empty') {
+        sawEmptyAllowedCountries = true
+      } else if (restriction === 'non-empty') {
+        sawNonEmptyAllowedCountries = true
+      }
+    } else if (tag.fieldNumber === 12 && tag.wireType === 2) {
+      // Only count format entry presence; do not retain or expose any audio file identifiers.
+      reader.skipField(tag.wireType)
+      fileCount += 1
+    } else {
+      reader.skipField(tag.wireType)
+    }
+  }
+  const blockedByRestriction = sawEmptyAllowedCountries && !sawNonEmptyAllowedCountries
+  return fileCount > 0 && !blockedByRestriction
+}
+
 export const decodeTrackV4 = (bytes: Uint8Array): DecodedTrackV4 | null => {
   const reader = new ProtoReader(bytes)
   let trackUri: string | null = null
@@ -1015,6 +1084,12 @@ export const decodeTrackV4 = (bytes: Uint8Array): DecodedTrackV4 | null => {
   let isrc: string | null = null
   const languageSet = new Set<string>()
   let canonicalUri: string | null = null
+  let originalTitle: string | null = null
+  let versionTitle: string | null = null
+  let ownFileCount = 0
+  let ownSawEmptyAllowedCountries = false
+  let ownSawNonEmptyAllowedCountries = false
+  let hasPlayableAlternative = false
   let hasAny = false
 
   while (reader.hasMore()) {
@@ -1084,12 +1159,33 @@ export const decodeTrackV4 = (bytes: Uint8Array): DecodedTrackV4 | null => {
         isrc = ext.id
         hasAny = true
       }
+    } else if (tag.fieldNumber === 11 && tag.wireType === 2) {
+      const restriction = classifyAllowedCountriesRestriction(reader.readSubReader())
+      if (restriction === 'empty') {
+        ownSawEmptyAllowedCountries = true
+      } else if (restriction === 'non-empty') {
+        ownSawNonEmptyAllowedCountries = true
+      }
+    } else if (tag.fieldNumber === 12 && tag.wireType === 2) {
+      // Only count format entry presence; do not retain or expose any audio file identifiers.
+      reader.skipField(tag.wireType)
+      ownFileCount += 1
+    } else if (tag.fieldNumber === 13 && tag.wireType === 2) {
+      if (isAlternativeTrackPlayable(reader.readSubReader())) {
+        hasPlayableAlternative = true
+      }
     } else if (tag.fieldNumber === 22 && tag.wireType === 2) {
       const lang = reader.readString().trim()
       if (lang) {
         languageSet.add(lang)
         hasAny = true
       }
+    } else if (tag.fieldNumber === 27 && tag.wireType === 2) {
+      originalTitle = reader.readString().trim() || null
+      if (originalTitle) hasAny = true
+    } else if (tag.fieldNumber === 28 && tag.wireType === 2) {
+      versionTitle = reader.readString().trim() || null
+      if (versionTitle) hasAny = true
     } else if (tag.fieldNumber === 36 && tag.wireType === 2) {
       canonicalUri = reader.readString().trim() || null
       if (canonicalUri) hasAny = true
@@ -1115,7 +1211,30 @@ export const decodeTrackV4 = (bytes: Uint8Array): DecodedTrackV4 | null => {
         }
       : undefined
 
-  if (!hasAny && !trackInfo) {
+  const lookupTrackInfo: DecodedTrackV4LookupInfo | undefined = trackName
+    ? {
+        uri: trackUri,
+        name: trackName,
+        explicit: explicit === true,
+        durationMs,
+        album: {
+          uri: albumUri,
+          name: albumName,
+          images: albumImages
+        },
+        artists
+      }
+    : undefined
+
+  const ownBlockedByRestriction = ownSawEmptyAllowedCountries && !ownSawNonEmptyAllowedCountries
+  const isPlayable: boolean | null =
+    (ownFileCount > 0 && !ownBlockedByRestriction) || hasPlayableAlternative
+      ? true
+      : ownBlockedByRestriction || Boolean(lookupTrackInfo)
+        ? false
+        : null
+
+  if (!hasAny && !trackInfo && !lookupTrackInfo) {
     return null
   }
   return {
@@ -1128,7 +1247,11 @@ export const decodeTrackV4 = (bytes: Uint8Array): DecodedTrackV4 | null => {
     isrc,
     languages: Array.from(languageSet),
     canonicalUri,
-    ...(trackInfo ? { trackInfo } : {})
+    originalTitle,
+    versionTitle,
+    isPlayable,
+    ...(trackInfo ? { trackInfo } : {}),
+    ...(lookupTrackInfo ? { lookupTrackInfo } : {})
   }
 }
 
@@ -1140,6 +1263,9 @@ export const decodeAlbumV4 = (bytes: Uint8Array): DecodedAlbumV4 | null => {
   let label: string | null = null
   let upc: string | null = null
   let ean: string | null = null
+  let discEntries = 0
+  let originalTitle: string | null = null
+  let versionTitle: string | null = null
 
   while (reader.hasMore()) {
     const tag = reader.readTag()
@@ -1155,16 +1281,24 @@ export const decodeAlbumV4 = (bytes: Uint8Array): DecodedAlbumV4 | null => {
       } else if (ext?.type === 'ean' && !ean) {
         ean = ext.id
       }
+    } else if (tag.fieldNumber === 11 && tag.wireType === 2) {
+      reader.skipField(tag.wireType)
+      discEntries += 1
+    } else if (tag.fieldNumber === 18 && tag.wireType === 2) {
+      originalTitle = reader.readString().trim() || null
+    } else if (tag.fieldNumber === 19 && tag.wireType === 2) {
+      versionTitle = reader.readString().trim() || null
     } else {
       reader.skipField(tag.wireType)
     }
   }
 
   const finalUpc = upc ?? ean
-  if (!name && !label && !finalUpc) {
+  const discCount = discEntries > 0 ? discEntries : null
+  if (!name && !label && !finalUpc && discCount === null && !originalTitle && !versionTitle) {
     return null
   }
-  return { name, label, upc: finalUpc }
+  return { name, label, upc: finalUpc, discCount, originalTitle, versionTitle }
 }
 
 // --- 183: PUBLISHING_METADATA_TRAIT ---

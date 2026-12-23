@@ -677,7 +677,9 @@ export class ExtendedMetadataCache {
       trackNumber: t4?.trackNumber ?? null,
       durationMs: t4?.durationMs ?? null,
       languages: t4?.languages ?? [],
-      canonicalUri: t4?.canonicalUri ?? null
+      canonicalUri: t4?.canonicalUri ?? null,
+      originalTitle: t4?.originalTitle ?? null,
+      versionTitle: t4?.versionTitle ?? null
     }
     bucket.memoCatalog = { k10, k183, value }
     return value
@@ -745,7 +747,9 @@ export class ExtendedMetadataCache {
       trackNumber: t4?.trackNumber ?? null,
       durationMs: t4?.durationMs ?? null,
       languages: t4?.languages ?? [],
-      canonicalUri: t4?.canonicalUri ?? null
+      canonicalUri: t4?.canonicalUri ?? null,
+      originalTitle: t4?.originalTitle ?? null,
+      versionTitle: t4?.versionTitle ?? null
     }
     if (primaryBucket) {
       primaryBucket.memoCatalog = { k10, k183, value }
@@ -846,7 +850,10 @@ export class ExtendedMetadataCache {
         upc: a4?.upc ?? null,
         copyrights: pub?.copyrights ?? [],
         trackCount: list?.trackCount ?? null,
-        totalDurationMs: dur
+        totalDurationMs: dur,
+        discCount: a4?.discCount ?? null,
+        originalTitle: a4?.originalTitle ?? null,
+        versionTitle: a4?.versionTitle ?? null
       }
     }
     bucket.memoAlbum = { sig, value }
