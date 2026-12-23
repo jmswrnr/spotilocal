@@ -51,6 +51,15 @@ const makeTrackState = (overrides: Partial<SpotilocalState> = {}): SpotilocalSta
   isTransitionPreview: false,
   shuffleMode: 'off',
   repeatMode: 'off',
+  restrictions: {
+    disallowSeeking: false,
+    disallowTogglingShuffle: false,
+    disallowSmartShuffle: false,
+    disallowTogglingRepeatContext: false,
+    disallowTogglingRepeatTrack: false,
+    disallowAddToQueue: false,
+    disallowSetQueue: false
+  },
   positionMs: 10_000,
   durationMs: 100_000,
   playbackSpeed: 1,

@@ -1,5 +1,6 @@
 import {
   ApplicationState,
+  DEFAULT_PLAYBACK_RESTRICTIONS,
   RemoteApplicationState,
   SettingsWindowMode,
   SPOTILOCAL_SCHEMA_VERSION,
@@ -35,6 +36,7 @@ export const userStateSlice = (state: RemoteApplicationState): UserExposedState 
   lastUpdatedAt: state.lastUpdatedAt,
   context: state.context,
   device: state.device,
+  restrictions: state.restrictions,
   current: state.current,
   transition: state.transition,
   queue: state.queue,
@@ -133,6 +135,7 @@ export const applicationStore = create<ApplicationState>()(
     lastUpdatedAt: null,
     context: null,
     device: null,
+    restrictions: DEFAULT_PLAYBACK_RESTRICTIONS,
     activeDeviceId: null,
     connectDevices: [],
     connectDeviceAliasMap: {},

@@ -327,6 +327,8 @@ export type SpotilocalDevice = {
   volume: number | null
   /** False on hardware-only / fixed-volume targets (e.g. iOS, AirPlay). */
   supportsVolume: boolean
+  /** True when Spotify restricts remote playback control on this device. */
+  isRestricted: boolean
 }
 
 export type SpotilocalConnectDevice = SpotilocalDevice & {
@@ -334,8 +336,27 @@ export type SpotilocalConnectDevice = SpotilocalDevice & {
   id: string
   /** True when this device is the currently active Spotify Connect playback target. */
   isActive: boolean
-  /** True when Spotify restricts remote playback control on this device. */
-  isRestricted: boolean
+}
+
+/**
+ * Active Spotify playback context restrictions enforced by `POST /api/command`
+ * (`409 command_restricted`).
+ */
+export type SpotilocalPlaybackRestrictions = {
+  /** Blocks `seek`. */
+  disallowSeeking: boolean
+  /** Blocks `setShuffle` (all modes). */
+  disallowTogglingShuffle: boolean
+  /** Blocks `setShuffle('smart')`. */
+  disallowSmartShuffle: boolean
+  /** Blocks `setRepeat('context')`. */
+  disallowTogglingRepeatContext: boolean
+  /** Blocks `setRepeat('track')`. */
+  disallowTogglingRepeatTrack: boolean
+  /** Blocks `queue.add()` with default `position: 'end'`. */
+  disallowAddToQueue: boolean
+  /** Blocks `queue.add()` with `front`/`beforeUid`/`afterUid`, plus `queue.move`, `queue.remove`, and `queue.clear`. */
+  disallowSetQueue: boolean
 }
 
 // --- Extended metadata (`state.meta`) ---
@@ -630,6 +651,8 @@ export interface SpotilocalState {
    * Omitted when the client did not opt in (`?devices=true`); returns `[]` when *Allow playback control* is disabled.
    */
   devices?: SpotilocalConnectDevice[]
+  /** Active Spotify playback context restrictions (1:1 with `POST /api/command` `409 command_restricted`). */
+  restrictions: SpotilocalPlaybackRestrictions
   current: SpotilocalCurrent | null
   /**
    * Scheduled (`upcoming`) or live (`active`) Mix/Crossfade transition, or `null`.
@@ -708,7 +731,15 @@ export type SpotilocalCommand =
   | { command: 'set_shuffle'; mode: SpotilocalShuffleMode }
   | { command: 'set_repeat'; mode: SpotilocalRepeatMode }
   | { command: 'transfer'; deviceId: string; play?: boolean }
-  | ({ command: 'queue_add'; uri: string } & (
+  | ({
+      command: 'queue_add'
+      uri: string
+      /**
+       * Whether to wait (up to 10 s) for Spotify to confirm the queued item's `uid` (default `true`).
+       * Pass `false` for instant fire-and-forget once Spotify accepts the command.
+       */
+      waitForUid?: boolean
+    } & (
       | { position?: SpotilocalQueuePosition; beforeUid?: never; afterUid?: never }
       | { beforeUid: string; position?: never; afterUid?: never }
       | { afterUid: string; position?: never; beforeUid?: never }
@@ -717,8 +748,17 @@ export type SpotilocalCommand =
   | { command: 'queue_remove'; uid: string }
   | { command: 'queue_clear' }
 
+export type SpotilocalQueueAddResult = {
+  /**
+   * Confirmed queue item `uid` from Spotify, or `null` if unavailable (e.g. appended beyond
+   * Spotify Connect's rolling visible queue window, or the active device did not echo within 10 s).
+   */
+  uid: string | null
+}
+
 export type SpotilocalCommandResponse = {
   ok: true
+  uid?: string | null
 }
 
 export type SpotilocalSearchTrack = SpotilocalTrack & {

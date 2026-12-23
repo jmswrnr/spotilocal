@@ -311,7 +311,13 @@ describe('SpotifyCommandController', () => {
 
     store.setState({
       activeDeviceId: 'dev-1234567890',
-      device: { name: 'iPhone', type: 'smartphone', volume: null, supportsVolume: false }
+      device: {
+        name: 'iPhone',
+        type: 'smartphone',
+        volume: null,
+        supportsVolume: false,
+        isRestricted: false
+      }
     })
     await expect(ctrl.execute({ command: 'set_volume', volume: 0.5 })).rejects.toMatchObject({
       status: 409,
@@ -479,12 +485,17 @@ describe('SpotifyCommandController', () => {
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
       const parsed = JSON.parse(String(init?.body))
       sentCommands.push(parsed.command)
-      // Simulate Dealer WS advancing queueRevision shortly after set_queue
+      // Simulate Dealer WS advancing queueRevision shortly after set_queue and stamping UIDs on new items
       setTimeout(() => {
         if (parsed.command.endpoint === 'set_queue') {
+          const stamped = (parsed.command.next_tracks as ContextTrack[]).map((t, idx) =>
+            t.provider === 'queue' && !t.uid
+              ? { ...t, uid: `u-gen-${sentCommands.length}-${idx}` }
+              : t
+          )
           store.setState({
             queueRevision: `rev-${sentCommands.length + 1}`,
-            queueNextTracks: parsed.command.next_tracks
+            queueNextTracks: stamped
           })
         }
       }, 5)
@@ -799,7 +810,13 @@ describe('SpotifyCommandController', () => {
 
     store.setState({
       activeDeviceId: 'dev-phone',
-      device: { name: 'iPhone', type: 'smartphone', volume: null, supportsVolume: false },
+      device: {
+        name: 'iPhone',
+        type: 'smartphone',
+        volume: null,
+        supportsVolume: false,
+        isRestricted: false
+      },
       rawIsPlaying: false,
       connectDevices: [{ ...fixedPhone, isActive: true }, idleSpeaker, restrictedCar]
     })
@@ -900,7 +917,13 @@ describe('SpotifyCommandController', () => {
     store.setState({
       activeDeviceId: 'dev-phone',
       activeDeviceAliasId: '42',
-      device: { name: 'iPhone', type: 'smartphone', volume: null, supportsVolume: false },
+      device: {
+        name: 'iPhone',
+        type: 'smartphone',
+        volume: null,
+        supportsVolume: false,
+        isRestricted: false
+      },
       rawIsPlaying: true,
       rawIsBuffering: false,
       connectDevices: [{ ...fixedPhone, isActive: true }, idleSpeaker, restrictedCar],
@@ -929,7 +952,13 @@ describe('SpotifyCommandController', () => {
     store.setState({
       activeDeviceId: 'dev-car',
       activeDeviceAliasId: null,
-      device: { name: 'Car Audio', type: 'automobile', volume: null, supportsVolume: false },
+      device: {
+        name: 'Car Audio',
+        type: 'automobile',
+        volume: null,
+        supportsVolume: false,
+        isRestricted: true
+      },
       rawIsPlaying: true,
       connectDevices: [idleSpeaker, fixedPhone, { ...restrictedCar, isActive: true }]
     })
@@ -961,7 +990,13 @@ describe('SpotifyCommandController', () => {
     store.setState({
       activeDeviceId: localDevId,
       activeDeviceAliasId: null,
-      device: { name: 'Web Player (Chrome)', type: 'computer', volume: 1, supportsVolume: true },
+      device: {
+        name: 'Web Player (Chrome)',
+        type: 'computer',
+        volume: 1,
+        supportsVolume: true,
+        isRestricted: false
+      },
       rawIsPlaying: false,
       rawIsBuffering: false,
       queueRevision: 'rev-local',
@@ -1152,7 +1187,7 @@ describe('SpotifyCommandController', () => {
           )
         })
     )
-    const queued: Array<Promise<void>> = []
+    const queued: Array<Promise<unknown>> = []
     for (let i = 0; i < 16; i++) {
       queued.push(ctrl.execute({ command: 'queue_add', uri: `spotify:track:cap${i}` }))
     }
@@ -1164,8 +1199,8 @@ describe('SpotifyCommandController', () => {
     // New-generation serialized command immediately after reset() is not blocked by draining old-generation slots
     fetchMock.mockResolvedValueOnce(makeOkResponse())
     await expect(
-      ctrl.execute({ command: 'queue_add', uri: 'spotify:track:afterReset' })
-    ).resolves.toBeUndefined()
+      ctrl.execute({ command: 'queue_add', uri: 'spotify:track:afterReset', waitForUid: false })
+    ).resolves.toEqual({ uid: null })
     await queuedSettled
 
     // Restore abort-aware mock before testing non-serialized in-flight command cap (16)
@@ -1183,7 +1218,7 @@ describe('SpotifyCommandController', () => {
           )
         })
     )
-    const nonSerialized: Array<Promise<void>> = []
+    const nonSerialized: Array<Promise<unknown>> = []
     for (let i = 0; i < 16; i++) {
       nonSerialized.push(ctrl.execute({ command: 'pause' }))
     }
@@ -1214,7 +1249,12 @@ describe('SpotifyCommandController', () => {
     })
     const ctrl = new SpotifyCommandController(session, fetchMock, store, () => Date.now(), 200)
 
-    await ctrl.execute({ command: 'queue_add', uri: 'spotify:track:front1', position: 'front' })
+    await ctrl.execute({
+      command: 'queue_add',
+      uri: 'spotify:track:front1',
+      position: 'front',
+      waitForUid: false
+    })
     expect((sentCommands[0].next_tracks as ContextTrack[]).map((t) => t.uri)).toEqual([
       'spotify:track:front1',
       'spotify:delimiter'
@@ -1364,7 +1404,11 @@ describe('SpotifyCommandController', () => {
       () => Date.now(),
       50
     )
-    await fastPathCtrl.execute({ command: 'queue_add', uri: 'spotify:track:sig2' })
+    await fastPathCtrl.execute({
+      command: 'queue_add',
+      uri: 'spotify:track:sig2',
+      waitForUid: false
+    })
     // Queue advances to [sigTrack, sigTrack2]; no-op move hits fast-path and clears baseline
     store.setState({ queueNextTracks: [sigTrack, sigTrack2] })
     await fastPathCtrl.execute({ command: 'queue_move', uid: 'u-sig1', position: 'front' })
@@ -1587,7 +1631,13 @@ describe('SpotifyCommandController', () => {
         setTimeout(() => {
           store.setState({
             activeDeviceId: 'dev-speaker',
-            device: { name: 'Speaker', type: 'speaker', volume: 0.5, supportsVolume: true },
+            device: {
+              name: 'Speaker',
+              type: 'speaker',
+              volume: 0.5,
+              supportsVolume: true,
+              isRestricted: false
+            },
             currentPlaybackId: 'pb-idle-1',
             currentTrackUri: 'spotify:track:idle1',
             queueRevision: 'rev-idle-1',
@@ -1654,7 +1704,13 @@ describe('SpotifyCommandController', () => {
     //    must NOT wake waitForFreshQueueState prematurely with dev-A's stale queueNextTracks!
     store.setState({
       activeDeviceId: 'dev-a',
-      device: { name: 'Dev A', type: 'computer', volume: 0.5, supportsVolume: true },
+      device: {
+        name: 'Dev A',
+        type: 'computer',
+        volume: 0.5,
+        supportsVolume: true,
+        isRestricted: false
+      },
       currentPlaybackId: 'pb-a',
       currentTrackUri: 'spotify:track:a1',
       queueRevision: 'rev-a',
@@ -1689,7 +1745,13 @@ describe('SpotifyCommandController', () => {
         setTimeout(() => {
           store.setState({
             activeDeviceId: 'dev-b',
-            device: { name: 'Dev B', type: 'speaker', volume: 0.5, supportsVolume: true }
+            device: {
+              name: 'Dev B',
+              type: 'speaker',
+              volume: 0.5,
+              supportsVolume: true,
+              isRestricted: false
+            }
           })
         }, 5)
         // 10ms later, dev-B's actual player_state lands
@@ -1715,7 +1777,12 @@ describe('SpotifyCommandController', () => {
     )
     await Promise.all([
       handoffCtrl.execute({ command: 'play', uri: 'spotify:track:b1', deviceId: 'dev-b' }),
-      handoffCtrl.execute({ command: 'queue_add', uri: 'spotify:track:frontB', position: 'front' })
+      handoffCtrl.execute({
+        command: 'queue_add',
+        uri: 'spotify:track:frontB',
+        position: 'front',
+        waitForUid: false
+      })
     ])
     expect(handoffSetQueues).toHaveLength(1)
     expect(handoffFetch).toHaveBeenCalledTimes(2)
@@ -1739,7 +1806,13 @@ describe('SpotifyCommandController', () => {
     const store = createMockStore(
       makeBaseState({
         activeDeviceId: localDevId,
-        device: { name: 'Web Player (Chrome)', type: 'computer', volume: 1, supportsVolume: true },
+        device: {
+          name: 'Web Player (Chrome)',
+          type: 'computer',
+          volume: 1,
+          supportsVolume: true,
+          isRestricted: false
+        },
         rawIsPlaying: true
       })
     )
@@ -1775,7 +1848,13 @@ describe('SpotifyCommandController', () => {
     // Switch to external device and verify upfront playerRestrictions (including disallowSeeking on seek!)
     store.setState({
       activeDeviceId: 'dev-ext',
-      device: { name: 'Desktop', type: 'computer', volume: 0.5, supportsVolume: true },
+      device: {
+        name: 'Desktop',
+        type: 'computer',
+        volume: 0.5,
+        supportsVolume: true,
+        isRestricted: false
+      },
       playerRestrictions: {
         disallowSeeking: true,
         disallowTogglingShuffle: true,
@@ -1836,5 +1915,656 @@ describe('SpotifyCommandController', () => {
     })
     expect(fetchMock).toHaveBeenCalledTimes(callsBeforeRestrictions)
     ctrl.reset()
+  })
+
+  it('returns confirmed queue_add { uid } across normal, duplicate, relinked, positioned full-regen, immediate current promotion, waitForUid:false, timeout, abort, reset, and 401 retry', async () => {
+    // 1. Normal add_to_queue (end) & duplicate track already in queue -> returns NEW uid only
+    const store = createMockStore(
+      makeBaseState({
+        queueRevision: 'rev-1',
+        queueNextTracks: [
+          {
+            uri: 'spotify:track:dup1',
+            uid: 'u-old-dup',
+            provider: 'queue',
+            metadata: { is_queued: 'true' }
+          },
+          { uri: 'spotify:track:ctx1', uid: 'u-ctx1', provider: 'context' }
+        ]
+      })
+    )
+    let rev = 1
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const cmd = JSON.parse(String(init?.body)).command as Record<string, unknown>
+      setTimeout(() => {
+        rev += 1
+        if (cmd.endpoint === 'add_to_queue') {
+          const uri = (cmd.track as ContextTrack).uri
+          if (uri === 'spotify:track:dup1') {
+            store.setState({
+              queueRevision: `rev-${rev}`,
+              queueNextTracks: [
+                {
+                  uri: 'spotify:track:dup1',
+                  uid: 'u-old-dup',
+                  provider: 'queue',
+                  metadata: { is_queued: 'true' }
+                },
+                {
+                  uri: 'spotify:track:dup1',
+                  uid: 'u-new-dup',
+                  provider: 'queue',
+                  metadata: { is_queued: 'true' }
+                },
+                { uri: 'spotify:track:ctx1', uid: 'u-ctx1', provider: 'context' }
+              ]
+            })
+          } else if (uri === 'spotify:track:relinkReq') {
+            store.setState({
+              queueRevision: `rev-${rev}`,
+              queueNextTracks: [
+                ...(store.getState().queueNextTracks ?? []),
+                {
+                  uri: 'spotify:track:relinkPlay',
+                  uid: 'u-relinked-uid',
+                  provider: 'queue',
+                  metadata: { is_queued: 'true', requested_uri: 'spotify:track:relinkReq' }
+                }
+              ]
+            })
+          } else if (uri === 'spotify:track:instantPlay') {
+            store.setState({
+              queueRevision: `rev-${rev}`,
+              currentPlaybackId: 'pb-instant',
+              currentTrackUri: 'spotify:track:instantPlay',
+              currentTrackUid: 'u-instant-cur',
+              currentTrackProvider: 'queue',
+              currentTrackMetadata: { is_queued: 'true' }
+            })
+          }
+        } else if (cmd.endpoint === 'set_queue') {
+          // Simulate Spotify regenerating EVERY uid in next_tracks on set_queue!
+          const next = (cmd.next_tracks as ContextTrack[]).map((t, i) => ({
+            ...t,
+            uid: `u-regen-${rev}-${i}`
+          }))
+          store.setState({ queueRevision: `rev-${rev}`, queueNextTracks: next })
+        }
+      }, 5)
+      return makeOkResponse()
+    })
+
+    const ctrl = new SpotifyCommandController(
+      session,
+      fetchMock,
+      store,
+      () => Date.now(),
+      200,
+      50,
+      () => {},
+      500,
+      120,
+      []
+    )
+
+    // Duplicate track returns the NEW uid (not u-old-dup)
+    await expect(
+      ctrl.execute({ command: 'queue_add', uri: 'spotify:track:dup1' })
+    ).resolves.toEqual({ uid: 'u-new-dup' })
+
+    // Relinked track matches via trackLinkAliases
+    await expect(
+      ctrl.execute({ command: 'queue_add', uri: 'spotify:track:relinkReq' })
+    ).resolves.toEqual({ uid: 'u-relinked-uid' })
+
+    // Positioned front add with full UID regeneration still picks the inserted track's new UID
+    await expect(
+      ctrl.execute({ command: 'queue_add', uri: 'spotify:track:frontRegen', position: 'front' })
+    ).resolves.toEqual({ uid: 'u-regen-4-0' })
+
+    // Immediate promotion straight to current track returns currentTrackUid
+    await expect(
+      ctrl.execute({ command: 'queue_add', uri: 'spotify:track:instantPlay' })
+    ).resolves.toEqual({ uid: 'u-instant-cur' })
+
+    // waitForUid: false returns { uid: null } immediately without waiting
+    const noopFetch = vi.fn(async () => makeOkResponse())
+    const fastCtrl = new SpotifyCommandController(
+      session,
+      noopFetch,
+      store,
+      () => Date.now(),
+      200,
+      0,
+      () => {},
+      500,
+      60,
+      []
+    )
+    await expect(
+      fastCtrl.execute({ command: 'queue_add', uri: 'spotify:track:fireForget', waitForUid: false })
+    ).resolves.toEqual({ uid: null })
+
+    // Timeout (e.g. visible queue window full) resolves cleanly to { uid: null } without throwing
+    await expect(
+      fastCtrl.execute({ command: 'queue_add', uri: 'spotify:track:pastWindow' })
+    ).resolves.toEqual({ uid: null })
+
+    // Caller AbortSignal during UID wait cancels promptly and releases queueMutex for subsequent calls
+    const ac = new AbortController()
+    const abortWaitPromise = fastCtrl.execute(
+      { command: 'queue_add', uri: 'spotify:track:abortedWait' },
+      { signal: ac.signal }
+    )
+    setTimeout(() => ac.abort(), 10)
+    await expect(abortWaitPromise).resolves.toEqual({ uid: null })
+
+    // reset() after 200 OK resolves to { uid: null } cleanly without throwing
+    const resetCtrl = new SpotifyCommandController(
+      session,
+      noopFetch,
+      store,
+      () => Date.now(),
+      200,
+      0,
+      () => {},
+      500,
+      500,
+      []
+    )
+    const resetWaitPromise = resetCtrl.execute({
+      command: 'queue_add',
+      uri: 'spotify:track:resetAfterOk'
+    })
+    setTimeout(() => resetCtrl.reset(), 10)
+    await expect(resetWaitPromise).resolves.toEqual({ uid: null })
+
+    // 401 retry rotates access token via recovery handler and succeeds
+    const authSession = new SpotifySessionStore()
+    authSession.setAccessToken('stale-cmd-token-1234567890', { source: 'api-token' })
+    authSession.setAuthRecoveryHandler(() => {
+      setTimeout(() => {
+        authSession.setAccessToken('fresh-cmd-token-1234567890', { source: 'api-token' })
+      }, 10)
+      return true
+    })
+    let authAttempts = 0
+    const authFetch = vi.fn(async () => {
+      authAttempts += 1
+      if (authAttempts === 1) {
+        return makeOkResponse('unauthorized', 401)
+      }
+      return makeOkResponse()
+    })
+    const authCtrl = new SpotifyCommandController(
+      authSession,
+      authFetch,
+      store,
+      () => Date.now(),
+      200,
+      0,
+      () => {},
+      500,
+      60,
+      []
+    )
+    await expect(
+      authCtrl.execute({ command: 'queue_add', uri: 'spotify:track:retry401', waitForUid: false })
+    ).resolves.toEqual({ uid: null })
+    expect(authAttempts).toBe(2)
+    ctrl.reset()
+    fastCtrl.reset()
+    authCtrl.reset()
+  })
+
+  it('matches exact inserted UID for duplicate tracks under full-UID set_queue regeneration, handles metadata.uid promotion, aborts queued waiters before send, enforces state.device.isRestricted fallback, and skips cluster 401 recovery when token already rotated', async () => {
+    // 1. Duplicate track inserted via afterUid / beforeUid under full UID regeneration
+    const dupSession = new SpotifySessionStore()
+    dupSession.setAccessToken('dup-cmd-token-1234567890', { source: 'api-token' })
+    const dupStore = createMockStore(
+      makeBaseState({
+        queueRevision: 'rev-dup-0',
+        queueNextTracks: [
+          {
+            uri: 'spotify:track:dupA',
+            uid: 'u-0',
+            provider: 'queue',
+            metadata: { is_queued: 'true' }
+          },
+          {
+            uri: 'spotify:track:otherB',
+            uid: 'u-1',
+            provider: 'queue',
+            metadata: { is_queued: 'true' }
+          },
+          {
+            uri: 'spotify:track:dupA',
+            uid: 'u-2',
+            provider: 'queue',
+            metadata: { is_queued: 'true' }
+          },
+          { uri: 'spotify:track:ctxC', uid: 'u-c0', provider: 'context' }
+        ]
+      })
+    )
+    let regenRev = 0
+    const dupFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      const cmd = body.command ?? {}
+      regenRev += 1
+      const rev = regenRev
+      setTimeout(() => {
+        if (cmd.endpoint === 'set_queue') {
+          const next = (cmd.next_tracks as ContextTrack[]).map((t, idx) => ({
+            ...t,
+            uid: `u-r${rev}-${idx}`
+          }))
+          dupStore.setState({ queueRevision: `rev-dup-${rev}`, queueNextTracks: next })
+        } else if (cmd.endpoint === 'add_to_queue' && cmd.track?.uri === 'spotify:track:metaCur') {
+          // Promote directly to current with iteration metadata (normalizeTrackUid -> uid:iteration)
+          dupStore.setState({
+            queueRevision: `rev-dup-${rev}`,
+            currentTrackUri: 'spotify:track:metaCur',
+            currentTrackUid: 'u-meta-cur',
+            currentTrackProvider: 'queue',
+            currentTrackMetadata: { is_queued: 'true', iteration: '2' }
+          })
+        }
+      }, 5)
+      return makeOkResponse()
+    })
+    const dupCtrl = new SpotifyCommandController(
+      dupSession,
+      dupFetch,
+      dupStore,
+      () => Date.now(),
+      200,
+      50,
+      () => {},
+      500,
+      150,
+      []
+    )
+
+    // Inserting dupA after u-1 places it at index 2 -> must pick u-r1-2 (NOT u-r1-0 or u-r1-3!)
+    await expect(
+      dupCtrl.execute({ command: 'queue_add', uri: 'spotify:track:dupA', afterUid: 'u-1' })
+    ).resolves.toEqual({ uid: 'u-r1-2' })
+
+    // Inserting dupA before u-r1-1 (otherB) places it at index 1 -> must pick u-r2-1 (NOT u-r2-0!)
+    await expect(
+      dupCtrl.execute({ command: 'queue_add', uri: 'spotify:track:dupA', beforeUid: 'u-r1-1' })
+    ).resolves.toEqual({ uid: 'u-r2-1' })
+
+    // Immediate promotion to current with iteration metadata normalizes UID to `uid:iteration`
+    await expect(
+      dupCtrl.execute({ command: 'queue_add', uri: 'spotify:track:metaCur' })
+    ).resolves.toEqual({ uid: 'u-meta-cur:2' })
+
+    // 2. Aborted caller waiting in queueMutex rejects with AbortError BEFORE sending stale command
+    let releaseBlocker: (() => void) | null = null
+    let sentWhileQueued = 0
+    const abortQueueFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      const uri = body.command?.track?.uri
+      if (uri === 'spotify:track:blocker') {
+        await new Promise<void>((r) => {
+          releaseBlocker = r
+        })
+      } else if (uri === 'spotify:track:abortedInMutex') {
+        sentWhileQueued += 1
+      }
+      return makeOkResponse()
+    })
+    const abortCtrl = new SpotifyCommandController(
+      dupSession,
+      abortQueueFetch,
+      dupStore,
+      () => Date.now(),
+      200,
+      0,
+      () => {},
+      500,
+      60,
+      []
+    )
+    const pBlocker = abortCtrl.execute({
+      command: 'queue_add',
+      uri: 'spotify:track:blocker',
+      waitForUid: false
+    })
+    const acQueued = new AbortController()
+    const pQueued = abortCtrl.execute(
+      { command: 'queue_add', uri: 'spotify:track:abortedInMutex', waitForUid: false },
+      { signal: acQueued.signal }
+    )
+    await vi.waitFor(() => expect(releaseBlocker).not.toBeNull())
+    acQueued.abort()
+    releaseBlocker!()
+    await expect(pBlocker).resolves.toEqual({ uid: null })
+    await expect(pQueued).rejects.toMatchObject({ name: 'AbortError' })
+    expect(sentWhileQueued).toBe(0)
+    // Subsequent command still works cleanly after aborted waiter leaves mutex
+    await expect(
+      abortCtrl.execute({
+        command: 'queue_add',
+        uri: 'spotify:track:afterAbort',
+        waitForUid: false
+      })
+    ).resolves.toEqual({ uid: null })
+
+    // 3. assertDeviceNotRestricted blocks with 409 when connectDevices is empty but state.device.isRestricted === true
+    const restrictedStore = createMockStore(
+      makeBaseState({
+        connectDevices: [],
+        device: {
+          name: 'Restricted Speaker',
+          type: 'speaker',
+          volume: 0.5,
+          supportsVolume: true,
+          isRestricted: true
+        }
+      })
+    )
+    const restrictedFetch = vi.fn(async () => makeOkResponse())
+    const restrictedCtrl = new SpotifyCommandController(
+      dupSession,
+      restrictedFetch,
+      restrictedStore,
+      () => Date.now(),
+      200,
+      0,
+      () => {},
+      500,
+      60,
+      []
+    )
+    await expect(restrictedCtrl.execute({ command: 'pause' })).rejects.toMatchObject({
+      status: 409,
+      code: 'command_restricted'
+    })
+    expect(restrictedFetch).not.toHaveBeenCalled()
+
+    // 4. tryRefreshClusterState 401 when token already rotated does NOT call requestAuthRecovery
+    const clusterSession = new SpotifySessionStore()
+    clusterSession.setAccessToken('old-cluster-tok-111111', { source: 'api-token' })
+    const onClusterRecover = vi.fn(() => true)
+    clusterSession.setAuthRecoveryHandler(onClusterRecover)
+    const clusterStore = createMockStore(makeBaseState())
+    let clusterGetCalls = 0
+    const clusterFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'GET' && url.includes('/connect-state/v1/cluster')) {
+        clusterGetCalls += 1
+        // Simulate natural token rotation before 401 response arrives
+        clusterSession.setAccessToken('fresh-cluster-tok-222222', { source: 'api-token' })
+        return makeOkResponse('unauthorized', 401)
+      }
+      return makeOkResponse()
+    })
+    const clusterCtrl = new SpotifyCommandController(
+      clusterSession,
+      clusterFetch,
+      clusterStore,
+      () => Date.now(),
+      200,
+      0,
+      () => {},
+      20,
+      60,
+      [15]
+    )
+    await expect(
+      clusterCtrl.execute({ command: 'queue_add', uri: 'spotify:track:cluster401Rot' })
+    ).resolves.toEqual({ uid: null })
+    expect(clusterGetCalls).toBe(1)
+    expect(onClusterRecover).not.toHaveBeenCalled()
+
+    dupCtrl.reset()
+    abortCtrl.reset()
+    restrictedCtrl.reset()
+    clusterCtrl.reset()
+  })
+
+  it('releases queueMutex slots immediately on abort/reset, handles partial-UID regeneration on set_queue, retries client-token 403 once, and skips doomed expired /cluster refreshes', async () => {
+    // 1. Aborted callers waiting in queueMutex reject immediately AND release their slot
+    //    so >16 disconnected callers behind a slow blocker never cause 429 DoS
+    const session = new SpotifySessionStore()
+    session.setAccessToken('mutex-test-token-123456', { source: 'api-token' })
+    const store = createMockStore(makeBaseState())
+    let releaseBlocker!: () => void
+    const mutexFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      if (body.command?.track?.uri === 'spotify:track:slowBlocker') {
+        await new Promise<void>((r) => {
+          releaseBlocker = r
+        })
+      }
+      return makeOkResponse()
+    })
+    const mutexCtrl = new SpotifyCommandController(
+      session,
+      mutexFetch,
+      store,
+      () => Date.now(),
+      200,
+      0,
+      () => {},
+      500,
+      60,
+      []
+    )
+    const pSlow = mutexCtrl.execute({
+      command: 'queue_add',
+      uri: 'spotify:track:slowBlocker',
+      waitForUid: false
+    })
+    await vi.waitFor(() => expect(releaseBlocker).toBeDefined())
+
+    // Queue and immediately abort 20 callers (exceeding MAX_PENDING_QUEUE_OPERATIONS = 16)
+    // while slowBlocker is STILL blocked: every aborted caller must reject immediately and free its slot!
+    for (let i = 0; i < 20; i++) {
+      const ac = new AbortController()
+      const p = mutexCtrl.execute(
+        { command: 'queue_add', uri: `spotify:track:aborted${i}`, waitForUid: false },
+        { signal: ac.signal }
+      )
+      ac.abort()
+      await expect(p).rejects.toMatchObject({ name: 'AbortError' })
+    }
+    // Blocker is STILL running; a live caller should still be accepted without 429!
+    const pLive = mutexCtrl.execute({
+      command: 'queue_add',
+      uri: 'spotify:track:liveAfterAborts',
+      waitForUid: false
+    })
+    releaseBlocker()
+    await expect(pSlow).resolves.toEqual({ uid: null })
+    await expect(pLive).resolves.toEqual({ uid: null })
+
+    // 2. reset() detaches queueMutex and rejects queued waiters immediately even if the old
+    //    blocker's fetch ignores AbortSignal, and lets new-generation commands proceed immediately
+    const hungFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      if (body.command?.track?.uri === 'spotify:track:hungBlocker') {
+        return new Promise<Response>(() => {
+          // Intentionally never settles (ignores AbortSignal)
+        })
+      }
+      return makeOkResponse()
+    })
+    const hungCtrl = new SpotifyCommandController(
+      session,
+      hungFetch,
+      store,
+      () => Date.now(),
+      200,
+      0,
+      () => {},
+      500,
+      60,
+      []
+    )
+    const pHung = hungCtrl.execute({
+      command: 'queue_add',
+      uri: 'spotify:track:hungBlocker',
+      waitForUid: false
+    })
+    pHung.catch(() => {})
+    const pQueuedBehindHung = hungCtrl.execute({
+      command: 'queue_add',
+      uri: 'spotify:track:behindHung',
+      waitForUid: false
+    })
+    await vi.waitFor(() => expect(hungFetch).toHaveBeenCalledTimes(1))
+    hungCtrl.reset()
+    await expect(pQueuedBehindHung).rejects.toMatchObject({
+      status: 503,
+      code: 'session_not_ready'
+    })
+    // New generation runs immediately without waiting for the hung old-gen fetch!
+    await expect(
+      hungCtrl.execute({ command: 'queue_add', uri: 'spotify:track:newGenOk', waitForUid: false })
+    ).resolves.toEqual({ uid: null })
+
+    // 3. Partial-UID regeneration on set_queue (anchor UID regenerated, tail UID preserved)
+    const partialStore = createMockStore(
+      makeBaseState({
+        queueRevision: 'rev-part-0',
+        queueNextTracks: [
+          {
+            uri: 'spotify:track:dupP',
+            uid: 'p-0',
+            provider: 'queue',
+            metadata: { is_queued: 'true' }
+          },
+          {
+            uri: 'spotify:track:dupP',
+            uid: 'p-1',
+            provider: 'queue',
+            metadata: { is_queued: 'true' }
+          },
+          {
+            uri: 'spotify:track:dupP',
+            uid: 'p-2',
+            provider: 'queue',
+            metadata: { is_queued: 'true' }
+          },
+          {
+            uri: 'spotify:track:tailQ',
+            uid: 'p-tail',
+            provider: 'queue',
+            metadata: { is_queued: 'true' }
+          }
+        ]
+      })
+    )
+    const partialFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      if (body.command?.endpoint === 'set_queue') {
+        setTimeout(() => {
+          // Regenerate p-0, p-1, new item, p-2 while preserving p-tail!
+          const next = (body.command.next_tracks as ContextTrack[]).map((t, idx) => ({
+            ...t,
+            uid: t.uid === 'p-tail' ? 'p-tail' : `regen-${idx}`
+          }))
+          partialStore.setState({ queueRevision: 'rev-part-1', queueNextTracks: next })
+        }, 5)
+      }
+      return makeOkResponse()
+    })
+    const partialCtrl = new SpotifyCommandController(
+      session,
+      partialFetch,
+      partialStore,
+      () => Date.now(),
+      200,
+      0,
+      () => {},
+      500,
+      150,
+      []
+    )
+    // Inserting dupP before p-2 places it at index 2 -> must pick regen-2 (NOT regen-0!)
+    await expect(
+      partialCtrl.execute({ command: 'queue_add', uri: 'spotify:track:dupP', beforeUid: 'p-2' })
+    ).resolves.toEqual({ uid: 'regen-2' })
+
+    // 4. 403 client-token rejection marks clientToken rejected and retries once cleanly
+    const ctSession = new SpotifySessionStore()
+    ctSession.setAccessToken('cmd-ct-access-1234567890', { source: 'api-token' })
+    ctSession.setClientToken('stale-cmd-ctok-111111', { source: 'header' })
+    const sentClientTokens: Array<string | undefined> = []
+    let ctCalls = 0
+    const ctFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      ctCalls += 1
+      sentClientTokens.push((init?.headers as Record<string, string>)['client-token'])
+      if (ctCalls === 1) {
+        return makeOkResponse('{"error":"Invalid client-token"}', 403)
+      }
+      return makeOkResponse()
+    })
+    const ctCtrl = new SpotifyCommandController(
+      ctSession,
+      ctFetch,
+      store,
+      () => Date.now(),
+      200,
+      0,
+      () => {},
+      500,
+      60,
+      []
+    )
+    await expect(ctCtrl.execute({ command: 'pause' })).resolves.toBeUndefined()
+    expect(ctCalls).toBe(2)
+    expect(sentClientTokens).toEqual(['stale-cmd-ctok-111111', undefined])
+    expect(ctSession.getSnapshot().clientToken).toBeNull()
+
+    // 5. tryRefreshClusterState skips doomed HTTP GET when accessToken is already expired
+    let expNow = Date.now()
+    const expSession = new SpotifySessionStore(
+      () => 0,
+      () => expNow
+    )
+    expSession.setAccessToken('exp-cluster-tok-111111', {
+      source: 'api-token',
+      expiresAtMs: expNow + 60_000,
+      serverDateMs: expNow
+    })
+    const onExpRecover = vi.fn(() => true)
+    expSession.setAuthRecoveryHandler(onExpRecover)
+    let clusterCalls = 0
+    const expFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'GET' && url.includes('/connect-state/v1/cluster')) {
+        clusterCalls += 1
+        return makeOkResponse('{}', 200)
+      }
+      // Advance session clock past expiry right after 200 OK so fallback cluster poll sees expired token
+      expNow += 65_000
+      return makeOkResponse()
+    })
+    const expCtrl = new SpotifyCommandController(
+      expSession,
+      expFetch,
+      store,
+      () => Date.now(),
+      200,
+      0,
+      () => {},
+      50,
+      50,
+      [10]
+    )
+    await expect(
+      expCtrl.execute({ command: 'queue_add', uri: 'spotify:track:expClusterSkip' })
+    ).resolves.toEqual({ uid: null })
+    expect(clusterCalls).toBe(0)
+    expect(onExpRecover).toHaveBeenCalledTimes(1)
+
+    mutexCtrl.reset()
+    hungCtrl.reset()
+    partialCtrl.reset()
+    ctCtrl.reset()
+    expCtrl.reset()
   })
 })

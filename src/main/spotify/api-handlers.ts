@@ -4,6 +4,7 @@ import {
   Album,
   ApplicationState,
   ContextTrack,
+  DEFAULT_PLAYBACK_RESTRICTIONS,
   EpisodeRecord,
   Images,
   SpotilocalAuthor,
@@ -1310,9 +1311,24 @@ const parseSmartShuffleDisallowed = (restrictions: UnknownRecord): boolean => {
   return false
 }
 
+const restrictionsEqual = (
+  a: SpotifyPlayerRestrictions | undefined,
+  b: SpotifyPlayerRestrictions
+): boolean =>
+  Boolean(
+    a &&
+    a.disallowSeeking === b.disallowSeeking &&
+    a.disallowTogglingShuffle === b.disallowTogglingShuffle &&
+    a.disallowSmartShuffle === b.disallowSmartShuffle &&
+    a.disallowTogglingRepeatContext === b.disallowTogglingRepeatContext &&
+    a.disallowTogglingRepeatTrack === b.disallowTogglingRepeatTrack &&
+    a.disallowAddToQueue === b.disallowAddToQueue &&
+    a.disallowSetQueue === b.disallowSetQueue
+  )
+
 const parsePlayerRestrictions = (raw: unknown): SpotifyPlayerRestrictions => {
   const r = isRecord(raw) ? raw : {}
-  return {
+  const parsed: SpotifyPlayerRestrictions = {
     disallowSeeking: hasNonEmptyReasons(r.disallow_seeking_reasons),
     disallowTogglingShuffle: hasNonEmptyReasons(r.disallow_toggling_shuffle_reasons),
     disallowSmartShuffle: parseSmartShuffleDisallowed(r),
@@ -1321,6 +1337,9 @@ const parsePlayerRestrictions = (raw: unknown): SpotifyPlayerRestrictions => {
     disallowAddToQueue: hasNonEmptyReasons(r.disallow_add_to_queue_reasons),
     disallowSetQueue: hasNonEmptyReasons(r.disallow_set_queue_reasons)
   }
+  return restrictionsEqual(DEFAULT_PLAYBACK_RESTRICTIONS, parsed)
+    ? DEFAULT_PLAYBACK_RESTRICTIONS
+    : parsed
 }
 
 const sanitizeContextTrackList = (raw: unknown[]): ContextTrack[] => {
@@ -1445,7 +1464,8 @@ const parseDeviceBase = (
       name: rawDevice.name,
       type,
       volume,
-      supportsVolume
+      supportsVolume,
+      isRestricted
     },
     isRestricted,
     aliasId,
@@ -1545,7 +1565,8 @@ const deviceEqual = (a: SpotilocalDevice | null, b: SpotilocalDevice | null): bo
     a.name === b.name &&
     a.type === b.type &&
     a.volume === b.volume &&
-    a.supportsVolume === b.supportsVolume
+    a.supportsVolume === b.supportsVolume &&
+    a.isRestricted === b.isRestricted
   )
 }
 
@@ -1662,7 +1683,8 @@ const computeClusterDevicePatch = (
           name: matched.name,
           type: matched.type,
           volume: matched.volume,
-          supportsVolume: matched.supportsVolume
+          supportsVolume: matched.supportsVolume,
+          isRestricted: matched.isRestricted
         }
       } else if (effectiveActiveId !== state.activeDeviceId) {
         nextDevice = null
@@ -1906,9 +1928,16 @@ export const handleSpotifyPlayerState = (
         state.queueRevision = undefined
       }
       if (isRecord(player_state.restrictions)) {
-        state.playerRestrictions = parsePlayerRestrictions(player_state.restrictions)
+        const nextRestrictions = parsePlayerRestrictions(player_state.restrictions)
+        if (!restrictionsEqual(state.restrictions, nextRestrictions)) {
+          state.restrictions = nextRestrictions
+        }
+        state.playerRestrictions = state.restrictions
       } else if (nextTrackUri) {
-        state.playerRestrictions = parsePlayerRestrictions(undefined)
+        if (!restrictionsEqual(state.restrictions, DEFAULT_PLAYBACK_RESTRICTIONS)) {
+          state.restrictions = DEFAULT_PLAYBACK_RESTRICTIONS
+        }
+        state.playerRestrictions = state.restrictions
       }
       if (Array.isArray(player_state.prev_tracks)) {
         state.queuePrevTracks = sanitizeContextTrackList(player_state.prev_tracks)

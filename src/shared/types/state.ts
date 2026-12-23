@@ -44,7 +44,9 @@ export type {
   SpotilocalMetaScope,
   SpotilocalPatchMessage,
   SpotilocalPlayableItem,
+  SpotilocalPlaybackRestrictions,
   SpotilocalPlaybackSource,
+  SpotilocalQueueAddResult,
   SpotilocalQueuedItem,
   SpotilocalQueueItem,
   SpotilocalQueueItemType,
@@ -88,6 +90,7 @@ import type {
   SpotilocalAuthor,
   SpotilocalConnectDevice,
   SpotilocalImages,
+  SpotilocalPlaybackRestrictions,
   SpotilocalState
 } from '@spotilocal/client/types'
 
@@ -147,15 +150,17 @@ export type TrackHistoryEntry = {
   timestamp: number
 }
 
-export type SpotifyPlayerRestrictions = {
-  disallowSeeking: boolean
-  disallowTogglingShuffle: boolean
-  disallowSmartShuffle: boolean
-  disallowTogglingRepeatContext: boolean
-  disallowTogglingRepeatTrack: boolean
-  disallowAddToQueue: boolean
-  disallowSetQueue: boolean
-}
+export type SpotifyPlayerRestrictions = SpotilocalPlaybackRestrictions
+
+export const DEFAULT_PLAYBACK_RESTRICTIONS: SpotilocalPlaybackRestrictions = Object.freeze({
+  disallowSeeking: false,
+  disallowTogglingShuffle: false,
+  disallowSmartShuffle: false,
+  disallowTogglingRepeatContext: false,
+  disallowTogglingRepeatTrack: false,
+  disallowAddToQueue: false,
+  disallowSetQueue: false
+})
 
 export type SettingsWindowMode = 'popover' | 'windowed'
 

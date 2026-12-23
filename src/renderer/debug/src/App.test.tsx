@@ -31,6 +31,15 @@ const makeState = (overrides: Partial<SpotilocalState> = {}): SpotilocalState =>
   isTransitionPreview: false,
   shuffleMode: 'off',
   repeatMode: 'off',
+  restrictions: {
+    disallowSeeking: false,
+    disallowTogglingShuffle: false,
+    disallowSmartShuffle: false,
+    disallowTogglingRepeatContext: false,
+    disallowTogglingRepeatTrack: false,
+    disallowAddToQueue: false,
+    disallowSetQueue: false
+  },
   positionMs: 0,
   durationMs: 0,
   playbackSpeed: 0,
@@ -215,7 +224,8 @@ describe('Debug widget device picker & control gates', () => {
         name: activePhone.name,
         type: activePhone.type,
         volume: activePhone.volume,
-        supportsVolume: activePhone.supportsVolume
+        supportsVolume: activePhone.supportsVolume,
+        isRestricted: activePhone.isRestricted
       },
       devices: [activePhone, idleSpeaker, restrictedCar]
     })

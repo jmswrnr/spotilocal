@@ -565,7 +565,8 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         name: 'DESKTOP-RP8GPDE',
         type: 'computer',
         volume: 0.9892,
-        supportsVolume: true
+        supportsVolume: true,
+        isRestricted: false
       })
 
       // Identical cluster update preserves object reference (no redundant WS patch)
@@ -598,7 +599,8 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         name: 'DESKTOP-RP8GPDE',
         type: 'computer',
         volume: 0,
-        supportsVolume: true
+        supportsVolume: true,
+        isRestricted: false
       })
 
       // 3. Hardware-only device (`disable_volume: true` -> volume: null, supportsVolume: false)
@@ -617,7 +619,8 @@ describe('queue resolution (#6), previous tracking, relinking, and clearHistory 
         name: "James's iPhone",
         type: 'smartphone',
         volume: null,
-        supportsVolume: false
+        supportsVolume: false,
+        isRestricted: false
       })
     }
   )

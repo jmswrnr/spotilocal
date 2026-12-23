@@ -641,6 +641,15 @@ describe('Mix & Crossfade transition lifecycle', () => {
       isTransitionPreview: false,
       shuffleMode: 'off' as const,
       repeatMode: 'off' as const,
+      restrictions: {
+        disallowSeeking: false,
+        disallowTogglingShuffle: false,
+        disallowSmartShuffle: false,
+        disallowTogglingRepeatContext: false,
+        disallowTogglingRepeatTrack: false,
+        disallowAddToQueue: false,
+        disallowSetQueue: false
+      },
       positionMs: 1000,
       durationMs: 200000,
       playbackSpeed: 1,

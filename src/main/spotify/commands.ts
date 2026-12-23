@@ -4,6 +4,7 @@ import type {
   ContextTrack,
   SpotilocalCommand,
   SpotilocalConnectDevice,
+  SpotilocalQueueAddResult,
   SpotilocalQueuePosition,
   SpotilocalRepeatMode,
   SpotilocalShuffleMode
@@ -16,10 +17,12 @@ import {
   parseUpstreamRetryAfterMs,
   readBoundedResponseText,
   resolveSpotifyFetch,
+  sanitizeAuthErrorBodySnippet,
   SpotifyApiError,
   type SpotifyFetchImpl
 } from './api-error'
-import { handleSpotifyPlayerState } from './api-handlers'
+import { getLinkedTrackUris, handleSpotifyPlayerState } from './api-handlers'
+import { extendedMetadataCache } from './extended-metadata/cache'
 import {
   isNonAudibleQueueMarker,
   isOmittedFromExposedQueue,
@@ -29,8 +32,11 @@ import {
 import { spotifySession, type SpotifySessionStore } from './session'
 
 const COMMAND_TIMEOUT_MS = 10_000
+const AUTH_REFRESH_WAIT_MS = 8_000
 const CLUSTER_REFRESH_TIMEOUT_MS = 3_000
 const QUEUE_REVISION_SYNC_TIMEOUT_MS = 1_000
+const QUEUE_ADD_UID_WAIT_TIMEOUT_MS = 10_000
+const QUEUE_ADD_CLUSTER_FALLBACK_DELAYS_MS = [2_000, 5_000, 8_500] as const
 const POST_COMMAND_RECONCILE_DELAY_MS = 450
 const MAX_CONTROL_RESPONSE_BYTES = 256 * 1024 // 256 KB
 const MAX_CLUSTER_RESPONSE_BYTES = 4 * 1024 * 1024 // 4 MB (wrapped Mixed playlists exceed 256 KB)
@@ -327,8 +333,14 @@ export const validateSpotilocalCommand = (raw: unknown): SpotilocalCommand => {
           'uri must be a Spotify track, episode, or chapter URI'
         )
       }
+      if (raw.waitForUid !== undefined && typeof raw.waitForUid !== 'boolean') {
+        throw new SpotifyApiError(400, 'invalid_request', 'waitForUid must be a boolean')
+      }
       const placement = validatePlacementFields(raw, false)
-      return placement ? { command: 'queue_add', uri, ...placement } : { command: 'queue_add', uri }
+      const waitField = raw.waitForUid !== undefined ? { waitForUid: raw.waitForUid } : {}
+      return placement
+        ? { command: 'queue_add', uri, ...waitField, ...placement }
+        : { command: 'queue_add', uri, ...waitField }
     }
 
     case 'queue_move': {
@@ -495,6 +507,198 @@ type PendingStateBaseline = {
   prevSignature?: string
 }
 
+type QueueUserItemSnapshot = {
+  uid: string
+  uri: string
+  requestedUri?: string
+}
+
+type QueueAddSnapshot = {
+  state: ApplicationState
+  beforeKnown: boolean
+  beforeRevision: string | undefined
+  beforeCurrentUid: string | null
+  beforeUserQueued: QueueUserItemSnapshot[]
+  beforeQueuedUids: Set<string>
+  expectedUserQueueIndex: number | null
+}
+
+const collectAudibleUserQueued = (
+  tracks: ContextTrack[] | undefined,
+  repeatMode: ApplicationState['repeatMode']
+): QueueUserItemSnapshot[] => {
+  if (!tracks || tracks.length === 0) {
+    return []
+  }
+  const out: QueueUserItemSnapshot[] = []
+  for (const entry of tracks) {
+    if (isOmittedFromExposedQueue(entry, repeatMode) || !isQueuedContextTrack(entry)) {
+      continue
+    }
+    const uid = normalizeTrackUid(entry.uid, entry.metadata)
+    if (!uid) {
+      continue
+    }
+    const requestedUri =
+      typeof entry.metadata?.requested_uri === 'string' && entry.metadata.requested_uri.length > 0
+        ? entry.metadata.requested_uri
+        : undefined
+    out.push({ uid, uri: entry.uri, ...(requestedUri ? { requestedUri } : {}) })
+  }
+  return out
+}
+
+const buildRelinkCandidateUriSet = (targetUri: string): Set<string> => {
+  const candidates = new Set<string>([targetUri])
+  if (targetUri.startsWith('spotify:track:')) {
+    for (const linked of getLinkedTrackUris(targetUri)) {
+      candidates.add(linked)
+    }
+    const cachedCanonical = extendedMetadataCache.getTrackV4(targetUri)?.canonicalUri
+    if (cachedCanonical) {
+      candidates.add(cachedCanonical)
+      for (const linked of getLinkedTrackUris(cachedCanonical)) {
+        candidates.add(linked)
+      }
+    }
+  }
+  return candidates
+}
+
+const matchesTargetUri = (
+  entryUri: string | undefined,
+  entryRequestedUri: string | undefined,
+  candidates: ReadonlySet<string>
+): boolean => {
+  if (entryUri && candidates.has(entryUri)) {
+    return true
+  }
+  if (entryRequestedUri && candidates.has(entryRequestedUri)) {
+    return true
+  }
+  if (entryUri && entryUri.startsWith('spotify:track:')) {
+    for (const linked of getLinkedTrackUris(entryUri)) {
+      if (candidates.has(linked)) {
+        return true
+      }
+    }
+    const cachedCanonical = extendedMetadataCache.getTrackV4(entryUri)?.canonicalUri
+    if (cachedCanonical && candidates.has(cachedCanonical)) {
+      return true
+    }
+  }
+  return false
+}
+
+const sameQueuedTrackUri = (
+  afterItem: QueueUserItemSnapshot | undefined,
+  beforeItem: QueueUserItemSnapshot | undefined
+): boolean => {
+  if (!afterItem || !beforeItem) {
+    return false
+  }
+  return (
+    afterItem.uri === beforeItem.uri ||
+    (afterItem.requestedUri !== undefined && afterItem.requestedUri === beforeItem.uri) ||
+    (beforeItem.requestedUri !== undefined && afterItem.uri === beforeItem.requestedUri) ||
+    (afterItem.requestedUri !== undefined && afterItem.requestedUri === beforeItem.requestedUri)
+  )
+}
+
+const findAddedQueueUid = (
+  command: Extract<SpotilocalCommand, { command: 'queue_add' }>,
+  snapshot: QueueAddSnapshot,
+  state: ApplicationState
+): string | null => {
+  const candidates = buildRelinkCandidateUriSet(command.uri)
+  const afterUserQueued = collectAudibleUserQueued(state.queueNextTracks, state.repeatMode)
+
+  // Pass 0: positional set_queue match (handles full or partial UID regeneration, including
+  // duplicate tracks where anchor UIDs were regenerated). Must run BEFORE Pass 1 so regenerated
+  // duplicate copies do not fall back to the wrong index.
+  if (
+    snapshot.expectedUserQueueIndex !== null &&
+    snapshot.beforeUserQueued.length > 0 &&
+    afterUserQueued.length === snapshot.beforeUserQueued.length + 1
+  ) {
+    const idx = snapshot.expectedUserQueueIndex
+    const inserted = afterUserQueued[idx]
+    if (
+      inserted &&
+      !snapshot.beforeQueuedUids.has(inserted.uid) &&
+      matchesTargetUri(inserted.uri, inserted.requestedUri, candidates)
+    ) {
+      let surroundingMatch = true
+      for (let i = 0; i < snapshot.beforeUserQueued.length; i++) {
+        const afterIdx = i < idx ? i : i + 1
+        const afterItem = afterUserQueued[afterIdx]
+        const beforeItem = snapshot.beforeUserQueued[i]
+        if (
+          !sameQueuedTrackUri(afterItem, beforeItem) ||
+          (snapshot.beforeQueuedUids.has(afterItem.uid) && afterItem.uid !== beforeItem.uid)
+        ) {
+          surroundingMatch = false
+          break
+        }
+      }
+      if (surroundingMatch) {
+        return inserted.uid
+      }
+    }
+  }
+
+  // Pass 1: newly introduced user-queued items matching the target URI (handles duplicates & relinks).
+  const newMatches: Array<{ item: QueueUserItemSnapshot; index: number }> = []
+  for (let i = 0; i < afterUserQueued.length; i++) {
+    const item = afterUserQueued[i]
+    if (
+      !snapshot.beforeQueuedUids.has(item.uid) &&
+      matchesTargetUri(item.uri, item.requestedUri, candidates)
+    ) {
+      newMatches.push({ item, index: i })
+    }
+  }
+  if (newMatches.length === 1) {
+    return newMatches[0].item.uid
+  }
+  if (newMatches.length > 1) {
+    if ('beforeUid' in command && command.beforeUid !== undefined) {
+      const anchorIdx = afterUserQueued.findIndex((it) => it.uid === command.beforeUid)
+      if (anchorIdx > 0) {
+        const adj = newMatches.find((m) => m.index === anchorIdx - 1)
+        if (adj) return adj.item.uid
+      }
+      return newMatches[0].item.uid
+    }
+    if ('afterUid' in command && command.afterUid !== undefined) {
+      const anchorIdx = afterUserQueued.findIndex((it) => it.uid === command.afterUid)
+      if (anchorIdx >= 0) {
+        const adj = newMatches.find((m) => m.index === anchorIdx + 1)
+        if (adj) return adj.item.uid
+      }
+      return newMatches[newMatches.length - 1].item.uid
+    }
+    if ('position' in command && command.position === 'front') {
+      return newMatches[0].item.uid
+    }
+    return newMatches[newMatches.length - 1].item.uid
+  }
+
+  // Pass 2: immediate track-boundary promotion directly to `current`.
+  const afterCurrentUid = normalizeTrackUid(state.currentTrackUid, state.currentTrackMetadata)
+  if (
+    afterCurrentUid &&
+    afterCurrentUid !== snapshot.beforeCurrentUid &&
+    !snapshot.beforeQueuedUids.has(afterCurrentUid) &&
+    parsePlaybackSource(state.currentTrackProvider, state.currentTrackMetadata) === 'queue' &&
+    matchesTargetUri(state.currentTrackUri, state.currentTrackMetadata?.requested_uri, candidates)
+  ) {
+    return afterCurrentUid
+  }
+
+  return null
+}
+
 export class SpotifyCommandController {
   private readonly activeControllers = new Set<AbortController>()
   private readonly activeWaiterCancels = new Set<() => void>()
@@ -513,6 +717,7 @@ export class SpotifyCommandController {
   private generation = 0
   private pendingReconcileTimer: ReturnType<typeof setTimeout> | null = null
   private pendingReconcileUnsubscribe: (() => void) | null = null
+  private inFlightClusterRefresh: { gen: number; promise: Promise<void> } | null = null
 
   constructor(
     private readonly session: SpotifySessionStore = spotifySession,
@@ -527,7 +732,10 @@ export class SpotifyCommandController {
     private readonly applyClusterState: (playerState: unknown, cluster: unknown) => void = (
       playerState,
       cluster
-    ) => handleSpotifyPlayerState(playerState, cluster, 'http')
+    ) => handleSpotifyPlayerState(playerState, cluster, 'http'),
+    private readonly authWaitTimeoutMs: number = AUTH_REFRESH_WAIT_MS,
+    private readonly queueAddUidWaitTimeoutMs: number = QUEUE_ADD_UID_WAIT_TIMEOUT_MS,
+    private readonly queueAddClusterFallbackDelaysMs: readonly number[] = QUEUE_ADD_CLUSTER_FALLBACK_DELAYS_MS
   ) {}
 
   private cancelPendingReconcile(): void {
@@ -583,10 +791,12 @@ export class SpotifyCommandController {
 
   reset(): void {
     this.generation += 1
+    this.queueMutex = Promise.resolve()
     this.pendingQueueOperations = 0
     this.retryAfterUntil = 0
     this.pendingStateBaseline = null
     this.pendingSeekOverride = null
+    this.inFlightClusterRefresh = null
     this.cancelPendingReconcile()
     for (const controller of [...this.activeControllers]) {
       try {
@@ -621,8 +831,20 @@ export class SpotifyCommandController {
     throw new SpotifyApiError(503, 'session_not_ready', 'Spotify session was reset')
   }
 
-  async execute(rawCommand: unknown): Promise<void> {
+  private createAbortError(): Error {
+    const err = new Error('Playback command aborted')
+    err.name = 'AbortError'
+    return err
+  }
+
+  async execute(
+    rawCommand: unknown,
+    options?: { signal?: AbortSignal }
+  ): Promise<SpotilocalQueueAddResult | void> {
     const command = validateSpotilocalCommand(rawCommand)
+    if (options?.signal?.aborted) {
+      throw this.createAbortError()
+    }
     const expectedGen = this.generation
     if (isQueueSerializedCommand(command)) {
       this.assertSessionReady()
@@ -631,33 +853,95 @@ export class SpotifyCommandController {
           retryAfterMs: 1_000
         })
       }
-      return this.runSerializedQueueOperation(expectedGen, () =>
-        this.executeValidated(command, expectedGen)
+      return this.runSerializedQueueOperation(
+        expectedGen,
+        () => this.executeValidated(command, expectedGen, options?.signal),
+        options?.signal
       )
     }
-    return this.executeValidated(command, expectedGen)
+    return this.executeValidated(command, expectedGen, options?.signal)
   }
 
-  private runSerializedQueueOperation<T>(expectedGen: number, task: () => Promise<T>): Promise<T> {
+  private runSerializedQueueOperation<T>(
+    expectedGen: number,
+    task: () => Promise<T>,
+    signal?: AbortSignal
+  ): Promise<T> {
     this.pendingQueueOperations += 1
-    const wrapped = async (): Promise<T> => {
-      try {
-        if (this.generation !== expectedGen) {
-          this.throwResetError()
-        }
-        return await task()
-      } finally {
-        if (this.generation === expectedGen) {
-          this.pendingQueueOperations = Math.max(0, this.pendingQueueOperations - 1)
-        }
+    let started = false
+    let slotReleased = false
+    const releaseSlot = () => {
+      if (slotReleased) return
+      slotReleased = true
+      if (this.generation === expectedGen) {
+        this.pendingQueueOperations = Math.max(0, this.pendingQueueOperations - 1)
       }
     }
-    const run = this.queueMutex.then(wrapped, wrapped)
-    this.queueMutex = run.then(
-      () => undefined,
-      () => undefined
-    )
-    return run
+
+    return new Promise<T>((resolve, reject) => {
+      let settled = false
+      const cleanupQueuedWaiter = () => {
+        signal?.removeEventListener('abort', onAbortWhileQueued)
+        this.activeWaiterCancels.delete(onResetWhileQueued)
+      }
+      const settleResolve = (value: T) => {
+        if (settled) return
+        settled = true
+        cleanupQueuedWaiter()
+        resolve(value)
+      }
+      const settleReject = (error: unknown) => {
+        if (settled) return
+        settled = true
+        cleanupQueuedWaiter()
+        reject(error)
+      }
+      const onAbortWhileQueued = () => {
+        if (started || settled) return
+        releaseSlot()
+        settleReject(this.createAbortError())
+      }
+      const onResetWhileQueued = () => {
+        if (started || settled) return
+        releaseSlot()
+        try {
+          this.throwResetError()
+        } catch (err) {
+          settleReject(err)
+        }
+      }
+
+      signal?.addEventListener('abort', onAbortWhileQueued, { once: true })
+      this.activeWaiterCancels.add(onResetWhileQueued)
+
+      const wrapped = async (): Promise<void> => {
+        if (settled) {
+          releaseSlot()
+          return
+        }
+        started = true
+        cleanupQueuedWaiter()
+        try {
+          if (this.generation !== expectedGen) {
+            this.throwResetError()
+          }
+          if (signal?.aborted) {
+            throw this.createAbortError()
+          }
+          const value = await task()
+          settleResolve(value)
+        } catch (error) {
+          settleReject(error)
+        } finally {
+          releaseSlot()
+        }
+      }
+      const next = this.queueMutex.then(wrapped, wrapped)
+      this.queueMutex = next.then(
+        () => undefined,
+        () => undefined
+      )
+    })
   }
 
   private assertSessionReady(): {
@@ -676,7 +960,12 @@ export class SpotifyCommandController {
       throw new SpotifyApiError(503, 'not_logged_in', 'Spotify session is not logged in')
     }
     const snap = this.session.getSnapshot()
-    if (state.isLoggedIn !== true || !snap.accessToken) {
+    const canProceedWithAuth =
+      state.isLoggedIn === true &&
+      (Boolean(snap.accessToken) ||
+        this.session.isRefreshingCredentials() ||
+        this.session.hasEverHadAccessToken())
+    if (!canProceedWithAuth) {
       throw new SpotifyApiError(
         503,
         'session_not_ready',
@@ -744,7 +1033,10 @@ export class SpotifyCommandController {
   }
 
   private assertDeviceNotRestricted(ctx: ConnectCommandContext): void {
-    if (ctx.targetDevice?.isRestricted) {
+    const isRestricted = ctx.targetDevice
+      ? ctx.targetDevice.isRestricted
+      : ctx.targetDeviceId === ctx.state.activeDeviceId && ctx.state.device?.isRestricted === true
+    if (isRestricted) {
       throw new SpotifyApiError(
         409,
         'command_restricted',
@@ -852,9 +1144,15 @@ export class SpotifyCommandController {
     return false
   }
 
-  private async waitForFreshQueueState(expectedGen: number): Promise<ApplicationState> {
+  private async waitForFreshQueueState(
+    expectedGen: number,
+    signal?: AbortSignal
+  ): Promise<ApplicationState> {
     if (this.generation !== expectedGen) {
       this.throwResetError()
+    }
+    if (signal?.aborted) {
+      throw this.createAbortError()
     }
     const initial = this.store.getState()
     const baseline = this.pendingStateBaseline
@@ -884,15 +1182,18 @@ export class SpotifyCommandController {
           unsubscribe()
           unsubscribe = null
         }
+        signal?.removeEventListener('abort', onAbort)
         this.activeWaiterCancels.delete(onCancel)
         resolve(didAdvance)
       }
 
       const onCancel = () => finish(false)
+      const onAbort = () => finish(false)
       this.activeWaiterCancels.add(onCancel)
+      signal?.addEventListener('abort', onAbort, { once: true })
 
       const checkAdvanced = () => {
-        if (this.generation !== expectedGen) {
+        if (this.generation !== expectedGen || signal?.aborted) {
           finish(false)
           return
         }
@@ -914,6 +1215,9 @@ export class SpotifyCommandController {
     if (this.generation !== expectedGen) {
       this.throwResetError()
     }
+    if (signal?.aborted) {
+      throw this.createAbortError()
+    }
 
     if (!advanced) {
       await this.tryRefreshClusterState(expectedGen)
@@ -922,57 +1226,127 @@ export class SpotifyCommandController {
     if (this.generation !== expectedGen) {
       this.throwResetError()
     }
+    if (signal?.aborted) {
+      throw this.createAbortError()
+    }
 
     this.pendingStateBaseline = null
     return this.store.getState()
   }
 
   private async tryRefreshClusterState(expectedGen: number = this.generation): Promise<void> {
-    const snap = this.session.getSnapshot()
-    if (!snap.accessToken || this.generation !== expectedGen) {
+    if (this.generation !== expectedGen) {
       return
     }
-    const controller = new AbortController()
-    this.activeControllers.add(controller)
-    const timer = setTimeout(() => controller.abort(), CLUSTER_REFRESH_TIMEOUT_MS)
-    timer.unref?.()
-    try {
-      const fetchFn = resolveSpotifyFetch(this.fetchImpl)
-      const response = await fetchFn(`${snap.spclientOrigin}/connect-state/v1/cluster`, {
-        method: 'GET',
-        headers: this.session.buildSpotifyHeaders(),
-        credentials: 'omit',
-        redirect: 'manual',
-        signal: controller.signal
-      })
-      if (!response.ok) {
-        cancelResponseBody(response)
-        return
+    if (this.inFlightClusterRefresh && this.inFlightClusterRefresh.gen === expectedGen) {
+      return this.inFlightClusterRefresh.promise
+    }
+    const snap = this.session.getSnapshot()
+    if (!snap.accessToken) {
+      return
+    }
+    if (!this.session.isAccessTokenUsable(0)) {
+      if (!this.session.isRefreshingCredentials() && this.store.getState().isLoggedIn === true) {
+        this.session.requestAuthRecovery()
       }
-      const text = await readBoundedResponseText(response, MAX_CLUSTER_RESPONSE_BYTES)
-      if (!text || this.generation !== expectedGen) {
-        return
-      }
-      const parsed = JSON.parse(text) as Record<string, unknown>
-      if (
-        this.generation === expectedGen &&
-        this.store.getState().isLoggedIn === true &&
-        parsed &&
-        typeof parsed === 'object' &&
-        !Array.isArray(parsed)
-      ) {
-        const playerState = parsed.player_state
-        if (playerState) {
-          this.applyClusterState(playerState, parsed)
-        } else if ('active_device_id' in parsed || 'devices' in parsed) {
-          this.applyClusterState(undefined, parsed)
+      return
+    }
+    const usedToken = snap.accessToken
+    const run = (async () => {
+      const controller = new AbortController()
+      this.activeControllers.add(controller)
+      const timer = setTimeout(() => controller.abort(), CLUSTER_REFRESH_TIMEOUT_MS)
+      timer.unref?.()
+      try {
+        const fetchFn = resolveSpotifyFetch(this.fetchImpl)
+        const response = await fetchFn(`${snap.spclientOrigin}/connect-state/v1/cluster`, {
+          method: 'GET',
+          headers: this.session.buildSpotifyHeaders(),
+          credentials: 'omit',
+          redirect: 'manual',
+          signal: controller.signal
+        })
+        if (response.status === 401) {
+          cancelResponseBody(response)
+          if (this.generation !== expectedGen) {
+            return
+          }
+          this.session.markAccessTokenRejected(usedToken)
+          const alreadyRotated =
+            this.session.isAccessTokenUsable() &&
+            this.session.getSnapshot().accessToken !== usedToken
+          if (!alreadyRotated && this.store.getState().isLoggedIn === true) {
+            this.session.requestAuthRecovery()
+          }
+          return
         }
+        if (!response.ok) {
+          cancelResponseBody(response)
+          return
+        }
+        const text = await readBoundedResponseText(response, MAX_CLUSTER_RESPONSE_BYTES)
+        if (!text || this.generation !== expectedGen) {
+          return
+        }
+        const parsed = JSON.parse(text) as Record<string, unknown>
+        if (
+          this.generation === expectedGen &&
+          this.store.getState().isLoggedIn === true &&
+          parsed &&
+          typeof parsed === 'object' &&
+          !Array.isArray(parsed)
+        ) {
+          const playerState = parsed.player_state
+          if (playerState) {
+            this.applyClusterState(playerState, parsed)
+          } else if ('active_device_id' in parsed || 'devices' in parsed) {
+            this.applyClusterState(undefined, parsed)
+          }
+        }
+      } catch {
+        // Best-effort refresh only; proceed with latest local snapshot on failure.
+      } finally {
+        clearTimeout(timer)
+        this.activeControllers.delete(controller)
       }
-    } catch {
-      // Best-effort refresh only; proceed with latest local snapshot on failure.
-    } finally {
-      clearTimeout(timer)
-      this.activeControllers.delete(controller)
+    })().finally(() => {
+      if (this.inFlightClusterRefresh?.promise === run) {
+        this.inFlightClusterRefresh = null
+      }
+    })
+    this.inFlightClusterRefresh = { gen: expectedGen, promise: run }
+    return run
+  }
+
+  private async ensureCredentialsBeforeConnect(
+    controller: AbortController,
+    expectedGen: number
+  ): Promise<void> {
+    if (!this.session.isAccessTokenUsable() || this.session.isRefreshingCredentials()) {
+      const recoveryActive =
+        this.session.isRefreshingCredentials() || this.session.requestAuthRecovery()
+      if (recoveryActive) {
+        const ready = await this.session.waitForFreshCredentials({
+          timeoutMs: this.authWaitTimeoutMs,
+          signal: controller.signal
+        })
+        if (this.generation !== expectedGen) {
+          this.throwResetError()
+        }
+        if (!ready && !this.session.isAccessTokenUsable(0)) {
+          throw new SpotifyApiError(
+            503,
+            'session_not_ready',
+            'Spotify session credentials are not ready yet'
+          )
+        }
+      } else if (!this.session.isAccessTokenUsable(0)) {
+        throw new SpotifyApiError(
+          503,
+          'session_not_ready',
+          'Spotify session credentials are not ready yet'
+        )
+      }
     }
   }
 
@@ -980,7 +1354,12 @@ export class SpotifyCommandController {
     method: 'POST' | 'PUT',
     url: string,
     payload: Record<string, unknown>,
-    options?: { isExplicitTarget?: boolean; expectedGen?: number }
+    options?: {
+      isExplicitTarget?: boolean
+      expectedGen?: number
+      skipPostCommandReconcile?: boolean
+      onBeforeRetry?: () => void
+    }
   ): Promise<void> {
     const expectedGen = options?.expectedGen ?? this.generation
     if (this.generation !== expectedGen) {
@@ -991,7 +1370,6 @@ export class SpotifyCommandController {
         retryAfterMs: 1_000
       })
     }
-    const preSendBaseline = this.captureReconcileBaseline(this.store.getState())
     const controller = new AbortController()
     this.activeControllers.add(controller)
     let timedOut = false
@@ -1001,52 +1379,146 @@ export class SpotifyCommandController {
     }, COMMAND_TIMEOUT_MS)
     timer.unref?.()
 
-    let responseStatus: number
+    let responseStatus = 0
     let errorBody = ''
     try {
       const fetchFn = resolveSpotifyFetch(this.fetchImpl)
-      const response = await fetchFn(url, {
-        method,
-        headers: this.session.buildSpotifyHeaders({ contentType: 'application/json' }),
-        body: JSON.stringify(payload),
-        credentials: 'omit',
-        redirect: 'manual',
-        signal: controller.signal
-      })
 
-      responseStatus = response.status
-
-      if (responseStatus >= 200 && responseStatus < 300) {
-        cancelResponseBody(response)
-        this.schedulePostCommandReconcile(expectedGen, preSendBaseline)
-        return
-      }
-
-      if (responseStatus >= 300 && responseStatus < 400) {
-        cancelResponseBody(response)
-        throw new SpotifyApiError(
-          502,
-          'upstream_error',
-          `Spotify Connect returned unexpected redirect (${responseStatus})`,
-          { upstreamStatus: responseStatus }
-        )
-      }
-
-      if (responseStatus === 429) {
-        const retryAfterMs = parseUpstreamRetryAfterMs(
-          response.headers?.get?.('retry-after') ?? null
-        )
-        cancelResponseBody(response)
-        if (this.generation === expectedGen) {
-          this.retryAfterUntil = monotonicNow() + retryAfterMs
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt === 0) {
+          if (!this.session.isAccessTokenUsable() || this.session.isRefreshingCredentials()) {
+            await this.ensureCredentialsBeforeConnect(controller, expectedGen)
+          }
+        } else {
+          options?.onBeforeRetry?.()
         }
-        throw new SpotifyApiError(429, 'rate_limited', 'Spotify rate limited playback control', {
-          retryAfterMs,
-          upstreamStatus: 429
-        })
-      }
+        if (this.generation !== expectedGen) {
+          this.throwResetError()
+        }
+        const preSendBaseline = this.captureReconcileBaseline(this.store.getState())
+        const usedToken = this.session.getSnapshot().accessToken
+        if (!usedToken) {
+          throw new SpotifyApiError(
+            503,
+            'session_not_ready',
+            'Spotify session credentials are not ready yet'
+          )
+        }
+        const headers = this.session.buildSpotifyHeaders({ contentType: 'application/json' })
+        const usedClientToken = headers['client-token'] ?? null
 
-      errorBody = (await readBoundedResponseText(response, MAX_CONTROL_RESPONSE_BYTES)) ?? ''
+        const response = await fetchFn(url, {
+          method,
+          headers,
+          body: JSON.stringify(payload),
+          credentials: 'omit',
+          redirect: 'manual',
+          signal: controller.signal
+        })
+
+        responseStatus = response.status
+
+        if (responseStatus >= 200 && responseStatus < 300) {
+          cancelResponseBody(response)
+          if (!options?.skipPostCommandReconcile) {
+            this.schedulePostCommandReconcile(expectedGen, preSendBaseline)
+          }
+          return
+        }
+
+        if (responseStatus >= 300 && responseStatus < 400) {
+          cancelResponseBody(response)
+          throw new SpotifyApiError(
+            502,
+            'upstream_error',
+            `Spotify Connect returned unexpected redirect (${responseStatus})`,
+            { upstreamStatus: responseStatus }
+          )
+        }
+
+        if (responseStatus === 429) {
+          const retryAfterMs = parseUpstreamRetryAfterMs(
+            response.headers?.get?.('retry-after') ?? null
+          )
+          cancelResponseBody(response)
+          if (this.generation === expectedGen) {
+            this.retryAfterUntil = monotonicNow() + retryAfterMs
+          }
+          throw new SpotifyApiError(429, 'rate_limited', 'Spotify rate limited playback control', {
+            retryAfterMs,
+            upstreamStatus: 429
+          })
+        }
+
+        errorBody = (await readBoundedResponseText(response, MAX_CONTROL_RESPONSE_BYTES)) ?? ''
+        if (this.generation !== expectedGen) {
+          this.throwResetError()
+        }
+
+        if (responseStatus === 401) {
+          this.session.markAccessTokenRejected(usedToken)
+          if (attempt === 0) {
+            const snippet = sanitizeAuthErrorBodySnippet(errorBody)
+            logger.warn(
+              'spotify-commands',
+              `Spotify Connect ${method} returned HTTP 401 (attempt 1); attempting token recovery`,
+              snippet ? { body: snippet } : undefined
+            )
+            const alreadyRotated =
+              this.session.isAccessTokenUsable() &&
+              this.session.getSnapshot().accessToken !== usedToken
+            if (alreadyRotated) {
+              continue
+            }
+            const triggered = this.session.requestAuthRecovery()
+            if (triggered || this.session.isRefreshingCredentials()) {
+              const refreshed = await this.session.waitForFreshCredentials({
+                staleAccessToken: usedToken,
+                timeoutMs: this.authWaitTimeoutMs,
+                signal: controller.signal
+              })
+              if (this.generation !== expectedGen) {
+                this.throwResetError()
+              }
+              if (refreshed) {
+                continue
+              }
+            }
+          }
+        } else if (
+          responseStatus === 403 &&
+          !RESTRICTION_BODY_RE.test(errorBody) &&
+          usedClientToken &&
+          (!this.session.isClientTokenUsable() ||
+            /client[-_\s]?token|invalid.*client/i.test(errorBody))
+        ) {
+          this.session.markClientTokenRejected(usedClientToken)
+          if (attempt === 0) {
+            const alreadyRotated =
+              this.session.isClientTokenUsable() &&
+              this.session.getSnapshot().clientToken !== usedClientToken
+            if (alreadyRotated) {
+              continue
+            }
+            const triggered = this.session.requestAuthRecovery()
+            if (triggered || this.session.isRefreshingCredentials()) {
+              await this.session.waitForFreshCredentials({
+                staleClientToken: usedClientToken,
+                requireClientToken: true,
+                timeoutMs: this.authWaitTimeoutMs,
+                signal: controller.signal
+              })
+              if (this.generation !== expectedGen) {
+                this.throwResetError()
+              }
+            }
+            if (this.session.isAccessTokenUsable(0)) {
+              continue
+            }
+          }
+        }
+        break
+      }
     } catch (error) {
       if (error instanceof SpotifyApiError) {
         throw error
@@ -1067,10 +1539,11 @@ export class SpotifyCommandController {
       this.activeControllers.delete(controller)
     }
 
+    const sanitizedErrorSnippet = sanitizeAuthErrorBodySnippet(errorBody, 500)
     logger.warn(
       'spotify-commands',
       `Spotify Connect ${method} returned HTTP ${responseStatus}`,
-      errorBody ? errorBody.slice(0, 500) : undefined
+      sanitizedErrorSnippet || undefined
     )
 
     if (responseStatus === 401) {
@@ -1122,7 +1595,8 @@ export class SpotifyCommandController {
     ctx: ConnectCommandContext,
     endpoint: string,
     args: Record<string, unknown> = {},
-    expectedGen?: number
+    expectedGen?: number,
+    options?: { skipPostCommandReconcile?: boolean; onBeforeRetry?: () => void }
   ): Promise<void> {
     const senderId = encodeURIComponent(ctx.senderDeviceId)
     const targetId = encodeURIComponent(ctx.targetDeviceId)
@@ -1142,7 +1616,9 @@ export class SpotifyCommandController {
     }
     await this.sendConnectRequest('POST', url, payload, {
       isExplicitTarget: ctx.isExplicitTarget,
-      expectedGen
+      expectedGen,
+      skipPostCommandReconcile: options?.skipPostCommandReconcile,
+      onBeforeRetry: options?.onBeforeRetry
     })
   }
 
@@ -1170,7 +1646,110 @@ export class SpotifyCommandController {
     })
   }
 
-  private async executeValidated(command: SpotilocalCommand, expectedGen: number): Promise<void> {
+  private captureQueueAddSnapshot(
+    state: ApplicationState,
+    expectedUserQueueIndex: number | null
+  ): QueueAddSnapshot {
+    const beforeUserQueued = collectAudibleUserQueued(state.queueNextTracks, state.repeatMode)
+    return {
+      state,
+      beforeKnown: Array.isArray(state.queueNextTracks),
+      beforeRevision: state.queueRevision,
+      beforeCurrentUid: normalizeTrackUid(state.currentTrackUid, state.currentTrackMetadata),
+      beforeUserQueued,
+      beforeQueuedUids: new Set(beforeUserQueued.map((it) => it.uid)),
+      expectedUserQueueIndex
+    }
+  }
+
+  private waitForAddedQueueUid(
+    command: Extract<SpotilocalCommand, { command: 'queue_add' }>,
+    snapshot: QueueAddSnapshot,
+    expectedGen: number,
+    signal?: AbortSignal
+  ): Promise<string | null> {
+    if (this.generation !== expectedGen || signal?.aborted || this.queueAddUidWaitTimeoutMs <= 0) {
+      return Promise.resolve(null)
+    }
+
+    const immediate = findAddedQueueUid(command, snapshot, this.store.getState())
+    if (immediate) {
+      return Promise.resolve(immediate)
+    }
+
+    return new Promise<string | null>((resolve) => {
+      let settled = false
+      let timeoutTimer: ReturnType<typeof setTimeout> | null = null
+      const fallbackTimers: Array<ReturnType<typeof setTimeout>> = []
+      let unsubscribe: (() => void) | null = null
+
+      const finish = (uid: string | null) => {
+        if (settled) return
+        settled = true
+        if (timeoutTimer !== null) {
+          clearTimeout(timeoutTimer)
+          timeoutTimer = null
+        }
+        for (const t of fallbackTimers) {
+          clearTimeout(t)
+        }
+        fallbackTimers.length = 0
+        if (unsubscribe) {
+          unsubscribe()
+          unsubscribe = null
+        }
+        signal?.removeEventListener('abort', onAbort)
+        this.activeWaiterCancels.delete(onCancel)
+        resolve(uid)
+      }
+
+      const onCancel = () => finish(null)
+      const onAbort = () => finish(null)
+
+      this.activeWaiterCancels.add(onCancel)
+      signal?.addEventListener('abort', onAbort, { once: true })
+
+      const selectKey = (s: ApplicationState): string =>
+        `${s.queueRevision ?? ''}\0${computeQueueSignature(s.queueNextTracks)}\0${normalizeTrackUid(s.currentTrackUid, s.currentTrackMetadata) ?? ''}\0${s.currentTrackUri ?? ''}\0${s.currentTrackProvider ?? ''}\0${s.currentTrackMetadata?.requested_uri ?? ''}\0${s.repeatMode}`
+
+      const check = () => {
+        if (this.generation !== expectedGen || signal?.aborted) {
+          finish(null)
+          return
+        }
+        const matched = findAddedQueueUid(command, snapshot, this.store.getState())
+        if (matched) {
+          finish(matched)
+        }
+      }
+
+      unsubscribe = this.store.subscribe(selectKey, check)
+      check()
+
+      if (!settled) {
+        timeoutTimer = setTimeout(() => finish(null), this.queueAddUidWaitTimeoutMs)
+        timeoutTimer.unref?.()
+
+        for (const delayMs of this.queueAddClusterFallbackDelaysMs) {
+          if (delayMs > 0 && delayMs < this.queueAddUidWaitTimeoutMs) {
+            const fbTimer = setTimeout(() => {
+              if (!settled && this.generation === expectedGen && !signal?.aborted) {
+                void this.tryRefreshClusterState(expectedGen)
+              }
+            }, delayMs)
+            fbTimer.unref?.()
+            fallbackTimers.push(fbTimer)
+          }
+        }
+      }
+    })
+  }
+
+  private async executeValidated(
+    command: SpotilocalCommand,
+    expectedGen: number,
+    signal?: AbortSignal
+  ): Promise<SpotilocalQueueAddResult | void> {
     switch (command.command) {
       case 'transfer': {
         const ctx = this.assertReadyForConnect(command.deviceId)
@@ -1224,7 +1803,7 @@ export class SpotifyCommandController {
             "Spotilocal's hidden Web Player cannot play audio; transfer playback to another Spotify Connect device"
           )
         }
-        const freshState = await this.waitForFreshQueueState(expectedGen)
+        const freshState = await this.waitForFreshQueueState(expectedGen, signal)
         const freshCtx = this.assertReadyForConnect(command.deviceId)
         this.assertDeviceNotRestricted(freshCtx)
         this.assertNotLocalHiddenPlayer(freshCtx)
@@ -1258,7 +1837,7 @@ export class SpotifyCommandController {
       }
 
       case 'skip_next': {
-        const freshState = await this.waitForFreshQueueState(expectedGen)
+        const freshState = await this.waitForFreshQueueState(expectedGen, signal)
         const freshCtx = this.assertReadyForConnect()
         this.assertDeviceNotRestricted(freshCtx)
         this.assertNotLocalHiddenPlayer(freshCtx)
@@ -1269,7 +1848,7 @@ export class SpotifyCommandController {
       }
 
       case 'skip_prev': {
-        const freshState = await this.waitForFreshQueueState(expectedGen)
+        const freshState = await this.waitForFreshQueueState(expectedGen, signal)
         const freshCtx = this.assertReadyForConnect()
         this.assertDeviceNotRestricted(freshCtx)
         this.assertNotLocalHiddenPlayer(freshCtx)
@@ -1287,7 +1866,8 @@ export class SpotifyCommandController {
           this.recordQueueMutationBaseline(freshState, expectedGen, { includeTrackIdentity: true })
           return
         }
-        const disallowSeeking = freshState.playerRestrictions?.disallowSeeking === true
+        const disallowSeeking =
+          (freshState.playerRestrictions ?? freshState.restrictions)?.disallowSeeking === true
         const currentPosMs = this.resolveEffectivePositionMs(freshState, this.nowMs())
         const audiblePrevCount = (freshState.queuePrevTracks ?? []).filter(
           (entry) => !isOmittedFromExposedQueue(entry, freshState.repeatMode)
@@ -1308,7 +1888,7 @@ export class SpotifyCommandController {
       }
 
       case 'skip_to': {
-        const freshState = await this.waitForFreshQueueState(expectedGen)
+        const freshState = await this.waitForFreshQueueState(expectedGen, signal)
         const freshCtx = this.assertReadyForConnect()
         this.assertDeviceNotRestricted(freshCtx)
         this.assertNotLocalHiddenPlayer(freshCtx)
@@ -1342,11 +1922,11 @@ export class SpotifyCommandController {
       }
 
       case 'seek': {
-        const freshState = await this.waitForFreshQueueState(expectedGen)
+        const freshState = await this.waitForFreshQueueState(expectedGen, signal)
         const ctx = this.assertReadyForConnect()
         this.assertDeviceNotRestricted(ctx)
         this.assertNotLocalHiddenPlayer(ctx)
-        if (freshState.playerRestrictions?.disallowSeeking) {
+        if ((freshState.playerRestrictions ?? freshState.restrictions)?.disallowSeeking) {
           throw new SpotifyApiError(
             409,
             'command_restricted',
@@ -1396,7 +1976,7 @@ export class SpotifyCommandController {
         this.assertDeviceNotRestricted(ctx)
         this.assertNotLocalHiddenPlayer(ctx)
         const { state } = ctx
-        const restrictions = state.playerRestrictions
+        const restrictions = state.playerRestrictions ?? state.restrictions
         if (restrictions?.disallowTogglingShuffle) {
           throw new SpotifyApiError(
             409,
@@ -1438,7 +2018,7 @@ export class SpotifyCommandController {
         this.assertDeviceNotRestricted(ctx)
         this.assertNotLocalHiddenPlayer(ctx)
         const { state } = ctx
-        const restrictions = state.playerRestrictions
+        const restrictions = state.playerRestrictions ?? state.restrictions
         if (command.mode === 'context') {
           if (restrictions?.disallowTogglingRepeatContext) {
             throw new SpotifyApiError(
@@ -1486,37 +2066,69 @@ export class SpotifyCommandController {
       }
 
       case 'queue_add': {
+        const shouldWaitForUid = command.waitForUid !== false
         const isDefaultEnd =
           !('beforeUid' in command && command.beforeUid !== undefined) &&
           !('afterUid' in command && command.afterUid !== undefined) &&
           (!('position' in command) || command.position === undefined || command.position === 'end')
 
-        const freshState = await this.waitForFreshQueueState(expectedGen)
+        let freshState = await this.waitForFreshQueueState(expectedGen, signal)
+        if (shouldWaitForUid && isDefaultEnd && freshState.queueNextTracks === undefined) {
+          await this.tryRefreshClusterState(expectedGen)
+          if (this.generation !== expectedGen) {
+            this.throwResetError()
+          }
+          if (signal?.aborted) {
+            throw this.createAbortError()
+          }
+          freshState = this.store.getState()
+        }
         const freshCtx = this.assertReadyForConnect()
         this.assertDeviceNotRestricted(freshCtx)
         this.assertNotLocalHiddenPlayer(freshCtx)
 
         if (isDefaultEnd) {
-          if (freshState.playerRestrictions?.disallowAddToQueue) {
+          if ((freshState.playerRestrictions ?? freshState.restrictions)?.disallowAddToQueue) {
             throw new SpotifyApiError(
               409,
               'command_restricted',
               'Adding to queue is not allowed in the current playback context'
             )
           }
+          let baselineState = freshState
+          let snapshot = shouldWaitForUid ? this.captureQueueAddSnapshot(freshState, null) : null
           await this.sendPlayerCommand(
             freshCtx,
             'add_to_queue',
             {
               track: serializeContextTrack(createQueuedTrackEntry(command.uri))
             },
-            expectedGen
+            expectedGen,
+            {
+              ...(shouldWaitForUid ? { skipPostCommandReconcile: true } : {}),
+              onBeforeRetry: () => {
+                baselineState = this.store.getState()
+                if (shouldWaitForUid) {
+                  snapshot = this.captureQueueAddSnapshot(baselineState, null)
+                }
+              }
+            }
           )
-          this.recordQueueMutationBaseline(freshState, expectedGen)
-          return
+          this.recordQueueMutationBaseline(snapshot?.state ?? baselineState, expectedGen)
+          if (!shouldWaitForUid || !snapshot || !snapshot.beforeKnown) {
+            return { uid: null }
+          }
+          const uid = await this.waitForAddedQueueUid(command, snapshot, expectedGen, signal)
+          if (
+            this.generation === expectedGen &&
+            (uid !== null || (!signal?.aborted && this.queueAddUidWaitTimeoutMs > 0))
+          ) {
+            this.pendingStateBaseline = null
+          }
+          return { uid }
         }
 
-        if (freshState.playerRestrictions?.disallowSetQueue) {
+        if ((freshState.playerRestrictions ?? freshState.restrictions)?.disallowSetQueue) {
           throw new SpotifyApiError(
             409,
             'command_restricted',
@@ -1535,6 +2147,8 @@ export class SpotifyCommandController {
         const nextTracks = [...currentTracks]
         const newEntry = createQueuedTrackEntry(command.uri)
         let insertIndex: number
+        let expectedUserQueueIndex: number
+        const beforeUserQueued = collectAudibleUserQueued(currentTracks, freshState.repeatMode)
         if ('beforeUid' in command && command.beforeUid !== undefined) {
           const anchorIdx = findAudibleTrackIndexByUid(
             currentTracks,
@@ -1556,6 +2170,8 @@ export class SpotifyCommandController {
             )
           }
           insertIndex = anchorIdx
+          const uIdx = beforeUserQueued.findIndex((it) => it.uid === command.beforeUid)
+          expectedUserQueueIndex = uIdx >= 0 ? uIdx : 0
         } else if ('afterUid' in command && command.afterUid !== undefined) {
           const anchorIdx = findAudibleTrackIndexByUid(
             currentTracks,
@@ -1577,22 +2193,54 @@ export class SpotifyCommandController {
             )
           }
           insertIndex = anchorIdx + 1
+          const uIdx = beforeUserQueued.findIndex((it) => it.uid === command.afterUid)
+          expectedUserQueueIndex = uIdx >= 0 ? uIdx + 1 : beforeUserQueued.length
         } else {
           // position === 'front'
           insertIndex = findFirstAudibleIndex(currentTracks, freshState.repeatMode)
+          expectedUserQueueIndex = 0
         }
 
         nextTracks.splice(insertIndex, 0, newEntry)
-        await this.sendSetQueue(freshCtx, freshState, nextTracks, expectedGen)
-        return
+        let snapshot = shouldWaitForUid
+          ? this.captureQueueAddSnapshot(freshState, expectedUserQueueIndex)
+          : null
+        await this.sendSetQueue(
+          freshCtx,
+          freshState,
+          nextTracks,
+          expectedGen,
+          shouldWaitForUid
+            ? {
+                skipPostCommandReconcile: true,
+                onBeforeRetry: () => {
+                  snapshot = this.captureQueueAddSnapshot(
+                    this.store.getState(),
+                    expectedUserQueueIndex
+                  )
+                }
+              }
+            : undefined
+        )
+        if (!shouldWaitForUid || !snapshot || !snapshot.beforeKnown) {
+          return { uid: null }
+        }
+        const uid = await this.waitForAddedQueueUid(command, snapshot, expectedGen, signal)
+        if (
+          this.generation === expectedGen &&
+          (uid !== null || (!signal?.aborted && this.queueAddUidWaitTimeoutMs > 0))
+        ) {
+          this.pendingStateBaseline = null
+        }
+        return { uid }
       }
 
       case 'queue_move': {
-        const freshState = await this.waitForFreshQueueState(expectedGen)
+        const freshState = await this.waitForFreshQueueState(expectedGen, signal)
         const freshCtx = this.assertReadyForConnect()
         this.assertDeviceNotRestricted(freshCtx)
         this.assertNotLocalHiddenPlayer(freshCtx)
-        if (freshState.playerRestrictions?.disallowSetQueue) {
+        if ((freshState.playerRestrictions ?? freshState.restrictions)?.disallowSetQueue) {
           throw new SpotifyApiError(
             409,
             'command_restricted',
@@ -1697,11 +2345,11 @@ export class SpotifyCommandController {
       }
 
       case 'queue_remove': {
-        const freshState = await this.waitForFreshQueueState(expectedGen)
+        const freshState = await this.waitForFreshQueueState(expectedGen, signal)
         const freshCtx = this.assertReadyForConnect()
         this.assertDeviceNotRestricted(freshCtx)
         this.assertNotLocalHiddenPlayer(freshCtx)
-        if (freshState.playerRestrictions?.disallowSetQueue) {
+        if ((freshState.playerRestrictions ?? freshState.restrictions)?.disallowSetQueue) {
           throw new SpotifyApiError(
             409,
             'command_restricted',
@@ -1732,11 +2380,11 @@ export class SpotifyCommandController {
       }
 
       case 'queue_clear': {
-        const freshState = await this.waitForFreshQueueState(expectedGen)
+        const freshState = await this.waitForFreshQueueState(expectedGen, signal)
         const freshCtx = this.assertReadyForConnect()
         this.assertDeviceNotRestricted(freshCtx)
         this.assertNotLocalHiddenPlayer(freshCtx)
-        if (freshState.playerRestrictions?.disallowSetQueue) {
+        if ((freshState.playerRestrictions ?? freshState.restrictions)?.disallowSetQueue) {
           throw new SpotifyApiError(
             409,
             'command_restricted',
@@ -1766,8 +2414,10 @@ export class SpotifyCommandController {
     ctx: ConnectCommandContext,
     state: ApplicationState,
     nextTracks: ContextTrack[],
-    expectedGen: number
+    expectedGen: number,
+    options?: { skipPostCommandReconcile?: boolean; onBeforeRetry?: () => void }
   ): Promise<void> {
+    let baselineState = state
     const args: Record<string, unknown> = {
       next_tracks: nextTracks.map(serializeContextTrack),
       prev_tracks: (state.queuePrevTracks ?? []).map(serializeContextTrack)
@@ -1775,8 +2425,14 @@ export class SpotifyCommandController {
     if (state.queueRevision) {
       args.queue_revision = state.queueRevision
     }
-    await this.sendPlayerCommand(ctx, 'set_queue', args, expectedGen)
-    this.recordQueueMutationBaseline(state, expectedGen)
+    await this.sendPlayerCommand(ctx, 'set_queue', args, expectedGen, {
+      skipPostCommandReconcile: options?.skipPostCommandReconcile,
+      onBeforeRetry: () => {
+        baselineState = this.store.getState()
+        options?.onBeforeRetry?.()
+      }
+    })
+    this.recordQueueMutationBaseline(baselineState, expectedGen)
   }
 }
 

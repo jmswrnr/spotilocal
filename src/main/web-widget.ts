@@ -1302,6 +1302,7 @@ const USER_STATE_KEYS: ReadonlyArray<keyof UserExposedState> = [
   'lastUpdatedAt',
   'context',
   'device',
+  'restrictions',
   'current',
   'transition',
   'queue',
@@ -1747,12 +1748,52 @@ app.post(
       )
       return
     }
+    if (res.destroyed || res.writableEnded) {
+      return
+    }
+    const abortController = new AbortController()
+    let settled = false
+    const cleanup = () => {
+      req.off?.('close', onReqClose)
+      res.off?.('close', onResClose)
+    }
+    const abortIfDisconnected = () => {
+      if (!settled && !abortController.signal.aborted) {
+        abortController.abort()
+      }
+    }
+    const onReqClose = () => {
+      if (!req.complete || res.destroyed) {
+        abortIfDisconnected()
+      }
+    }
+    const onResClose = () => {
+      if (!res.writableEnded) {
+        abortIfDisconnected()
+      }
+    }
+    req.on?.('close', onReqClose)
+    res.on?.('close', onResClose)
+
     try {
-      await spotifyCommandController.execute(req.body)
+      const result = await spotifyCommandController.execute(req.body, {
+        signal: abortController.signal
+      })
+      settled = true
+      cleanup()
       if (!res.headersSent && !res.writableEnded && !res.destroyed) {
-        res.status(200).json({ ok: true })
+        if (result && typeof result === 'object' && 'uid' in result) {
+          res.status(200).json({ ok: true, uid: result.uid })
+        } else {
+          res.status(200).json({ ok: true })
+        }
       }
     } catch (error) {
+      settled = true
+      cleanup()
+      if (abortController.signal.aborted || res.destroyed || res.writableEnded) {
+        return
+      }
       if (error instanceof SpotifyApiError) {
         sendApiError(res, error.status, error.code, error.message, {
           retryAfterMs: error.retryAfterMs,
@@ -3046,11 +3087,13 @@ applicationStore.subscribe((state) => {
     // so `state.device` and `state.devices` always update atomically and never contradict.
     const clearPrevious = state.previous.length === 0 && lastHealthyState.previous.length > 0
     const syncDevice = !Object.is(state.device, lastHealthyState.device)
-    if (clearPrevious || syncDevice) {
+    const syncRestrictions = !Object.is(state.restrictions, lastHealthyState.restrictions)
+    if (clearPrevious || syncDevice || syncRestrictions) {
       broadcastStateUpdate({
         ...lastHealthyState,
         ...(clearPrevious ? { previous: [] } : {}),
-        ...(syncDevice ? { device: state.device } : {})
+        ...(syncDevice ? { device: state.device } : {}),
+        ...(syncRestrictions ? { restrictions: state.restrictions } : {})
       })
     }
     return

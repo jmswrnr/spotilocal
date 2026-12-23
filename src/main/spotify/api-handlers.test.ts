@@ -1386,7 +1386,8 @@ describe('player_state source ordering and proto3 edge cases', () => {
         name: 'Living Room',
         type: 'speaker',
         volume: 1,
-        supportsVolume: true
+        supportsVolume: true,
+        isRestricted: false
       })
       // Active device first, then alphabetical by name (id tie-break); hobs/observer/hidden/non-player excluded
       expect(applicationStore.getState().connectDevices.map((d) => d.id)).toEqual([
@@ -1565,7 +1566,8 @@ describe('player_state source ordering and proto3 edge cases', () => {
         name: 'Zed Desktop',
         type: 'computer',
         volume: 0,
-        supportsVolume: true
+        supportsVolume: true,
+        isRestricted: false
       })
       expect(applicationStore.getState().activeDeviceAliasId).toBe('7')
 
