@@ -20,8 +20,12 @@ class FakeWebContents extends EventEmitter {
     webRequest: {
       beforeSendHeadersListener: AnyFn | null
       headersReceivedListener: AnyFn | null
+      completedListener: AnyFn | null
+      errorOccurredListener: AnyFn | null
       onBeforeSendHeaders: (filter: unknown, fn: AnyFn) => void
       onHeadersReceived: (fn: AnyFn) => void
+      onCompleted: (filter: unknown, fn: AnyFn) => void
+      onErrorOccurred: (filter: unknown, fn: AnyFn) => void
     }
   }
 
@@ -141,11 +145,19 @@ const createFakeSession = (): FakeWebContents['session'] => {
     webRequest: {
       beforeSendHeadersListener: null,
       headersReceivedListener: null,
+      completedListener: null,
+      errorOccurredListener: null,
       onBeforeSendHeaders: (_filter: unknown, fn: AnyFn) => {
         sessionObj.webRequest.beforeSendHeadersListener = fn
       },
       onHeadersReceived: (fn: AnyFn) => {
         sessionObj.webRequest.headersReceivedListener = fn
+      },
+      onCompleted: (_filter: unknown, fn: AnyFn) => {
+        sessionObj.webRequest.completedListener = fn
+      },
+      onErrorOccurred: (_filter: unknown, fn: AnyFn) => {
+        sessionObj.webRequest.errorOccurredListener = fn
       }
     }
   }
@@ -1109,7 +1121,8 @@ describe('main lifecycle, security, and crash recovery integration', () => {
     ipcMainEmitter.emit('open-api-playground', makeSettingsIpcEvent(settingsWin))
     expect(shell.openExternal).not.toHaveBeenCalled()
 
-    // Verify intercepted Bearer token is mirrored to spotifySession and wiped on before-quit
+    // Verify intercepted Bearer token is mirrored to spotifySession (only when logged in) and wiped on before-quit
+    applicationStore.setState({ isLoggedIn: true })
     const listener = spotifySession.webRequest.beforeSendHeadersListener
     expect(listener).toBeTypeOf('function')
     const cb = vi.fn()
@@ -1246,5 +1259,112 @@ describe('main lifecycle, security, and crash recovery integration', () => {
     } finally {
       vi.unstubAllEnvs()
     }
+  })
+
+  it('ignores ERR_ABORTED (-3) on did-fail-load for refreshInFlight, clears it on real load failures, and clamps spoofed receivedAtMs on spotify-client-token', async () => {
+    const { spotifyWin } = await bootMain()
+    const { spotifySession: spotifySessionStore } = await import('./spotify/session')
+
+    // 1. did-fail-load with ERR_ABORTED (-3) or subframe must NOT end an active credential refresh
+    spotifySessionStore.beginCredentialRefresh()
+    spotifyWin.webContents.emit(
+      'did-fail-load',
+      {},
+      -3,
+      'ERR_ABORTED',
+      'https://open.spotify.com/',
+      true
+    )
+    expect(spotifySessionStore.isRefreshingCredentials()).toBe(true)
+
+    spotifyWin.webContents.emit(
+      'did-fail-load',
+      {},
+      -105,
+      'ERR_NAME_NOT_RESOLVED',
+      'https://open.spotify.com/subframe',
+      false
+    )
+    expect(spotifySessionStore.isRefreshingCredentials()).toBe(true)
+
+    // Real main-frame load failure ends refreshInFlight so waiting API callers unblock immediately
+    spotifyWin.webContents.emit(
+      'did-fail-load',
+      {},
+      -105,
+      'ERR_NAME_NOT_RESOLVED',
+      'https://open.spotify.com/',
+      true
+    )
+    expect(spotifySessionStore.isRefreshingCredentials()).toBe(false)
+
+    // 2. spotify-client-token clamps out-of-range renderer receivedAtMs to main Date.now()
+    const clientTokenBody = new TextEncoder().encode(
+      JSON.stringify({
+        granted_token: { token: 'ctok-clamped-1234567890', expires_after_seconds: 120 }
+      })
+    )
+    const nowBefore = Date.now()
+    ipcMainEmitter.emit(
+      'spotify-client-token',
+      {
+        sender: spotifyWin.webContents,
+        senderFrame: { parent: null, url: 'https://open.spotify.com/' }
+      },
+      {
+        contentType: 'application/json',
+        body: clientTokenBody,
+        receivedAtMs: nowBefore + 365 * 24 * 60 * 60 * 1_000
+      }
+    )
+    const snap = spotifySessionStore.getSnapshot()
+    expect(snap.clientToken).toBe('ctok-clamped-1234567890')
+    expect(snap.clientTokenExpiresAtLocalMs).toBeGreaterThanOrEqual(nowBefore + 115_000)
+    expect(snap.clientTokenExpiresAtLocalMs).toBeLessThanOrEqual(Date.now() + 125_000)
+
+    // 3. onHeadersReceived 401 on api-partner.spotify.com marks tracked accessToken rejected
+    const { applicationStore: appStore } = await import('./state')
+    appStore.setState({ isLoggedIn: true })
+    spotifySessionStore.setAccessToken('partner-401-token-12345', { source: 'api-token' })
+    spotifySession.webRequest.beforeSendHeadersListener!(
+      {
+        id: 777,
+        webContentsId: spotifyWin.webContents.id,
+        url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+        method: 'POST',
+        requestHeaders: {
+          Authorization: 'Bearer partner-401-token-12345'
+        }
+      },
+      vi.fn()
+    )
+    spotifySession.webRequest.headersReceivedListener!(
+      {
+        id: 777,
+        webContentsId: spotifyWin.webContents.id,
+        resourceType: 'xhr',
+        url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+        statusCode: 401,
+        responseHeaders: {}
+      },
+      vi.fn()
+    )
+    expect(spotifySessionStore.getSnapshot().accessToken).toBeNull()
+
+    // 4. onHeadersReceived main-frame HTTP 503 on open.spotify.com ends refreshInFlight immediately
+    spotifySessionStore.beginCredentialRefresh()
+    expect(spotifySessionStore.isRefreshingCredentials()).toBe(true)
+    spotifySession.webRequest.headersReceivedListener!(
+      {
+        id: 778,
+        webContentsId: spotifyWin.webContents.id,
+        resourceType: 'mainFrame',
+        url: 'https://open.spotify.com/',
+        statusCode: 503,
+        responseHeaders: {}
+      },
+      vi.fn()
+    )
+    expect(spotifySessionStore.isRefreshingCredentials()).toBe(false)
   })
 })

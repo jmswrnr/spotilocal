@@ -139,3 +139,28 @@ export const readBoundedResponseText = async (
 
   return ''
 }
+
+const BEARER_OR_JWT_RE =
+  /\bBearer\s+[A-Za-z0-9._~+/=-]+|\b(?:access_token|client_token|refresh_token)=[^&\s"']+|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?\b|[A-Za-z0-9+/_=-]{48,}/gi
+
+/**
+ * Normalize an upstream HTTP error response snippet for diagnostics while redacting
+ * anything resembling a bearer/JWT/opaque credential token.
+ */
+export const sanitizeAuthErrorBodySnippet = (
+  text: string | null | undefined,
+  maxLength = 200
+): string => {
+  if (!text) {
+    return ''
+  }
+  const normalized = text
+    .replace(/[\r\n\t\0]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+  if (!normalized) {
+    return ''
+  }
+  const redacted = normalized.replace(BEARER_OR_JWT_RE, '<redacted>')
+  return redacted.length > maxLength ? `${redacted.slice(0, maxLength)}...` : redacted
+}

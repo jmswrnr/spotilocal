@@ -12,6 +12,7 @@ import {
   parseUpstreamRetryAfterMs,
   readBoundedResponseText,
   resolveSpotifyFetch,
+  sanitizeAuthErrorBodySnippet,
   SpotifyApiError,
   type SpotifyFetchImpl
 } from './api-error'
@@ -31,6 +32,9 @@ export const MAX_SEARCH_OFFSET = 1_000
 
 const SEARCH_TIMEOUT_MS = 10_000
 const MAX_SEARCH_RESPONSE_BYTES = 2 * 1024 * 1024 // 2 MB
+const MAX_AUTH_ERROR_BODY_BYTES = 4 * 1024
+const COLD_CLIENT_TOKEN_WAIT_MS = 2_500
+const AUTH_REFRESH_WAIT_MS = 8_000
 const CACHE_TTL_MS = 60_000
 const MAX_CACHE_ENTRIES = 100
 const MAX_IN_FLIGHT_SEARCHES = 16
@@ -256,15 +260,28 @@ type SearchStoreSnapshot = Pick<ApplicationState, 'isLoggedIn'> & {
 export class SpotifySearchClient {
   private readonly cache = new Map<string, CacheEntry>()
   private readonly inFlight = new Map<string, InFlightSearch>()
+  private readonly trackResolvedListeners = new Set<
+    (tracks: readonly SpotilocalSearchTrack[]) => void
+  >()
   private retryAfterUntil = 0
   private generation = 0
+  private waitedColdClientTokenForAccessToken: string | null = null
 
   constructor(
     private readonly session: SpotifySessionStore = spotifySession,
     private readonly fetchImpl?: SpotifyFetchImpl,
     private readonly getState: () => SearchStoreSnapshot = () => applicationStore.getState(),
-    private readonly nowMs: () => number = () => monotonicNow()
+    private readonly nowMs: () => number = () => monotonicNow(),
+    private readonly authWaitTimeoutMs: number = AUTH_REFRESH_WAIT_MS,
+    private readonly coldClientTokenWaitMs: number = COLD_CLIENT_TOKEN_WAIT_MS
   ) {}
+
+  onTracksResolved(listener: (tracks: readonly SpotilocalSearchTrack[]) => void): () => void {
+    this.trackResolvedListeners.add(listener)
+    return () => {
+      this.trackResolvedListeners.delete(listener)
+    }
+  }
 
   private throwResetError(): never {
     const state = this.getState()
@@ -284,6 +301,7 @@ export class SpotifySearchClient {
   reset(): void {
     this.generation += 1
     this.retryAfterUntil = 0
+    this.waitedColdClientTokenForAccessToken = null
     this.cache.clear()
     for (const entry of [...this.inFlight.values()]) {
       try {
@@ -312,7 +330,12 @@ export class SpotifySearchClient {
       throw new SpotifyApiError(503, 'not_logged_in', 'Spotify session is not logged in')
     }
     const snap = this.session.getSnapshot()
-    if (state.isLoggedIn !== true || !snap.accessToken) {
+    const canWaitForCredentials =
+      state.isLoggedIn === true &&
+      (Boolean(snap.accessToken) ||
+        this.session.isRefreshingCredentials() ||
+        this.session.hasEverHadAccessToken())
+    if (!canWaitForCredentials) {
       throw new SpotifyApiError(
         503,
         'session_not_ready',
@@ -387,12 +410,20 @@ export class SpotifySearchClient {
 
     const onCallerAbort = () => releaseWaiter(true)
     options?.signal?.addEventListener('abort', onCallerAbort, { once: true })
+    if (options?.signal?.aborted) {
+      active.promise.catch(() => {})
+      releaseWaiter(true)
+      options.signal.removeEventListener('abort', onCallerAbort)
+      const err = new Error('Search request aborted')
+      err.name = 'AbortError'
+      throw err
+    }
     try {
       const result = await raceWithAbortSignal(active.promise, options?.signal)
       return { ...result, query: validated.query }
     } finally {
       options?.signal?.removeEventListener('abort', onCallerAbort)
-      releaseWaiter(false)
+      releaseWaiter(Boolean(options?.signal?.aborted))
     }
   }
 
@@ -406,6 +437,91 @@ export class SpotifySearchClient {
       }
     }
     this.cache.set(key, { value, expiresAt: this.nowMs() + CACHE_TTL_MS })
+  }
+
+  private shouldWaitForCredentials(): boolean {
+    if (!this.session.isAccessTokenUsable() || this.session.isRefreshingCredentials()) {
+      return true
+    }
+    if (!this.session.isClientTokenUsable()) {
+      const snap = this.session.getSnapshot()
+      if (snap.clientToken !== null) {
+        return true
+      }
+      if (
+        this.coldClientTokenWaitMs > 0 &&
+        snap.accessToken !== null &&
+        this.waitedColdClientTokenForAccessToken !== snap.accessToken &&
+        this.session.hasAuthRecoveryHandler()
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private async ensureCredentialsBeforeSearch(
+    controller: AbortController,
+    expectedGen: number
+  ): Promise<void> {
+    if (!this.session.isAccessTokenUsable() || this.session.isRefreshingCredentials()) {
+      const recoveryActive =
+        this.session.isRefreshingCredentials() || this.session.requestAuthRecovery()
+      if (recoveryActive) {
+        const ready = await this.session.waitForFreshCredentials({
+          timeoutMs: this.authWaitTimeoutMs,
+          signal: controller.signal
+        })
+        if (this.generation !== expectedGen) {
+          this.throwResetError()
+        }
+        if (!ready && !this.session.isAccessTokenUsable(0)) {
+          throw new SpotifyApiError(
+            503,
+            'session_not_ready',
+            'Spotify session credentials are not ready yet'
+          )
+        }
+      } else if (!this.session.isAccessTokenUsable(0)) {
+        throw new SpotifyApiError(
+          503,
+          'session_not_ready',
+          'Spotify session credentials are not ready yet'
+        )
+      }
+    }
+
+    const snap = this.session.getSnapshot()
+    if (!this.session.isClientTokenUsable()) {
+      const hasExpiredClientToken = snap.clientToken !== null
+      if (hasExpiredClientToken) {
+        this.session.markClientTokenRejected(snap.clientToken)
+        const recoveryActive =
+          this.session.isRefreshingCredentials() || this.session.requestAuthRecovery()
+        if (recoveryActive) {
+          await this.session.waitForFreshCredentials({
+            staleClientToken: snap.clientToken,
+            requireClientToken: true,
+            timeoutMs: this.authWaitTimeoutMs,
+            signal: controller.signal
+          })
+        }
+      } else if (
+        this.coldClientTokenWaitMs > 0 &&
+        snap.accessToken !== null &&
+        this.waitedColdClientTokenForAccessToken !== snap.accessToken &&
+        (this.session.isRefreshingCredentials() || this.session.hasAuthRecoveryHandler())
+      ) {
+        this.waitedColdClientTokenForAccessToken = snap.accessToken
+        await this.session.waitForFreshCredentials({
+          waitForClientTokenMs: this.coldClientTokenWaitMs,
+          signal: controller.signal
+        })
+      }
+      if (this.generation !== expectedGen) {
+        this.throwResetError()
+      }
+    }
   }
 
   private async fetchTracksFromPathfinder(
@@ -435,74 +551,154 @@ export class SpotifySearchClient {
       }
     }
 
-    let bodyText: string | null
+    let bodyText: string | null = null
     try {
       const fetchFn = resolveSpotifyFetch(this.fetchImpl)
-      const response = await fetchFn(PATHFINDER_QUERY_URL, {
-        method: 'POST',
-        headers: this.session.buildSpotifyHeaders({ contentType: 'application/json' }),
-        body: JSON.stringify(payload),
-        credentials: 'omit',
-        redirect: 'manual',
-        signal: controller.signal
-      })
 
-      if (this.generation !== expectedGen) {
-        cancelResponseBody(response)
-        this.throwResetError()
-      }
-
-      if (response.status >= 300 && response.status < 400) {
-        cancelResponseBody(response)
-        throw new SpotifyApiError(
-          502,
-          'upstream_error',
-          `Spotify catalog search returned unexpected redirect (${response.status})`,
-          { upstreamStatus: response.status }
-        )
-      }
-
-      if (response.status === 429) {
-        const retryAfterMs = parseUpstreamRetryAfterMs(
-          response.headers?.get?.('retry-after') ?? null
-        )
-        cancelResponseBody(response)
-        if (this.generation === expectedGen) {
-          this.retryAfterUntil = this.nowMs() + retryAfterMs
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt === 0 && this.shouldWaitForCredentials()) {
+          await this.ensureCredentialsBeforeSearch(controller, expectedGen)
         }
-        throw new SpotifyApiError(429, 'rate_limited', 'Spotify rate limited catalog search', {
-          retryAfterMs,
-          upstreamStatus: 429
-        })
-      }
-
-      if (response.status === 401 || response.status === 403) {
-        cancelResponseBody(response)
-        if (!this.session.getSnapshot().clientToken) {
-          logger.warn(
-            'spotify-search',
-            `Pathfinder search returned HTTP ${response.status} while client-token was absent`
+        if (this.generation !== expectedGen) {
+          this.throwResetError()
+        }
+        const usedSnap = this.session.getSnapshot()
+        if (!usedSnap.accessToken) {
+          throw new SpotifyApiError(
+            503,
+            'session_not_ready',
+            'Spotify session credentials are not ready yet'
           )
         }
-        throw new SpotifyApiError(
-          502,
-          'upstream_auth_error',
-          `Spotify rejected catalog search authorization (HTTP ${response.status})`,
-          { upstreamStatus: response.status }
-        )
-      }
 
-      if (!response.ok) {
-        cancelResponseBody(response)
-        throw new SpotifyApiError(
-          502,
-          'upstream_error',
-          `Spotify catalog search returned HTTP ${response.status}`,
-          { upstreamStatus: response.status }
-        )
-      }
+        const response = await fetchFn(PATHFINDER_QUERY_URL, {
+          method: 'POST',
+          headers: this.session.buildSpotifyHeaders({ contentType: 'application/json' }),
+          body: JSON.stringify(payload),
+          credentials: 'omit',
+          redirect: 'manual',
+          signal: controller.signal
+        })
 
-      bodyText = await readBoundedResponseText(response, MAX_SEARCH_RESPONSE_BYTES)
+        if (this.generation !== expectedGen) {
+          cancelResponseBody(response)
+          this.throwResetError()
+        }
+
+        if (response.status >= 300 && response.status < 400) {
+          cancelResponseBody(response)
+          throw new SpotifyApiError(
+            502,
+            'upstream_error',
+            `Spotify catalog search returned unexpected redirect (${response.status})`,
+            { upstreamStatus: response.status }
+          )
+        }
+
+        if (response.status === 429) {
+          const retryAfterMs = parseUpstreamRetryAfterMs(
+            response.headers?.get?.('retry-after') ?? null
+          )
+          cancelResponseBody(response)
+          if (this.generation === expectedGen) {
+            this.retryAfterUntil = this.nowMs() + retryAfterMs
+          }
+          throw new SpotifyApiError(429, 'rate_limited', 'Spotify rate limited catalog search', {
+            retryAfterMs,
+            upstreamStatus: 429
+          })
+        }
+
+        if (response.status === 401 || response.status === 403) {
+          const rawErrBody = await readBoundedResponseText(
+            response,
+            MAX_AUTH_ERROR_BODY_BYTES
+          ).catch(() => null)
+          if (this.generation !== expectedGen) {
+            this.throwResetError()
+          }
+          const snippet = sanitizeAuthErrorBodySnippet(rawErrBody)
+          logger.warn(
+            'spotify-search',
+            `Pathfinder search returned HTTP ${response.status} (attempt ${attempt + 1})`,
+            {
+              hasClientToken: Boolean(usedSnap.clientToken),
+              accessTokenUsable: this.session.isAccessTokenUsable(0),
+              ...(snippet ? { body: snippet } : {})
+            }
+          )
+
+          const clientTokenRejectedInBody =
+            response.status === 403 && /client[-_\s]?token|invalid.*client/i.test(rawErrBody ?? '')
+
+          const shouldRetryAuth =
+            attempt === 0 &&
+            (response.status === 401 ||
+              !usedSnap.clientToken ||
+              !this.session.isClientTokenUsable() ||
+              clientTokenRejectedInBody)
+
+          if (shouldRetryAuth) {
+            const isClientOnly403 = response.status === 403
+            if (!isClientOnly403) {
+              this.session.markAccessTokenRejected(usedSnap.accessToken)
+            } else if (usedSnap.clientToken) {
+              this.session.markClientTokenRejected(usedSnap.clientToken)
+            }
+
+            const alreadyRotated = isClientOnly403
+              ? this.session.isClientTokenUsable() &&
+                this.session.getSnapshot().clientToken !== usedSnap.clientToken
+              : this.session.isAccessTokenUsable() &&
+                this.session.getSnapshot().accessToken !== usedSnap.accessToken
+
+            if (alreadyRotated) {
+              continue
+            }
+
+            const triggered = this.session.requestAuthRecovery()
+            if (triggered || this.session.isRefreshingCredentials()) {
+              const refreshed = await this.session.waitForFreshCredentials({
+                staleAccessToken: isClientOnly403 ? null : usedSnap.accessToken,
+                staleClientToken: isClientOnly403 ? usedSnap.clientToken : null,
+                requireClientToken: isClientOnly403,
+                timeoutMs: this.authWaitTimeoutMs,
+                signal: controller.signal
+              })
+              if (this.generation !== expectedGen) {
+                this.throwResetError()
+              }
+              if (refreshed) {
+                continue
+              }
+            }
+          } else if (response.status === 401) {
+            this.session.markAccessTokenRejected(usedSnap.accessToken)
+          } else if (response.status === 403 && usedSnap.clientToken && clientTokenRejectedInBody) {
+            this.session.markClientTokenRejected(usedSnap.clientToken)
+          }
+
+          throw new SpotifyApiError(
+            502,
+            'upstream_auth_error',
+            `Spotify rejected catalog search authorization (HTTP ${response.status})`,
+            { upstreamStatus: response.status }
+          )
+        }
+
+        if (!response.ok) {
+          cancelResponseBody(response)
+          throw new SpotifyApiError(
+            502,
+            'upstream_error',
+            `Spotify catalog search returned HTTP ${response.status}`,
+            { upstreamStatus: response.status }
+          )
+        }
+
+        bodyText = await readBoundedResponseText(response, MAX_SEARCH_RESPONSE_BYTES)
+        break
+      }
     } catch (error) {
       if (error instanceof SpotifyApiError) {
         throw error
@@ -622,6 +818,13 @@ export class SpotifySearchClient {
     if (this.generation === expectedGen && errors.length === 0) {
       const cacheKey = `${params.query.toLowerCase()}\0${params.limit}\0${params.offset}`
       this.setCache(cacheKey, result)
+      for (const listener of [...this.trackResolvedListeners]) {
+        try {
+          listener(items)
+        } catch {
+          // Isolate subscriber errors.
+        }
+      }
     }
 
     return result

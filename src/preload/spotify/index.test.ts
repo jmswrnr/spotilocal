@@ -924,4 +924,140 @@ describe('spotify preload window.fetch and window.WebSocket runtime hooks', () =
     await expect(proto.setMediaKeys!(null)).resolves.toBeUndefined()
     expect(original).toHaveBeenCalledWith(null)
   })
+
+  it('captures authenticated /api/token, /v1/clienttoken, and Dealer WS access_token while ignoring anonymous tokens', async () => {
+    const serverDate = 'Tue, 22 Dec 2026 23:00:00 GMT'
+    const nativeLikeFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = extractRequestUrl(input) ?? ''
+      if (url.includes('/api/token?reason=init')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({
+            'content-type': 'application/json',
+            date: serverDate
+          }),
+          clone: () => ({
+            arrayBuffer: async () =>
+              new TextEncoder().encode(
+                JSON.stringify({
+                  accessToken: 'auth-token-1234567890',
+                  accessTokenExpirationTimestampMs: 1_798_000_000_000,
+                  isAnonymous: false
+                })
+              ).buffer
+          })
+        } as unknown as Response
+      }
+      if (url.includes('/api/token?reason=anon')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          clone: () => ({
+            arrayBuffer: async () =>
+              new TextEncoder().encode(
+                JSON.stringify({
+                  accessToken: 'anon-token-1234567890',
+                  accessTokenExpirationTimestampMs: 1_798_000_000_000,
+                  isAnonymous: true
+                })
+              ).buffer
+          })
+        } as unknown as Response
+      }
+      if (url === 'https://clienttoken.spotify.com/v1/clienttoken') {
+        const body = new TextEncoder().encode(
+          JSON.stringify({
+            granted_token: { token: 'ctok-1234567890', expires_after_seconds: 3600 }
+          })
+        )
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({
+            'content-type': 'application/json',
+            'content-length': String(body.byteLength)
+          }),
+          clone: () => ({
+            arrayBuffer: async () => body.slice().buffer
+          })
+        } as unknown as Response
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        clone: () => ({})
+      } as unknown as Response
+    })
+    Object.defineProperty(nativeLikeFetch, 'toString', {
+      value: () => 'function fetch() { [native code] }'
+    })
+
+    class FakeWebSocket extends EventTarget {
+      url: string
+      constructor(url: string | URL) {
+        super()
+        this.url = String(url)
+      }
+    }
+    Object.defineProperty(FakeWebSocket, 'toString', {
+      value: () => 'function WebSocket() { [native code] }'
+    })
+
+    const mockWindow = {
+      location: { href: 'https://open.spotify.com/' },
+      fetch: nativeLikeFetch as unknown as typeof fetch,
+      WebSocket: FakeWebSocket as unknown as typeof WebSocket,
+      addEventListener: vi.fn()
+    }
+    ;(globalThis as Record<string, unknown>).window = mockWindow
+    ;(globalThis as Record<string, unknown>).WebSocket = FakeWebSocket
+
+    await import('./index')
+
+    await mockWindow.fetch('https://open.spotify.com/api/token?reason=init')
+    await mockWindow.fetch('https://open.spotify.com/api/token?reason=anon')
+    await mockWindow.fetch('https://clienttoken.spotify.com/v1/clienttoken', { method: 'POST' })
+
+    await vi.waitFor(() => {
+      expect(mockIpcSend).toHaveBeenCalledWith('spotify-session-token', {
+        accessToken: 'auth-token-1234567890',
+        expiresAtMs: 1_798_000_000_000,
+        serverDateMs: Date.parse(serverDate)
+      })
+      expect(mockIpcSend).toHaveBeenCalledWith(
+        'spotify-client-token',
+        expect.objectContaining({
+          contentType: 'application/json'
+        })
+      )
+    })
+    // Anonymous /api/token response must never be forwarded
+    expect(mockIpcSend).not.toHaveBeenCalledWith(
+      'spotify-session-token',
+      expect.objectContaining({ accessToken: 'anon-token-1234567890' })
+    )
+
+    // Dealer WS open forwards ?access_token=, while non-dealer WS is ignored
+    mockIpcSend.mockClear()
+    const dealerWs = new mockWindow.WebSocket(
+      'wss://gew1-dealer.spotify.com/?access_token=dealer-token-1234567890'
+    )
+    dealerWs.dispatchEvent(new Event('open'))
+    const otherWs = new mockWindow.WebSocket(
+      'wss://evil.example/?access_token=evil-token-1234567890'
+    )
+    otherWs.dispatchEvent(new Event('open'))
+
+    expect(mockIpcSend).toHaveBeenCalledWith('spotify-dealer-token', 'dealer-token-1234567890')
+    expect(mockIpcSend).not.toHaveBeenCalledWith('spotify-dealer-token', 'evil-token-1234567890')
+    // spotify-logged-in must be emitted BEFORE spotify-dealer-token so main does not drop the initial token
+    const channels = mockIpcSend.mock.calls.map((c) => c[0])
+    expect(channels.indexOf('spotify-logged-in')).toBeGreaterThanOrEqual(0)
+    expect(channels.indexOf('spotify-logged-in')).toBeLessThan(
+      channels.indexOf('spotify-dealer-token')
+    )
+  })
 })

@@ -14,6 +14,7 @@ export type SpotifyRecoveryReason =
   | 'load-failed'
   | 'pending-online'
   | 'renderer-unresponsive'
+  | 'auth-token-rejected'
 
 export interface SpotifyPlaybackSnapshot {
   isLoggedIn: boolean | null
@@ -347,6 +348,23 @@ export class SpotifyConnectionWatchdog {
 
   onLogoutEnd(): void {
     this.resetSessionTracking()
+  }
+
+  /**
+   * Coalesced recovery trigger invoked when an upstream Spotify API call rejects our
+   * access or client token with HTTP 401/403 (or when a token is known expired).
+   * Clears any pending wake/unlock delay timer so recovery runs immediately while still
+   * respecting offline deferral, busy state, backoff, and reload -> login escalation.
+   */
+  requestAuthRecovery(): boolean {
+    if (this.isSuspended || this.deps.isBusy()) {
+      return false
+    }
+    const snapshot = this.deps.getPlaybackSnapshot()
+    if (snapshot.isLoggedIn !== true) {
+      return false
+    }
+    return this.tryRecover('auth-token-rejected')
   }
 
   onDealerOpen(openCount: number): void {
@@ -884,6 +902,7 @@ export class SpotifyConnectionWatchdog {
     const prevConnectErrorStatus = this.lastConnectStateErrorStatus
 
     this.clearHealthCheckTimer()
+    this.clearDelayedTimer()
     this.pendingRecoveryReason = null
     this.loggedOfflineDeferral = false
     this.hasMainFrameLoadFailed = false

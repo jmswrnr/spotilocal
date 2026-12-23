@@ -4,18 +4,24 @@ import {
   DEALER_ACTIVITY_THROTTLE_MS,
   disableProtectedMediaPlayback,
   ensureRightSidebarNowPlayingView,
+  extractDealerWsAccessToken,
   extractLyricsTrackUri,
   extractRequestMethod,
   extractRequestUrl,
   handleDealerMessageData,
   handleSpotifyJsonByPath,
   isAbortError,
+  isSpotifyAccessTokenUrl,
+  isSpotifyClientTokenUrl,
   isSpotifyPlayerLocation,
+  MAX_AUTH_TOKEN_BYTES,
   MAX_PASSIVE_EXTENDED_METADATA_BYTES,
   MAX_PASSIVE_LYRICS_BYTES,
   MAX_TIME_SYNC_RTT_MS,
   MAX_WALL_CLOCK_JUMP_MS,
+  MIN_VALID_SERVER_TIMESTAMP_MS,
   parseSpotifyHttpsUrl,
+  tapBoundedResponseBytes,
   tapBoundedResponseJson
 } from './helpers'
 
@@ -92,7 +98,62 @@ if (isSpotifyPlayerLocation(window.location?.href)) {
       const rawUrl = extractRequestUrl(args?.[0])
       const parsedUrl = rawUrl ? parseSpotifyHttpsUrl(rawUrl, window.location.href) : null
       const pathname = parsedUrl?.pathname
-      if (pathname) {
+      if (parsedUrl && pathname) {
+        if (isSpotifyAccessTokenUrl(parsedUrl)) {
+          const response = await superFetch(...args)
+          if (response.ok) {
+            const rawDateHeader = response.headers?.get?.('date') ?? null
+            const parsedServerDate = rawDateHeader ? Date.parse(rawDateHeader) : NaN
+            const serverDateMs =
+              Number.isFinite(parsedServerDate) && parsedServerDate > MIN_VALID_SERVER_TIMESTAMP_MS
+                ? parsedServerDate
+                : null
+            tapBoundedResponseJson(response, MAX_AUTH_TOKEN_BYTES, (json) => {
+              if (!json || typeof json !== 'object' || Array.isArray(json)) {
+                return
+              }
+              const rec = json as Record<string, unknown>
+              if (rec.isAnonymous !== false) {
+                return
+              }
+              const accessToken = rec.accessToken
+              const expiresAtMs = rec.accessTokenExpirationTimestampMs
+              if (
+                typeof accessToken === 'string' &&
+                accessToken.length >= 10 &&
+                accessToken.length <= 4096 &&
+                !/[\s\r\n\0]/.test(accessToken) &&
+                typeof expiresAtMs === 'number' &&
+                Number.isFinite(expiresAtMs) &&
+                expiresAtMs > MIN_VALID_SERVER_TIMESTAMP_MS
+              ) {
+                ipcRenderer.send('spotify-session-token', {
+                  accessToken,
+                  expiresAtMs,
+                  serverDateMs
+                })
+              }
+            })
+          }
+          return response
+        }
+
+        if (isSpotifyClientTokenUrl(parsedUrl)) {
+          const response = await superFetch(...args)
+          if (response.ok) {
+            const receivedAtMs = Date.now()
+            const contentType = response.headers?.get?.('content-type') ?? ''
+            tapBoundedResponseBytes(response, MAX_AUTH_TOKEN_BYTES, (bytes) => {
+              ipcRenderer.send('spotify-client-token', {
+                contentType,
+                body: bytes,
+                receivedAtMs
+              })
+            })
+          }
+          return response
+        }
+
         if (pathname.includes('/pathfinder/v2/query') || pathname.includes('/v1/tracks')) {
           const response = await superFetch(...args)
           tapResponseJson(response, (json) => {
@@ -222,6 +283,10 @@ if (isSpotifyPlayerLocation(window.location?.href)) {
             () => {
               activeDealerSockets.add(this)
               ipcRenderer.send('spotify-logged-in')
+              const wsAccessToken = extractDealerWsAccessToken(url)
+              if (wsAccessToken) {
+                ipcRenderer.send('spotify-dealer-token', wsAccessToken)
+              }
               ipcRenderer.send('spotify-dealer-status', {
                 event: 'open',
                 openCount: activeDealerSockets.size

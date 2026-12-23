@@ -24,7 +24,7 @@ import {
   handleSpotifyTrackDataV2
 } from './spotify/api-handlers'
 import { extendedMetadataFetcher } from './spotify/extended-metadata'
-import { spotifySession } from './spotify/session'
+import { decodeClientTokenResponse, spotifySession } from './spotify/session'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
 import {
   applicationStore,
@@ -146,18 +146,22 @@ const isFromSpotifyWindow = (event: Electron.IpcMainEvent): boolean =>
     isSpotifyPlayerOrigin(event.senderFrame.url)
   )
 
-const safeLoadSpotifyUrl = async (url: string, label: string) => {
+const safeLoadSpotifyUrl = async (url: string, label: string): Promise<boolean> => {
   if (isQuitting || !spotifyWindow || spotifyWindow.isDestroyed()) {
-    return
+    return false
   }
   try {
     await spotifyWindow.loadURL(url)
+    return true
   } catch (error) {
     // ERR_ABORTED is expected when Spotify immediately redirects during OAuth/session restore.
     const code = (error as { code?: string })?.code
     if (code !== 'ERR_ABORTED') {
       logger.warn('spotify', `Failed to load ${label}`, error)
+      spotifySession.endCredentialRefresh()
+      return false
     }
+    return true
   }
 }
 
@@ -722,7 +726,26 @@ if (!gotTheLock) {
       .replace(/\s*(Electron|Spotilocal)\/\S+/gi, '')
     spotifyWindow.webContents.setUserAgent(cleanUserAgent)
     spotifySession.setUserAgent(cleanUserAgent)
-    extendedMetadataFetcher.setUserAgent(cleanUserAgent)
+    spotifySession.setSystemClockOffsetProvider(() => applicationStore.getState().systemClockOffset)
+
+    const trackedAuthRequests = new Map<
+      number,
+      { accessToken: string | null; clientToken: string | null; host: string }
+    >()
+    const trackOutgoingAuthRequest = (
+      requestId: number,
+      entry: { accessToken: string | null; clientToken: string | null; host: string }
+    ) => {
+      if (trackedAuthRequests.has(requestId)) {
+        trackedAuthRequests.delete(requestId)
+      } else if (trackedAuthRequests.size >= 512) {
+        const oldest = trackedAuthRequests.keys().next().value
+        if (oldest !== undefined) {
+          trackedAuthRequests.delete(oldest)
+        }
+      }
+      trackedAuthRequests.set(requestId, entry)
+    }
 
     // Prevent unexpected popups, webviews, and arbitrary off-origin navigations.
     spotifyWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
@@ -778,10 +801,10 @@ if (!gotTheLock) {
             applicationStore.getState().isLoggedIn !== false &&
             isAllowedSpotifyTokenHost(details.url)
           ) {
+            const isConfirmedLoggedIn = applicationStore.getState().isLoggedIn === true
             const token = extractBearerToken(details.requestHeaders)
-            if (token) {
-              spotifySession.setAccessToken(token)
-              extendedMetadataFetcher.setAccessToken(token)
+            if (token && isConfirmedLoggedIn) {
+              spotifySession.setAccessToken(token, { source: 'header' })
             }
             if (details.method?.toUpperCase() !== 'OPTIONS') {
               const clientToken = extractBoundedHeader(
@@ -791,7 +814,22 @@ if (!gotTheLock) {
                 4096
               )
               if (clientToken) {
-                spotifySession.setClientToken(clientToken)
+                spotifySession.setClientToken(clientToken, { source: 'header' })
+              }
+              if (token || clientToken) {
+                let host = ''
+                try {
+                  host = new URL(details.url).hostname.toLowerCase()
+                } catch {
+                  // Ignore invalid URL.
+                }
+                if (host) {
+                  trackOutgoingAuthRequest(details.id, {
+                    accessToken: token,
+                    clientToken,
+                    host
+                  })
+                }
               }
               const appVersion = extractBoundedHeader(
                 details.requestHeaders,
@@ -829,6 +867,19 @@ if (!gotTheLock) {
         } finally {
           callback({})
         }
+      }
+    )
+
+    spotifyWindow.webContents.session.webRequest.onCompleted(
+      { urls: ['https://*.spotify.com/*'] },
+      (details) => {
+        trackedAuthRequests.delete(details.id)
+      }
+    )
+    spotifyWindow.webContents.session.webRequest.onErrorOccurred(
+      { urls: ['https://*.spotify.com/*'] },
+      (details) => {
+        trackedAuthRequests.delete(details.id)
       }
     )
 
@@ -876,6 +927,9 @@ if (!gotTheLock) {
           return
         }
         spotifyCrashRecovery.clear()
+        if (applicationStore.getState().isLoggedIn === true) {
+          spotifySession.beginCredentialRefresh()
+        }
         const currentUrl = spotifyWindow.webContents.getURL()
         if (mode === 'reload' && isSpotifyPlayerOrigin(currentUrl)) {
           let pathname = '/'
@@ -893,14 +947,20 @@ if (!gotTheLock) {
             reason === 'dealer-silent' ||
             reason === 'connect-state-error' ||
             reason === 'connect-bootstrap-timeout' ||
-            reason === 'playing-overrun'
-          if (
-            isErrorDriven &&
-            typeof spotifyWindow.webContents.reloadIgnoringCache === 'function'
-          ) {
-            spotifyWindow.webContents.reloadIgnoringCache()
-          } else {
-            spotifyWindow.webContents.reload()
+            reason === 'playing-overrun' ||
+            reason === 'auth-token-rejected'
+          try {
+            if (
+              isErrorDriven &&
+              typeof spotifyWindow.webContents.reloadIgnoringCache === 'function'
+            ) {
+              spotifyWindow.webContents.reloadIgnoringCache()
+            } else {
+              spotifyWindow.webContents.reload()
+            }
+          } catch (error) {
+            spotifySession.endCredentialRefresh()
+            throw error
           }
           return
         }
@@ -912,7 +972,13 @@ if (!gotTheLock) {
       }
     })
 
+    spotifySession.setAuthRecoveryHandler(() => spotifyWatchdog.requestAuthRecovery())
+
     spotifyWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+      const tracked = trackedAuthRequests.get(details.id)
+      if (tracked) {
+        trackedAuthRequests.delete(details.id)
+      }
       if (
         !isQuitting &&
         !isLoggingOut &&
@@ -920,6 +986,16 @@ if (!gotTheLock) {
         !spotifyWindow.isDestroyed() &&
         details.webContentsId === spotifyWindow.webContents.id
       ) {
+        if (
+          details.statusCode === 401 &&
+          tracked?.accessToken &&
+          (tracked.host === 'api.spotify.com' ||
+            tracked.host === 'api-partner.spotify.com' ||
+            tracked.host === 'spclient.wg.spotify.com' ||
+            /^[a-z0-9-]+-spclient\.spotify\.com$/i.test(tracked.host))
+        ) {
+          spotifySession.markAccessTokenRejected(tracked.accessToken)
+        }
         const loginClassification = classifySpotifyLoginResponse(details)
         if (loginClassification !== null) {
           const wasLoggedIn = applicationStore.getState().isLoggedIn
@@ -928,6 +1004,9 @@ if (!gotTheLock) {
               from: wasLoggedIn,
               to: loginClassification
             })
+          }
+          if (loginClassification === false) {
+            spotifySession.endCredentialRefresh()
           }
           if (loginClassification === false && wasLoggedIn === true) {
             resetPlaybackState()
@@ -939,6 +1018,7 @@ if (!gotTheLock) {
           details.statusCode >= 400 &&
           isSpotifyPlayerOrigin(details.url)
         ) {
+          spotifySession.endCredentialRefresh()
           spotifyWatchdog.onMainFrameHttpError(details.statusCode, details.url)
         }
       }
@@ -968,6 +1048,9 @@ if (!gotTheLock) {
     spotifyWindow.webContents.on(
       'did-fail-load',
       (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
+        if (isMainFrame && errorCode !== -3) {
+          spotifySession.endCredentialRefresh()
+        }
         spotifyWatchdog.onDidFailLoad(errorCode, isMainFrame, validatedURL)
       }
     )
@@ -998,6 +1081,7 @@ if (!gotTheLock) {
 
     spotifyWindow.webContents.on('render-process-gone', (_event, details) => {
       logger.error('spotify', 'Spotify renderer process exited unexpectedly', details)
+      spotifySession.endCredentialRefresh()
       spotifyWatchdog.onRenderProcessGone()
       if (isQuitting || isLoggingOut || !spotifyWindow || spotifyWindow.isDestroyed()) {
         return
@@ -1135,6 +1219,7 @@ if (!gotTheLock) {
         return
       }
       isLoggingOut = true
+      trackedAuthRequests.clear()
       spotifySession.reset({ wipeToken: true })
       extendedMetadataFetcher.resetSession({ wipeToken: true })
       spotifyCrashRecovery.clear()
@@ -1213,6 +1298,102 @@ if (!gotTheLock) {
       applicationStore.setState({
         isLoggedIn: true
       })
+    })
+
+    ipcMain.on('spotify-session-token', (event, payload) => {
+      if (
+        !isFromSpotifyWindow(event) ||
+        applicationStore.getState().isLoggedIn === false ||
+        !payload ||
+        typeof payload !== 'object'
+      ) {
+        return
+      }
+      const rec = payload as {
+        accessToken?: unknown
+        expiresAtMs?: unknown
+        serverDateMs?: unknown
+      }
+      if (
+        typeof rec.accessToken !== 'string' ||
+        rec.accessToken.length < 10 ||
+        rec.accessToken.length > 4096 ||
+        /[\s\r\n\0]/.test(rec.accessToken)
+      ) {
+        return
+      }
+      const expiresAtMs =
+        typeof rec.expiresAtMs === 'number' && Number.isFinite(rec.expiresAtMs)
+          ? rec.expiresAtMs
+          : null
+      const serverDateMs =
+        typeof rec.serverDateMs === 'number' && Number.isFinite(rec.serverDateMs)
+          ? rec.serverDateMs
+          : null
+      spotifySession.setAccessToken(rec.accessToken, {
+        expiresAtMs,
+        serverDateMs,
+        source: 'api-token'
+      })
+    })
+
+    ipcMain.on('spotify-client-token', (event, payload) => {
+      if (
+        !isFromSpotifyWindow(event) ||
+        applicationStore.getState().isLoggedIn === false ||
+        !payload ||
+        typeof payload !== 'object'
+      ) {
+        return
+      }
+      const rec = payload as {
+        contentType?: unknown
+        body?: unknown
+        receivedAtMs?: unknown
+      }
+      const bodyBytes =
+        rec.body instanceof Uint8Array
+          ? rec.body
+          : rec.body instanceof ArrayBuffer
+            ? new Uint8Array(rec.body)
+            : null
+      if (!bodyBytes || bodyBytes.byteLength === 0 || bodyBytes.byteLength > 64 * 1024) {
+        return
+      }
+      const contentType = typeof rec.contentType === 'string' ? rec.contentType : ''
+      const decoded = decodeClientTokenResponse(contentType, bodyBytes)
+      if (!decoded) {
+        return
+      }
+      const mainNow = Date.now()
+      const receivedAtMs =
+        typeof rec.receivedAtMs === 'number' &&
+        Number.isFinite(rec.receivedAtMs) &&
+        Math.abs(rec.receivedAtMs - mainNow) <= 60_000
+          ? rec.receivedAtMs
+          : mainNow
+      const expiresAtMs =
+        decoded.expiresAfterSeconds !== null
+          ? receivedAtMs + decoded.expiresAfterSeconds * 1_000
+          : null
+      spotifySession.setClientToken(decoded.token, {
+        expiresAtMs,
+        source: 'clienttoken'
+      })
+    })
+
+    ipcMain.on('spotify-dealer-token', (event, rawToken) => {
+      if (
+        !isFromSpotifyWindow(event) ||
+        applicationStore.getState().isLoggedIn === false ||
+        typeof rawToken !== 'string' ||
+        rawToken.length < 10 ||
+        rawToken.length > 4096 ||
+        /[\s\r\n\0]/.test(rawToken)
+      ) {
+        return
+      }
+      spotifySession.setAccessToken(rawToken, { source: 'dealer-ws' })
     })
 
     ipcMain.on('spotify-track-data', (event, tracks) => {
@@ -1458,6 +1639,7 @@ if (!gotTheLock) {
       spotifyCrashRecovery.clear()
       settingsCrashRecovery.clear()
       spotifyWatchdog.stop()
+      trackedAuthRequests.clear()
       spotifySession.reset({ wipeToken: true })
       extendedMetadataFetcher.resetSession({ wipeToken: true })
       powerMonitor.off('suspend', handleSystemSuspend)

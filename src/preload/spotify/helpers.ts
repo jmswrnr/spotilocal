@@ -4,6 +4,7 @@ export const MIN_VALID_SERVER_TIMESTAMP_MS = 1_577_836_800_000 // 2020-01-01T00:
 export const DEALER_ACTIVITY_THROTTLE_MS = 10_000
 export const MAX_PASSIVE_EXTENDED_METADATA_BYTES = 8 * 1024 * 1024
 export const MAX_PASSIVE_LYRICS_BYTES = 512 * 1024
+export const MAX_AUTH_TOKEN_BYTES = 64 * 1024
 
 const getUtf8ByteLength = (text: string): number => {
   if (typeof TextEncoder === 'function') {
@@ -109,6 +110,86 @@ export const tapBoundedResponseJson = (
       // Ignore unreadable or non-JSON responses.
     }
   })()
+}
+
+export const tapBoundedResponseBytes = (
+  response: Response,
+  maxBytes: number,
+  onBytes: (bytes: Uint8Array) => void
+): void => {
+  if (!response.ok) {
+    return
+  }
+  const rawContentLength = response.headers?.get?.('content-length')
+  if (rawContentLength !== null && rawContentLength !== undefined) {
+    const contentLength = Number(rawContentLength)
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      return
+    }
+  }
+  let cloned: Response
+  try {
+    cloned = response.clone()
+  } catch {
+    return
+  }
+  void (async () => {
+    try {
+      if (cloned.body && typeof cloned.body.getReader === 'function') {
+        const bytes = await readBoundedStreamBytes(cloned.body, maxBytes)
+        if (bytes) {
+          onBytes(bytes)
+        }
+        return
+      }
+      if (typeof cloned.arrayBuffer === 'function') {
+        const buffer = await cloned.arrayBuffer()
+        if (buffer.byteLength > 0 && buffer.byteLength <= maxBytes) {
+          onBytes(new Uint8Array(buffer))
+        }
+      }
+    } catch {
+      // Ignore unreadable binary responses.
+    }
+  })()
+}
+
+export const isSpotifyAccessTokenUrl = (
+  parsedUrl: URL,
+  playerHostname: string = __PLAYER_HOSTNAME__
+): boolean => {
+  const host = parsedUrl.hostname.toLowerCase()
+  const path = parsedUrl.pathname
+  return (
+    parsedUrl.protocol === 'https:' &&
+    parsedUrl.port === '' &&
+    host === playerHostname.toLowerCase() &&
+    (path === '/api/token' || path === '/get_access_token')
+  )
+}
+
+export const isSpotifyClientTokenUrl = (parsedUrl: URL): boolean =>
+  parsedUrl.protocol === 'https:' &&
+  parsedUrl.port === '' &&
+  parsedUrl.hostname.toLowerCase() === 'clienttoken.spotify.com' &&
+  parsedUrl.pathname === '/v1/clienttoken'
+
+export const extractDealerWsAccessToken = (rawUrl: string | URL): string | null => {
+  try {
+    const parsed = rawUrl instanceof URL ? rawUrl : new URL(String(rawUrl))
+    const token = parsed.searchParams.get('access_token')
+    if (
+      typeof token === 'string' &&
+      token.length >= 10 &&
+      token.length <= 4096 &&
+      !/[\s\r\n\0]/.test(token)
+    ) {
+      return token
+    }
+    return null
+  } catch {
+    return null
+  }
 }
 
 const COLOR_LYRICS_TRACK_RE = /\/color-lyrics\/v2\/track\/([A-Za-z0-9]+)(?:\/|$)/

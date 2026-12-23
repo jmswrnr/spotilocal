@@ -972,4 +972,38 @@ describe('SpotifyConnectionWatchdog', () => {
 
     watchdog.stop()
   })
+
+  it('requestAuthRecovery cancels pending delayedTimer, triggers auth-token-rejected recovery immediately, and coalesces duplicates', () => {
+    const { watchdog, recover } = createHarness()
+    watchdog.start()
+    watchdog.onDealerOpen(1)
+    watchdog.onConnectStateReceived('http')
+
+    // Arm a delayed recovery timer via onNetworkOnline
+    watchdog.onNetworkOnline()
+
+    // Explicit auth recovery triggers immediately (clearing any pending delayed timer)
+    expect(watchdog.requestAuthRecovery()).toBe(true)
+    expect(recover).toHaveBeenCalledTimes(1)
+    expect(recover).toHaveBeenLastCalledWith('reload', 'auth-token-rejected')
+
+    // Immediate duplicate call within debounce window is coalesced
+    expect(watchdog.requestAuthRecovery()).toBe(false)
+    expect(recover).toHaveBeenCalledTimes(1)
+
+    // Pending delayed timer was cleared (no extra spurious recovery after settle window)
+    vi.advanceTimersByTime(POST_EVENT_SETTLE_MS + 1_000)
+    expect(recover).toHaveBeenCalledTimes(1)
+
+    // Regression: requestAuthRecovery returning false (e.g. during backoff) must NOT
+    // cancel a pending delayed recovery timer (such as system-resume).
+    vi.advanceTimersByTime(RECOVERY_BACKOFF_MS[0] - POST_EVENT_SETTLE_MS - 2_000)
+    watchdog.onResume()
+    expect(watchdog.requestAuthRecovery()).toBe(false)
+    vi.advanceTimersByTime(POST_EVENT_SETTLE_MS)
+    expect(recover).toHaveBeenCalledTimes(2)
+    expect(recover).toHaveBeenLastCalledWith('reload', 'system-resume')
+
+    watchdog.stop()
+  })
 })

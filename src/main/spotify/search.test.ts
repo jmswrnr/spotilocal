@@ -407,7 +407,7 @@ describe('SpotifySearchClient', () => {
       upstreamStatus: 302
     })
 
-    // 401/403 -> 502 upstream_auth_error
+    // 401/403 -> 502 upstream_auth_error (and 401 invalidates the rejected access token)
     fetchMock.mockResolvedValueOnce(makeJsonResponse('', 401))
     await expect(client.search({ q: 'auth' })).rejects.toMatchObject({
       status: 502,
@@ -415,6 +415,8 @@ describe('SpotifySearchClient', () => {
       message: 'Spotify rejected catalog search authorization (HTTP 401)',
       upstreamStatus: 401
     })
+    expect(session.isAccessTokenUsable()).toBe(false)
+    session.setAccessToken('bearer-token-fresh-after-401')
 
     // 500 -> 502 upstream_error
     fetchMock.mockResolvedValueOnce(makeJsonResponse('', 500))
@@ -539,5 +541,242 @@ describe('SpotifySearchClient', () => {
       resolve(makeJsonResponse(makePathfinderResponse()))
     }
     await Promise.all(pending)
+  })
+
+  it('waits for expired token refresh pre-flight, waits for cold-boot client-token, retries once on 401/403, and notifies onTracksResolved', async () => {
+    const expiredNow = Date.now()
+    const freshSession = new SpotifySessionStore()
+    let recoveryCount = 0
+    freshSession.setAuthRecoveryHandler(() => {
+      recoveryCount += 1
+      freshSession.beginCredentialRefresh()
+      setTimeout(() => {
+        freshSession.setAccessToken(`rotated-token-${recoveryCount}-1234567890`, {
+          source: 'api-token',
+          expiresAtMs: Date.now() + 3_600_000
+        })
+        freshSession.setClientToken(`rotated-ctok-${recoveryCount}-1234567890`, {
+          source: 'clienttoken',
+          expiresAtMs: Date.now() + 3_600_000
+        })
+        freshSession.endCredentialRefresh()
+      }, 10)
+      return true
+    })
+
+    // 1. Pre-flight expired access token triggers recovery and succeeds on first fetch
+    freshSession.setAccessToken('expired-token-1234567890', {
+      source: 'api-token',
+      expiresAtMs: expiredNow - 1_000
+    })
+
+    const fetchMock = vi.fn<(_url: string, _init?: RequestInit) => Promise<Response>>()
+    fetchMock.mockResolvedValueOnce(makeJsonResponse(makePathfinderResponse()))
+    const resolvedBatches: number[] = []
+    const client = new SpotifySearchClient(
+      freshSession,
+      fetchMock,
+      () => ({ isLoggedIn: true }),
+      () => fakeNow,
+      1_000,
+      200
+    )
+    const unsub = client.onTracksResolved((tracks) => resolvedBatches.push(tracks.length))
+
+    const res1 = await client.search({ q: 'preflight-refresh' })
+    expect(res1.items).toHaveLength(1)
+    expect(recoveryCount).toBe(1)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(resolvedBatches).toEqual([1])
+
+    // 2. 401 triggers 1-shot retry with rotated token and succeeds
+    fetchMock
+      .mockResolvedValueOnce(makeJsonResponse('{"error":"token expired"}', 401))
+      .mockResolvedValueOnce(makeJsonResponse(makePathfinderResponse()))
+    const res2 = await client.search({ q: 'retry-401' })
+    expect(res2.items).toHaveLength(1)
+    expect(recoveryCount).toBe(2)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+
+    // 3. Cold-boot missing client-token waits briefly and includes arriving client-token header
+    const coldSession = new SpotifySessionStore()
+    coldSession.setAccessToken('cold-access-token-1234567890', { source: 'api-token' })
+    coldSession.setAuthRecoveryHandler(() => false)
+    setTimeout(() => {
+      coldSession.setClientToken('cold-client-token-1234567890', { source: 'clienttoken' })
+    }, 15)
+    let capturedClientToken: string | undefined
+    const coldFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const headers = init?.headers as Record<string, string>
+      capturedClientToken = headers['client-token']
+      return makeJsonResponse(makePathfinderResponse())
+    })
+    const coldClient = new SpotifySearchClient(
+      coldSession,
+      coldFetch,
+      () => ({ isLoggedIn: true }),
+      () => fakeNow,
+      500,
+      200
+    )
+    await coldClient.search({ q: 'cold-boot' })
+    expect(capturedClientToken).toBe('cold-client-token-1234567890')
+    unsub()
+  })
+
+  it('retries 403 on client-token error body even without client-token expiry, proceeds inside 30s skew when recovery is unavailable, marks second 401 token rejected, and maps mid-401 reset cleanly', async () => {
+    // 1. 403 with client-token error body retries once even when header-captured client-token had no expiry
+    const ctokSession = new SpotifySessionStore()
+    ctokSession.setAccessToken('search-tok-1111111111', { source: 'api-token' })
+    ctokSession.setClientToken('stale-header-ctok-1111', { source: 'header' })
+    let ctokRecoveries = 0
+    ctokSession.setAuthRecoveryHandler(() => {
+      ctokRecoveries += 1
+      ctokSession.beginCredentialRefresh()
+      setTimeout(() => {
+        ctokSession.setClientToken('fresh-ctok-2222222222', {
+          source: 'clienttoken',
+          expiresAtMs: Date.now() + 3_600_000
+        })
+        ctokSession.endCredentialRefresh()
+      }, 10)
+      return true
+    })
+    const ctokFetch = vi
+      .fn<(_url: string, _init?: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(makeJsonResponse('{"error":"Invalid client-token"}', 403))
+      .mockResolvedValueOnce(makeJsonResponse(makePathfinderResponse()))
+    const ctokClient = new SpotifySearchClient(
+      ctokSession,
+      ctokFetch,
+      () => ({ isLoggedIn: true }),
+      () => fakeNow,
+      1_000,
+      50
+    )
+    const ctokRes = await ctokClient.search({ q: 'client-token-403' })
+    expect(ctokRes.items).toHaveLength(1)
+    expect(ctokRecoveries).toBe(1)
+    expect(ctokFetch).toHaveBeenCalledTimes(2)
+
+    // 2. Access token inside 30s skew window (isAccessTokenUsable(0) === true) with no recovery
+    //    handler still attempts fetch instead of failing 503 session_not_ready
+    const skewNow = Date.now()
+    const skewSession = new SpotifySessionStore(
+      () => 0,
+      () => skewNow
+    )
+    skewSession.setAccessToken('skew-valid-tok-123456', {
+      source: 'api-token',
+      expiresAtMs: skewNow + 15_000,
+      serverDateMs: skewNow
+    })
+    skewSession.setClientToken('skew-ctok-1234567890', { source: 'clienttoken' })
+    skewSession.setAuthRecoveryHandler(() => false)
+    const skewFetch = vi.fn(async () => makeJsonResponse(makePathfinderResponse()))
+    const skewClient = new SpotifySearchClient(
+      skewSession,
+      skewFetch,
+      () => ({ isLoggedIn: true }),
+      () => fakeNow,
+      200,
+      0
+    )
+    const skewRes = await skewClient.search({ q: 'skew-still-valid' })
+    expect(skewRes.items).toHaveLength(1)
+    expect(skewFetch).toHaveBeenCalledTimes(1)
+
+    // 3. Second consecutive 401 (attempt === 1) still marks the second access token rejected
+    const dbl401Session = new SpotifySessionStore()
+    dbl401Session.setAccessToken('dbl401-tok-1111111111', { source: 'api-token' })
+    dbl401Session.setClientToken('dbl401-ctok-1111111111', { source: 'clienttoken' })
+    dbl401Session.setAuthRecoveryHandler(() => {
+      dbl401Session.beginCredentialRefresh()
+      queueMicrotask(() => {
+        dbl401Session.setAccessToken('dbl401-tok-2222222222', { source: 'api-token' })
+        dbl401Session.endCredentialRefresh()
+      })
+      return true
+    })
+    const dbl401Fetch = vi.fn(async () => makeJsonResponse('{"error":"unauthorized"}', 401))
+    const dbl401Client = new SpotifySearchClient(
+      dbl401Session,
+      dbl401Fetch,
+      () => ({ isLoggedIn: true }),
+      () => fakeNow,
+      500,
+      0
+    )
+    await expect(dbl401Client.search({ q: 'double-401' })).rejects.toMatchObject({
+      status: 502,
+      code: 'upstream_auth_error'
+    })
+    expect(dbl401Session.getSnapshot().accessToken).toBeNull()
+
+    // 4. reset() occurring while awaiting 401 error body maps to 503 not_logged_in instead of 502
+    let loggedIn = true
+    const resetSession = new SpotifySessionStore()
+    resetSession.setAccessToken('reset-tok-1111111111', { source: 'api-token' })
+    resetSession.setClientToken('reset-ctok-1111111111', { source: 'clienttoken' })
+    let resolveErrText!: (val: string) => void
+    const resetFetch = vi.fn(
+      async () =>
+        ({
+          ok: false,
+          status: 401,
+          headers: new Headers(),
+          text: () =>
+            new Promise<string>((r) => {
+              resolveErrText = r
+            })
+        }) as unknown as Response
+    )
+    const resetClient = new SpotifySearchClient(
+      resetSession,
+      resetFetch,
+      () => ({ isLoggedIn: loggedIn }),
+      () => fakeNow,
+      500,
+      0
+    )
+    const pendingReset = resetClient.search({ q: 'reset-mid-401' })
+    await vi.waitFor(() => expect(resetFetch).toHaveBeenCalledTimes(1))
+    loggedIn = false
+    resetClient.reset()
+    resolveErrText('unauthorized')
+    await expect(pendingReset).rejects.toMatchObject({
+      status: 503,
+      code: 'not_logged_in'
+    })
+
+    // 5. Attempt 1 client-token 403 (after attempt 0 401 rotation) still marks clientToken rejected
+    const att1Session = new SpotifySessionStore()
+    att1Session.setAccessToken('att1-tok-1111111111', { source: 'api-token' })
+    att1Session.setClientToken('att1-dead-ctok-1111', { source: 'header' })
+    att1Session.setAuthRecoveryHandler(() => {
+      att1Session.beginCredentialRefresh()
+      queueMicrotask(() => {
+        att1Session.setAccessToken('att1-tok-2222222222', { source: 'api-token' })
+        att1Session.endCredentialRefresh()
+      })
+      return true
+    })
+    const att1Fetch = vi
+      .fn<(_url: string, _init?: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(makeJsonResponse('{"error":"unauthorized"}', 401))
+      .mockResolvedValueOnce(makeJsonResponse('{"error":"Invalid client-token"}', 403))
+    const att1Client = new SpotifySearchClient(
+      att1Session,
+      att1Fetch,
+      () => ({ isLoggedIn: true }),
+      () => fakeNow,
+      500,
+      0
+    )
+    await expect(att1Client.search({ q: 'att1-403-ctok' })).rejects.toMatchObject({
+      status: 502,
+      code: 'upstream_auth_error'
+    })
+    expect(att1Session.getSnapshot().clientToken).toBeNull()
   })
 })

@@ -2,7 +2,9 @@ import { net } from 'electron'
 import { SpotilocalContextType, SpotilocalMetaField } from '@shared/types/state'
 import { logger } from '../../logger'
 import { applicationStore } from '../../state'
+import { readBoundedResponseText, sanitizeAuthErrorBodySnippet } from '../api-error'
 import { isSafeSpotifyKey } from '../image-url'
+import { spotifySession, SpotifySessionStore } from '../session'
 import { ExtendedMetadataCache, extendedMetadataCache } from './cache'
 import {
   decodeAlbumV4,
@@ -46,6 +48,8 @@ export const EXTENDED_METADATA_ENDPOINT =
 
 const FETCH_TIMEOUT_MS = 15_000
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024 // 8 MB
+const MAX_AUTH_ERROR_BODY_BYTES = 4 * 1024
+const EXTENDED_METADATA_PATH = '/extended-metadata/v0/extended-metadata'
 const PRIORITY_COALESCE_MS = 15
 const BACKGROUND_DEBOUNCE_MS = 150
 const MAX_LIGHT_ENTITIES_PER_BATCH = 20
@@ -318,8 +322,8 @@ type FetchImpl = (input: string, init?: RequestInit) => Promise<Response>
 type PendingQueryMap = Map<string, Map<number, string>> // entityUri -> Map<kind, etag>
 
 export class ExtendedMetadataFetcher {
-  private accessToken: string | null = null
-  private userAgent: string | null = null
+  private lastObservedAccessToken: string | null = null
+  private lastObservedClientToken: string | null = null
   private demand: MetadataDemand = {
     tracks: [],
     albums: [],
@@ -355,30 +359,48 @@ export class ExtendedMetadataFetcher {
         enableWebWidget: s.userSettings.enableWebWidget,
         allowExtraMetadata: s.userSettings.allowExtraMetadata
       }
-    }
-  ) {}
+    },
+    private readonly session: SpotifySessionStore = new SpotifySessionStore()
+  ) {
+    const initialSnap = this.session.getSnapshot()
+    this.lastObservedAccessToken = initialSnap.accessToken
+    this.lastObservedClientToken = initialSnap.clientToken
+    this.session.subscribeCredentials(() => {
+      const snap = this.session.getSnapshot()
+      const accessRotated = Boolean(
+        snap.accessToken && snap.accessToken !== this.lastObservedAccessToken
+      )
+      const clientRotated = Boolean(
+        snap.clientToken && snap.clientToken !== this.lastObservedClientToken
+      )
+      this.lastObservedAccessToken = snap.accessToken
+      this.lastObservedClientToken = snap.clientToken
+      if (accessRotated || (clientRotated && this.authBackoffUntil > 0)) {
+        // Clear 401/403 auth backoff immediately when a new distinct token is observed.
+        // Always clear any armed backoffTimer so a longer 30s auth backoff timer cannot mask
+        // a shorter active errorBackoffUntil window; scheduleLanes() will re-arm if needed.
+        this.authBackoffUntil = 0
+        if (this.backoffTimer !== null) {
+          clearTimeout(this.backoffTimer)
+          this.backoffTimer = null
+        }
+        this.scheduleLanes()
+      }
+    })
+  }
 
   setUserAgent(ua: string | null): void {
-    this.userAgent = ua
+    this.session.setUserAgent(ua)
   }
 
   setAccessToken(token: string | null): void {
     const normalized = typeof token === 'string' && token.length > 0 ? token : null
-    if (normalized === this.accessToken) {
+    if (!normalized) {
+      this.session.setAccessToken(null)
+      this.lastObservedAccessToken = null
       return
     }
-    this.accessToken = normalized
-    if (normalized) {
-      // Clear 401/403 auth backoff immediately when a new distinct token is observed.
-      // Always clear any armed backoffTimer so a longer 30s auth backoff timer cannot mask
-      // a shorter active errorBackoffUntil window; scheduleLanes() will re-arm if needed.
-      this.authBackoffUntil = 0
-      if (this.backoffTimer !== null) {
-        clearTimeout(this.backoffTimer)
-        this.backoffTimer = null
-      }
-      this.scheduleLanes()
-    }
+    this.session.setAccessToken(normalized, { source: 'header' })
   }
 
   onAuthReady(): void {
@@ -386,7 +408,7 @@ export class ExtendedMetadataFetcher {
   }
 
   hasAccessToken(): boolean {
-    return this.accessToken !== null
+    return this.session.getSnapshot().accessToken !== null
   }
 
   setDemand(nextDemand: MetadataDemand): void {
@@ -423,8 +445,10 @@ export class ExtendedMetadataFetcher {
     this.consecutiveErrors = 0
     this.errorBackoffGeneration += 1
     if (options?.wipeToken !== false) {
-      this.accessToken = null
+      this.session.setAccessToken(null)
+      this.lastObservedAccessToken = null
     }
+    this.lastObservedClientToken = this.session.getSnapshot().clientToken
     this.demand = {
       tracks: [],
       albums: [],
@@ -501,7 +525,7 @@ export class ExtendedMetadataFetcher {
   }
 
   private canActivelyFetch(): boolean {
-    if (!this.accessToken) return false
+    if (!this.session.getSnapshot().accessToken) return false
     const runtime = this.getRuntimeState()
     return runtime.isLoggedIn === true && runtime.enableWebWidget && runtime.allowExtraMetadata
   }
@@ -897,8 +921,22 @@ export class ExtendedMetadataFetcher {
       query: Array<{ extensionKind: number; etag: string }>
     }>
   ): Promise<void> {
-    const token = this.accessToken
+    const snap = this.session.getSnapshot()
+    const token = snap.accessToken
     if (!token || !this.canActivelyFetch()) {
+      return Promise.resolve()
+    }
+    if (
+      !this.session.isAccessTokenUsable(0) ||
+      (!this.session.isAccessTokenUsable() && this.session.isRefreshingCredentials())
+    ) {
+      if (
+        !this.session.isAccessTokenUsable(0) &&
+        !this.session.isRefreshingCredentials() &&
+        this.getRuntimeState().isLoggedIn === true
+      ) {
+        this.session.requestAuthRecovery()
+      }
       return Promise.resolve()
     }
     const generation = this.sessionGeneration
@@ -940,17 +978,15 @@ export class ExtendedMetadataFetcher {
 
       try {
         const doFetch: FetchImpl = this.fetchImpl ?? ((url, init) => net.fetch(url, init))
-        const headers: Record<string, string> = {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/protobuf'
-        }
-        if (this.userAgent) {
-          headers['User-Agent'] = this.userAgent
-        }
+        const headers = this.session.buildSpotifyHeaders({
+          contentType: 'application/json',
+          accept: 'application/protobuf'
+        })
+        const usedClientToken = headers['client-token'] ?? null
+        const endpointUrl = `${snap.spclientOrigin}${EXTENDED_METADATA_PATH}`
 
         const backoffGenAtStart = this.errorBackoffGeneration
-        const response = await doFetch(EXTENDED_METADATA_ENDPOINT, {
+        const response = await doFetch(endpointUrl, {
           method: 'POST',
           headers,
           body: JSON.stringify({ entityRequest }),
@@ -972,12 +1008,54 @@ export class ExtendedMetadataFetcher {
         }
 
         if (response.status === 401 || response.status === 403) {
-          await cancelBody(response)
+          const rawErrBody = await readBoundedResponseText(
+            response,
+            MAX_AUTH_ERROR_BODY_BYTES
+          ).catch(() => null)
+          if (generation !== this.sessionGeneration) {
+            return
+          }
+          const snippet = sanitizeAuthErrorBodySnippet(rawErrBody)
+          let clientTokenRejected = false
+          if (response.status === 401) {
+            this.session.markAccessTokenRejected(token)
+            const alreadyRotated =
+              this.session.isAccessTokenUsable() && this.session.getSnapshot().accessToken !== token
+            if (alreadyRotated) {
+              releaseInFlightKeys()
+              this.scheduleLanes()
+              return
+            }
+          } else if (
+            usedClientToken &&
+            (!this.session.isClientTokenUsable() ||
+              /client[-_\s]?token|invalid.*client/i.test(rawErrBody ?? ''))
+          ) {
+            clientTokenRejected = true
+            this.session.markClientTokenRejected(usedClientToken)
+            const alreadyRotated =
+              this.session.isClientTokenUsable() &&
+              this.session.getSnapshot().clientToken !== usedClientToken
+            if (alreadyRotated) {
+              releaseInFlightKeys()
+              this.scheduleLanes()
+              return
+            }
+          }
           this.authBackoffUntil = monotonicNow() + AUTH_BACKOFF_MS
           logger.warn(
             'extended-metadata',
-            `Auth rejected with HTTP ${response.status}; backing off`
+            `Auth rejected with HTTP ${response.status}; backing off`,
+            snippet ? { body: snippet } : undefined
           )
+          if (
+            (response.status === 401 || clientTokenRejected) &&
+            this.getRuntimeState().isLoggedIn === true
+          ) {
+            this.session.requestAuthRecovery()
+          }
+          releaseInFlightKeys()
+          this.scheduleLanes()
           return
         }
 
@@ -1305,4 +1383,9 @@ export class ExtendedMetadataFetcher {
   }
 }
 
-export const extendedMetadataFetcher = new ExtendedMetadataFetcher(extendedMetadataCache)
+export const extendedMetadataFetcher = new ExtendedMetadataFetcher(
+  extendedMetadataCache,
+  undefined,
+  undefined,
+  spotifySession
+)

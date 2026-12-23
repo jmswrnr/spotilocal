@@ -2260,9 +2260,9 @@ describe('ExtendedMetadataFetcher', () => {
     expect(fetcher.canActivelyFetchNow()).toBe(true)
     expect(cache.getTrackAudio('spotify:track:clock429')?.bpm).toBeCloseTo(128)
 
-    // 2. 401 auth backoff (30s) followed by a 1-hour backward wall-clock jump
+    // 2. 403 auth backoff (30s) followed by a 1-hour backward wall-clock jump
     mockNetFetch
-      .mockResolvedValueOnce(makeBinaryResponse(new Uint8Array(0), { status: 401 }))
+      .mockResolvedValueOnce(makeBinaryResponse(new Uint8Array(0), { status: 403 }))
       .mockResolvedValueOnce(
         makeBinaryResponse(
           buildBatchedResponse([
