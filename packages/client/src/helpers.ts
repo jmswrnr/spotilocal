@@ -150,9 +150,20 @@ const decodeBase64ToUint16ArrayLE = (raw: string): Uint16Array | null => {
   return out
 }
 
+// Internal WeakMap caches so repeated `decodeSpotilocalMeta()` / `decodeSpotilocalMetaPatch()`
+// calls preserve `===` references for untouched wire (and already-decoded) timelines and
+// `SpotilocalTrackMeta` wrappers instead of allocating fresh TypedArrays mid-song.
+const decodedWaveformCache = new WeakMap<object, SpotilocalWaveform | null>()
+const decodedBeatsCache = new WeakMap<object, SpotilocalBeats | null>()
+const decodedVocalsCache = new WeakMap<object, SpotilocalVocals | null>()
+const decodedTrackMetaCache = new WeakMap<object, Partial<SpotilocalTrackMeta>>()
+
 const decodeWaveformValue = (raw: unknown): SpotilocalWaveform | null => {
   if (raw === null) return null
   if (!isRecord(raw)) return null
+  if (decodedWaveformCache.has(raw)) {
+    return decodedWaveformCache.get(raw) ?? null
+  }
   const peaks =
     raw.peaks instanceof Uint8Array
       ? raw.peaks
@@ -178,30 +189,49 @@ const decodeWaveformValue = (raw: unknown): SpotilocalWaveform | null => {
         ? decodeBase64ToUint8Array(raw.highs)
         : null
   if (!peaks || !lows || !mids || !highs) {
+    decodedWaveformCache.set(raw, null)
     return null
   }
   const sampleCount =
     typeof raw.sampleCount === 'number' && Number.isFinite(raw.sampleCount)
-      ? Math.min(raw.sampleCount, peaks.length, lows.length, mids.length, highs.length)
+      ? Math.min(Math.floor(raw.sampleCount), peaks.length, lows.length, mids.length, highs.length)
       : Math.min(peaks.length, lows.length, mids.length, highs.length)
   if (sampleCount <= 0) {
+    decodedWaveformCache.set(raw, null)
     return null
   }
-  return {
-    sampleRate: typeof raw.sampleRate === 'number' ? raw.sampleRate : 44100,
-    sampleWindowSizeMs: typeof raw.sampleWindowSizeMs === 'number' ? raw.sampleWindowSizeMs : 20,
+  const decoded: SpotilocalWaveform = {
+    sampleRate:
+      typeof raw.sampleRate === 'number' && Number.isFinite(raw.sampleRate) && raw.sampleRate > 0
+        ? raw.sampleRate
+        : 44100,
+    sampleWindowSizeMs:
+      typeof raw.sampleWindowSizeMs === 'number' &&
+      Number.isFinite(raw.sampleWindowSizeMs) &&
+      raw.sampleWindowSizeMs > 0
+        ? raw.sampleWindowSizeMs
+        : 20,
     sampleCount,
-    durationMs: typeof raw.durationMs === 'number' ? raw.durationMs : 0,
+    durationMs:
+      typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs) && raw.durationMs > 0
+        ? raw.durationMs
+        : 0,
     peaks,
     lows,
     mids,
     highs
   }
+  decodedWaveformCache.set(raw, decoded)
+  decodedWaveformCache.set(decoded, decoded)
+  return decoded
 }
 
 const decodeBeatsValue = (raw: unknown): SpotilocalBeats | null => {
   if (raw === null) return null
   if (!isRecord(raw)) return null
+  if (decodedBeatsCache.has(raw)) {
+    return decodedBeatsCache.get(raw) ?? null
+  }
   const timesMs =
     raw.timesMs instanceof Float32Array
       ? raw.timesMs
@@ -221,27 +251,38 @@ const decodeBeatsValue = (raw: unknown): SpotilocalBeats | null => {
         ? decodeBase64ToUint16ArrayLE(raw.barIndices)
         : null
   if (!timesMs || !beatInBar || !barIndices) {
+    decodedBeatsCache.set(raw, null)
     return null
   }
   const count =
     typeof raw.count === 'number' && Number.isFinite(raw.count)
-      ? Math.min(raw.count, timesMs.length, beatInBar.length, barIndices.length)
+      ? Math.min(Math.floor(raw.count), timesMs.length, beatInBar.length, barIndices.length)
       : Math.min(timesMs.length, beatInBar.length, barIndices.length)
   if (count <= 0) {
+    decodedBeatsCache.set(raw, null)
     return null
   }
-  return {
-    beatsPerBar: typeof raw.beatsPerBar === 'number' && raw.beatsPerBar > 0 ? raw.beatsPerBar : 4,
+  const decoded: SpotilocalBeats = {
+    beatsPerBar:
+      typeof raw.beatsPerBar === 'number' && Number.isFinite(raw.beatsPerBar) && raw.beatsPerBar > 0
+        ? raw.beatsPerBar
+        : 4,
     count,
     timesMs,
     beatInBar,
     barIndices
   }
+  decodedBeatsCache.set(raw, decoded)
+  decodedBeatsCache.set(decoded, decoded)
+  return decoded
 }
 
 const decodeVocalsValue = (raw: unknown): SpotilocalVocals | null => {
   if (raw === null) return null
   if (!isRecord(raw)) return null
+  if (decodedVocalsCache.has(raw)) {
+    return decodedVocalsCache.get(raw) ?? null
+  }
   const activity =
     raw.activity instanceof Uint8Array
       ? raw.activity
@@ -249,29 +290,48 @@ const decodeVocalsValue = (raw: unknown): SpotilocalVocals | null => {
         ? decodeBase64ToUint8Array(raw.activity)
         : null
   if (!activity || activity.length === 0) {
+    decodedVocalsCache.set(raw, null)
     return null
   }
   const sampleCount =
     typeof raw.sampleCount === 'number' && Number.isFinite(raw.sampleCount)
-      ? Math.min(raw.sampleCount, activity.length)
+      ? Math.min(Math.floor(raw.sampleCount), activity.length)
       : activity.length
   if (sampleCount <= 0) {
+    decodedVocalsCache.set(raw, null)
     return null
   }
-  return {
-    sampleRate: typeof raw.sampleRate === 'number' ? raw.sampleRate : 22050,
+  const decoded: SpotilocalVocals = {
+    sampleRate:
+      typeof raw.sampleRate === 'number' && Number.isFinite(raw.sampleRate) && raw.sampleRate > 0
+        ? raw.sampleRate
+        : 22050,
     sampleWindowSizeMs:
-      typeof raw.sampleWindowSizeMs === 'number' ? raw.sampleWindowSizeMs : 14.2857142857,
+      typeof raw.sampleWindowSizeMs === 'number' &&
+      Number.isFinite(raw.sampleWindowSizeMs) &&
+      raw.sampleWindowSizeMs > 0
+        ? raw.sampleWindowSizeMs
+        : 14.2857142857,
     sampleCount,
-    durationMs: typeof raw.durationMs === 'number' ? raw.durationMs : 0,
-    peak: typeof raw.peak === 'number' ? raw.peak : 0,
+    durationMs:
+      typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs) && raw.durationMs > 0
+        ? raw.durationMs
+        : 0,
+    peak: typeof raw.peak === 'number' && Number.isFinite(raw.peak) && raw.peak > 0 ? raw.peak : 0,
     activity
   }
+  decodedVocalsCache.set(raw, decoded)
+  decodedVocalsCache.set(decoded, decoded)
+  return decoded
 }
 
 const decodeTrackMetaEntry = (raw: unknown): Partial<SpotilocalTrackMeta> => {
   if (!isRecord(raw)) {
     return {}
+  }
+  const cached = decodedTrackMetaCache.get(raw)
+  if (cached !== undefined) {
+    return cached
   }
   const out: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(raw)) {
@@ -286,7 +346,10 @@ const decodeTrackMetaEntry = (raw: unknown): Partial<SpotilocalTrackMeta> => {
       out[key] = value
     }
   }
-  return out as Partial<SpotilocalTrackMeta>
+  const decoded = out as Partial<SpotilocalTrackMeta>
+  decodedTrackMetaCache.set(raw, decoded)
+  decodedTrackMetaCache.set(decoded, decoded)
+  return decoded
 }
 
 const sanitizeFlatRecord = <T>(raw: unknown): Record<string, T> => {
@@ -386,18 +449,82 @@ const decodeSpotilocalMetaPatch = (raw: unknown): SpotilocalMetaPatch | undefine
 
 // --- Playback timing & transition frames ---
 
+export type SpotilocalPositionState = Pick<
+  SpotilocalState,
+  'isPlaying' | 'positionMs' | 'durationMs' | 'playbackSpeed' | 'lastUpdatedAt'
+> &
+  Partial<Pick<SpotilocalState, 'current' | 'transition'>>
+
+const resolvePositionUpperBound = (state: SpotilocalPositionState): number => {
+  const baseDuration =
+    Number.isFinite(state.durationMs) && state.durationMs > 0 ? state.durationMs : 0
+  if (!state.isPlaying) {
+    return baseDuration
+  }
+  const upcoming = state.transition
+  if (!upcoming || upcoming.status !== 'upcoming') {
+    return baseDuration
+  }
+  const startsAtMs =
+    typeof upcoming.startsAtMs === 'number' &&
+    Number.isFinite(upcoming.startsAtMs) &&
+    upcoming.startsAtMs >= 0
+      ? upcoming.startsAtMs
+      : baseDuration
+  const fadeDurationMs =
+    typeof upcoming.fromFadeDurationMs === 'number' && Number.isFinite(upcoming.fromFadeDurationMs)
+      ? Math.max(0, upcoming.fromFadeDurationMs)
+      : typeof upcoming.durationMs === 'number' &&
+          Number.isFinite(upcoming.durationMs) &&
+          upcoming.durationMs > 0
+        ? upcoming.durationMs
+        : 0
+  if (fadeDurationMs <= 0) {
+    return baseDuration
+  }
+  const tailEnd = startsAtMs + fadeDurationMs
+  const currentDuration =
+    state.current &&
+    'durationMs' in state.current &&
+    typeof state.current.durationMs === 'number' &&
+    Number.isFinite(state.current.durationMs) &&
+    state.current.durationMs > 0
+      ? state.current.durationMs
+      : null
+  const fromDuration =
+    upcoming.from &&
+    typeof upcoming.from.durationMs === 'number' &&
+    Number.isFinite(upcoming.from.durationMs) &&
+    upcoming.from.durationMs > 0
+      ? upcoming.from.durationMs
+      : null
+  // Cap by uncropped `current.durationMs` / `transition.from.durationMs` when it exceeds the
+  // cropped `state.durationMs`, or by `state.durationMs` itself when `startsAtMs < state.durationMs`
+  // (indicating `state.durationMs` was not cropped to `startsAtMs`).
+  const uncroppedDuration =
+    currentDuration !== null && currentDuration > baseDuration
+      ? currentDuration
+      : fromDuration !== null && fromDuration > baseDuration
+        ? fromDuration
+        : baseDuration > startsAtMs
+          ? baseDuration
+          : null
+  const boundedTailEnd = uncroppedDuration !== null ? Math.min(uncroppedDuration, tailEnd) : tailEnd
+  return Math.max(baseDuration, boundedTailEnd)
+}
+
 /**
  * Compute live playback position in milliseconds.
  * Freezes at `state.positionMs` when paused or when `lastUpdatedAt` is null,
- * scales elapsed time by `state.playbackSpeed`, and clamps to `[0, durationMs]`.
+ * scales elapsed time by `state.playbackSpeed`, and clamps to `[0, durationMs]`
+ * (extrapolating smoothly past `transition.startsAtMs` during `upcoming -> active`
+ * transport gaps while playing).
+ *
+ * `now` is clamped to `>= state.lastUpdatedAt` to guard against clock skew, so do not
+ * pass `Date.now() - delay` to shift visuals. Remote consumers on another host can measure
+ * host clock skew via `fetchSpotilocalHealth().serverTime` and pass the aligned timestamp.
  */
-export const getPositionMs = (
-  state: Pick<
-    SpotilocalState,
-    'isPlaying' | 'positionMs' | 'durationMs' | 'playbackSpeed' | 'lastUpdatedAt'
-  >,
-  now: number = Date.now()
-): number => {
+export const getPositionMs = (state: SpotilocalPositionState, now: number = Date.now()): number => {
   const base = Number.isFinite(state.positionMs) ? Math.max(0, state.positionMs) : 0
   let position = base
 
@@ -417,8 +544,9 @@ export const getPositionMs = (
     position = base + elapsed
   }
 
-  if (Number.isFinite(state.durationMs) && state.durationMs > 0) {
-    return Math.min(state.durationMs, Math.max(0, position))
+  const maxDuration = resolvePositionUpperBound(state)
+  if (maxDuration > 0) {
+    return Math.min(maxDuration, Math.max(0, position))
   }
   return Math.max(0, position)
 }
@@ -427,13 +555,7 @@ export const getPositionMs = (
  * Compute normalized playback progress in `[0, 1]` for `state.current`.
  * Returns `0` when `durationMs <= 0`.
  */
-export const getProgress = (
-  state: Pick<
-    SpotilocalState,
-    'isPlaying' | 'positionMs' | 'durationMs' | 'playbackSpeed' | 'lastUpdatedAt'
-  >,
-  now: number = Date.now()
-): number => {
+export const getProgress = (state: SpotilocalPositionState, now: number = Date.now()): number => {
   if (!Number.isFinite(state.durationMs) || state.durationMs <= 0) {
     return 0
   }
@@ -443,6 +565,10 @@ export const getProgress = (
 
 /**
  * Evaluate a Spotify Mix polyline curve (`x` in `[0, 1]`) at `progress`.
+ * Evaluates exact step discontinuities right-to-left (real Spotify Mix curves frequently
+ * contain near-vertical step jumps such as `0 -> 1` at `x = 0.0001` or bass-swaps near `x ≈ 0.498`).
+ * Note: `volume` unity is `1.0`, whereas `eqLow`, `eqMid`, `eqHigh`, `filter`,
+ * `filterResonance`, and `noise` flat 0 dB / neutral unity is `0.5`.
  * Returns `null` when `points` is null or empty.
  */
 export const evaluateCurve = (
@@ -535,16 +661,20 @@ export type SpotilocalPlaybackFrame = {
   isTransitionPreview: boolean
   /** Effective playback speed for `frame.item` (guaranteed `0` whenever `isPlaying === false`). */
   playbackSpeed: number
-  /** Live playback position in ms for `frame.item`. */
+  /**
+   * Live playback position in ms for `frame.item`.
+   * May briefly exceed `frame.durationMs` during `upcoming -> active` transport gaps while
+   * `state.durationMs` is cropped to `transition.startsAtMs` (while `frame.progress` clamps to `1`).
+   */
   positionMs: number
   /** Duration in ms for `frame.item` (`0` when unknown). */
   durationMs: number
-  /** Normalized `[0, 1]` playback progress for `frame.item`. */
+  /** Normalized `[0, 1]` playback progress for `frame.item` (clamps to `1` if `positionMs > durationMs`). */
   progress: number
   /**
    * Current item to display (track, episode, chapter, ad, or unknown).
-   * Mirrors `state.current` by default (`switchAt: 0`). When `switchAt` is in `(0, 1]`,
-   * holds `transition.from` (and its timing) until `transition.progress >= switchAt`.
+   * Mirrors `state.current` by default (`switchAt: 0`). When `switchAt` is `'handoff'` or in
+   * `(0, 1]`, holds `transition.from` (and its timing) until `transition.progress >= effectiveSwitchAt`.
    */
   item: SpotilocalCurrent | null
   /** Active transition snapshot while transitioning, or `null` when idle or only upcoming. */
@@ -553,12 +683,18 @@ export type SpotilocalPlaybackFrame = {
 
 export interface SpotilocalPlaybackFrameOptions {
   /**
-   * Normalized `[0, 1]` point during an active transition at which `frame.item`,
-   * `frame.positionMs`, `frame.durationMs`, `frame.playbackSpeed`, and `frame.progress`
-   * switch from `from` to `to`. Defaults to `0` (matches `state.current` 1:1 immediately).
+   * Point during an active transition at which `frame.item`, `frame.positionMs`,
+   * `frame.durationMs`, `frame.playbackSpeed`, and `frame.progress` switch from `from` to `to`:
+   * - A normalized `[0, 1]` number. Defaults to `0` (matches `state.current` 1:1 immediately).
+   * - `'handoff'` to switch automatically at `transition.handoffProgress` (`handoffMs / durationMs`).
    */
-  switchAt?: number
-  /** Override the timestamp in ms used to extrapolate live progress (defaults to `Date.now()`). */
+  switchAt?: number | 'handoff'
+  /**
+   * Override the timestamp in ms used to extrapolate live progress (defaults to `Date.now()`).
+   * Clamped to `>= state.lastUpdatedAt` to guard against clock skew, so do not pass
+   * `Date.now() - delay` to shift visuals. Remote consumers can pass a host-clock-aligned
+   * timestamp measured via `fetchSpotilocalHealth().serverTime`.
+   */
   now?: number
 }
 
@@ -620,7 +756,8 @@ export function getPlaybackFrame(
         ? nowOrOptions.now
         : Date.now()
   const rawSwitchAt = typeof nowOrOptions === 'object' ? nowOrOptions?.switchAt : undefined
-  const switchAt =
+  const useHandoffSwitch = rawSwitchAt === 'handoff'
+  const numericSwitchAt =
     typeof rawSwitchAt === 'number' && Number.isFinite(rawSwitchAt)
       ? Math.min(1, Math.max(0, rawSwitchAt))
       : 0
@@ -688,18 +825,21 @@ export function getPlaybackFrame(
         effects: active.effects ?? null
       }
 
-      if (switchAt > 0 && transitionProgress < switchAt) {
-        item = active.from
-        positionMs = fromDeck.positionMs
-        durationMs = fromDeck.durationMs
-        progress = fromDeck.progress
-        playbackSpeed = fromDeck.playbackSpeed
-      } else if (switchAt > 0) {
-        item = active.to
-        positionMs = toDeck.positionMs
-        durationMs = toDeck.durationMs
-        progress = toDeck.progress
-        playbackSpeed = toDeck.playbackSpeed
+      const effectiveSwitchAt = useHandoffSwitch ? handoffProgress : numericSwitchAt
+      if (useHandoffSwitch || effectiveSwitchAt > 0) {
+        if (transitionProgress < effectiveSwitchAt) {
+          item = active.from
+          positionMs = fromDeck.positionMs
+          durationMs = fromDeck.durationMs
+          progress = fromDeck.progress
+          playbackSpeed = fromDeck.playbackSpeed
+        } else {
+          item = active.to
+          positionMs = toDeck.positionMs
+          durationMs = toDeck.durationMs
+          progress = toDeck.progress
+          playbackSpeed = toDeck.playbackSpeed
+        }
       }
     }
   }
@@ -1577,10 +1717,13 @@ export const getCollectionUrl = (
 
 export type SpotilocalMetaSource = SpotilocalState | SpotilocalLookupResponse
 
+/** Minimal container accepted by metadata lookup helpers when an explicit target item or URI is provided. */
+export type SpotilocalMetaContainer = { readonly meta?: SpotilocalMeta | null }
+
 const getDefaultMetaItem = (
-  source: SpotilocalMetaSource
+  source: SpotilocalMetaSource | SpotilocalMetaContainer
 ): SpotilocalCurrent | SpotilocalPlayableItem | null =>
-  'current' in source ? source.current : source.item
+  'current' in source ? (source.current ?? null) : 'item' in source ? (source.item ?? null) : null
 
 const extractUri = (
   uriOrObj: string | { uri: string | null } | null | undefined
@@ -1590,10 +1733,18 @@ const extractUri = (
   return uriOrObj.uri || null
 }
 
-export const getTrackMeta = (
+export function getTrackMeta(
   stateOrLookup: SpotilocalMetaSource | null | undefined,
   itemOrUri?: string | { uri: string | null } | null
-): SpotilocalTrackMeta | null => {
+): SpotilocalTrackMeta | null
+export function getTrackMeta(
+  source: SpotilocalMetaContainer | null | undefined,
+  itemOrUri: string | { uri: string | null } | null | undefined
+): SpotilocalTrackMeta | null
+export function getTrackMeta(
+  stateOrLookup: SpotilocalMetaSource | SpotilocalMetaContainer | null | undefined,
+  itemOrUri?: string | { uri: string | null } | null
+): SpotilocalTrackMeta | null {
   if (!stateOrLookup?.meta?.tracks) return null
   const uri =
     itemOrUri === undefined ? extractUri(getDefaultMetaItem(stateOrLookup)) : extractUri(itemOrUri)
@@ -1603,10 +1754,19 @@ export const getTrackMeta = (
   return stateOrLookup.meta.tracks[uri] ?? null
 }
 
-export const getAlbumMeta = (
+export function getAlbumMeta(
   stateOrLookup: SpotilocalMetaSource | null | undefined,
   albumOrTrackOrUri?: string | SpotilocalAlbum | SpotilocalCurrent | SpotilocalPlayableItem | null
-): SpotilocalAlbumMeta | null => {
+): SpotilocalAlbumMeta | null
+export function getAlbumMeta(
+  source: SpotilocalMetaContainer | null | undefined,
+  albumOrTrackOrUri:
+    string | SpotilocalAlbum | SpotilocalCurrent | SpotilocalPlayableItem | null | undefined
+): SpotilocalAlbumMeta | null
+export function getAlbumMeta(
+  stateOrLookup: SpotilocalMetaSource | SpotilocalMetaContainer | null | undefined,
+  albumOrTrackOrUri?: string | SpotilocalAlbum | SpotilocalCurrent | SpotilocalPlayableItem | null
+): SpotilocalAlbumMeta | null {
   if (!stateOrLookup?.meta?.albums) return null
   const source =
     albumOrTrackOrUri === undefined ? getDefaultMetaItem(stateOrLookup) : albumOrTrackOrUri
@@ -1627,10 +1787,19 @@ export const getAlbumMeta = (
   return stateOrLookup.meta.albums[uri] ?? null
 }
 
-export const getArtistMeta = (
+export function getArtistMeta(
   stateOrLookup: SpotilocalMetaSource | null | undefined,
   artistOrTrackOrUri?: string | SpotilocalArtist | SpotilocalCurrent | SpotilocalPlayableItem | null
-): SpotilocalArtistMeta | null => {
+): SpotilocalArtistMeta | null
+export function getArtistMeta(
+  source: SpotilocalMetaContainer | null | undefined,
+  artistOrTrackOrUri:
+    string | SpotilocalArtist | SpotilocalCurrent | SpotilocalPlayableItem | null | undefined
+): SpotilocalArtistMeta | null
+export function getArtistMeta(
+  stateOrLookup: SpotilocalMetaSource | SpotilocalMetaContainer | null | undefined,
+  artistOrTrackOrUri?: string | SpotilocalArtist | SpotilocalCurrent | SpotilocalPlayableItem | null
+): SpotilocalArtistMeta | null {
   if (!stateOrLookup?.meta?.artists) return null
   const source =
     artistOrTrackOrUri === undefined ? getDefaultMetaItem(stateOrLookup) : artistOrTrackOrUri
@@ -1657,10 +1826,18 @@ export const getArtistMeta = (
  * (defaulting to `state.current` or `lookup.item`, or an explicitly passed track/queue/history item).
  * Deduplicates artist URIs while preserving track artist order; returns `[]` when unavailable or non-track.
  */
-export const getArtistsMeta = (
+export function getArtistsMeta(
   stateOrLookup: SpotilocalMetaSource | null | undefined,
   item?: SpotilocalCurrent | SpotilocalPlayableItem | null
-): SpotilocalArtistMeta[] => {
+): SpotilocalArtistMeta[]
+export function getArtistsMeta(
+  source: SpotilocalMetaContainer | null | undefined,
+  item: SpotilocalCurrent | SpotilocalPlayableItem | null | undefined
+): SpotilocalArtistMeta[]
+export function getArtistsMeta(
+  stateOrLookup: SpotilocalMetaSource | SpotilocalMetaContainer | null | undefined,
+  item?: SpotilocalCurrent | SpotilocalPlayableItem | null
+): SpotilocalArtistMeta[] {
   if (!isRecord(stateOrLookup)) return []
   const metaRecord = stateOrLookup.meta
   if (!isRecord(metaRecord)) return []
@@ -1700,12 +1877,23 @@ export const getArtistsMeta = (
   return result
 }
 
-export const getContextMeta = (
+export function getContextMeta(
   state: SpotilocalState | null | undefined,
   contextOrUri?: string | SpotilocalContext | null
-): SpotilocalContextMeta | null => {
+): SpotilocalContextMeta | null
+export function getContextMeta(
+  source: SpotilocalMetaContainer | null | undefined,
+  contextOrUri: string | SpotilocalContext | null | undefined
+): SpotilocalContextMeta | null
+export function getContextMeta(
+  state: SpotilocalState | SpotilocalMetaContainer | null | undefined,
+  contextOrUri?: string | SpotilocalContext | null
+): SpotilocalContextMeta | null {
   if (!state?.meta?.contexts) return null
-  const uri = contextOrUri === undefined ? extractUri(state.context) : extractUri(contextOrUri)
+  const uri =
+    contextOrUri === undefined
+      ? extractUri('context' in state ? state.context : null)
+      : extractUri(contextOrUri)
   if (!uri || !isSafeKey(uri)) {
     return null
   }
@@ -1722,10 +1910,18 @@ export const getContextMeta = (
   return null
 }
 
-export const getCanvasMeta = (
+export function getCanvasMeta(
   stateOrLookup: SpotilocalMetaSource | null | undefined,
   itemOrUri?: string | SpotilocalCurrent | SpotilocalPlayableItem | null
-): SpotilocalCanvasMeta | null => {
+): SpotilocalCanvasMeta | null
+export function getCanvasMeta(
+  source: SpotilocalMetaContainer | null | undefined,
+  itemOrUri: string | SpotilocalCurrent | SpotilocalPlayableItem | null | undefined
+): SpotilocalCanvasMeta | null
+export function getCanvasMeta(
+  stateOrLookup: SpotilocalMetaSource | SpotilocalMetaContainer | null | undefined,
+  itemOrUri?: string | SpotilocalCurrent | SpotilocalPlayableItem | null
+): SpotilocalCanvasMeta | null {
   const trackMeta = getTrackMeta(stateOrLookup, itemOrUri)
   return trackMeta?.canvas ?? null
 }
@@ -1734,10 +1930,18 @@ export const getCanvasMeta = (
  * Resolve the Canvas `.mp4` URL for an item (defaulting to `state.current` or `lookup.item`),
  * preferring opt-in `meta.tracks[uri].canvas.url` and falling back to passive `item.canvas`.
  */
-export const getCanvasUrl = (
+export function getCanvasUrl(
   stateOrLookup: SpotilocalMetaSource | null | undefined,
   itemOrUri?: string | SpotilocalCurrent | SpotilocalPlayableItem | null
-): string | null => {
+): string | null
+export function getCanvasUrl(
+  source: SpotilocalMetaContainer | null | undefined,
+  itemOrUri: string | SpotilocalCurrent | SpotilocalPlayableItem | null | undefined
+): string | null
+export function getCanvasUrl(
+  stateOrLookup: SpotilocalMetaSource | SpotilocalMetaContainer | null | undefined,
+  itemOrUri?: string | SpotilocalCurrent | SpotilocalPlayableItem | null
+): string | null {
   const fromMeta = getCanvasMeta(stateOrLookup, itemOrUri)?.url
   if (fromMeta) {
     return fromMeta
@@ -1758,37 +1962,39 @@ export const getCanvasUrl = (
       }
       return null
     }
-    const state = stateOrLookup
-    if (state.current?.type === 'track' && state.current.uri === item && state.current.canvas) {
-      return state.current.canvas
-    }
-    if (state.transition) {
-      if (
-        state.transition.from?.type === 'track' &&
-        state.transition.from.uri === item &&
-        state.transition.from.canvas
-      ) {
-        return state.transition.from.canvas
+    if ('current' in stateOrLookup) {
+      const state = stateOrLookup
+      if (state.current?.type === 'track' && state.current.uri === item && state.current.canvas) {
+        return state.current.canvas
       }
-      if (
-        state.transition.to?.type === 'track' &&
-        state.transition.to.uri === item &&
-        state.transition.to.canvas
-      ) {
-        return state.transition.to.canvas
-      }
-    }
-    if (Array.isArray(state.queue)) {
-      for (const qItem of state.queue) {
-        if (qItem?.type === 'track' && qItem.uri === item && qItem.canvas) {
-          return qItem.canvas
+      if (state.transition) {
+        if (
+          state.transition.from?.type === 'track' &&
+          state.transition.from.uri === item &&
+          state.transition.from.canvas
+        ) {
+          return state.transition.from.canvas
+        }
+        if (
+          state.transition.to?.type === 'track' &&
+          state.transition.to.uri === item &&
+          state.transition.to.canvas
+        ) {
+          return state.transition.to.canvas
         }
       }
-    }
-    if (Array.isArray(state.previous)) {
-      for (const pItem of state.previous) {
-        if (pItem?.type === 'track' && pItem.uri === item && pItem.canvas) {
-          return pItem.canvas
+      if (Array.isArray(state.queue)) {
+        for (const qItem of state.queue) {
+          if (qItem?.type === 'track' && qItem.uri === item && qItem.canvas) {
+            return qItem.canvas
+          }
+        }
+      }
+      if (Array.isArray(state.previous)) {
+        for (const pItem of state.previous) {
+          if (pItem?.type === 'track' && pItem.uri === item && pItem.canvas) {
+            return pItem.canvas
+          }
         }
       }
     }
@@ -2118,6 +2324,7 @@ export type SpotilocalBeatState = {
   index: number
   timeMs: number
   nextTimeMs: number | null
+  /** Beat duration in track-time ms (divide by `frame.playbackSpeed` for wall-clock ms during time-stretched Mix transitions). */
   durationMs: number
   /** Normalized `[0, 1]` progress within the current beat (smooth on the final beat too). */
   progress: number
@@ -2130,7 +2337,8 @@ export type SpotilocalBeatState = {
 /**
  * Look up the active beat state at `positionMs`.
  * Returns `null` during the lead-in before `beats.timesMs[0]`, and extrapolates smooth
- * final-beat progress using the preceding beat interval.
+ * final-beat progress using the preceding beat interval. `durationMs` is reported in
+ * track-time milliseconds (divide by `frame.playbackSpeed` during time-stretched Mixes).
  */
 export const getBeatStateAt = (
   beats: SpotilocalBeats | null | undefined,
@@ -2199,7 +2407,8 @@ export interface SpotilocalBeatTracker {
  * Stateful per-overlay beat edge detector for `requestAnimationFrame` loops.
  * Separates initialization from lead-in (`lastBeatIndex === -1`) so beat 0 triggers cleanly
  * after a lead-in while mid-song joins do not emit a false initial trigger, detects downbeats
- * even across skipped frames, and suppresses triggers on backward seeks.
+ * even across skipped frames, ignores small trailing-edge backward clock jitter so beats do
+ * not double-fire, and suppresses triggers on backward seeks.
  */
 export const createBeatTracker = (): SpotilocalBeatTracker => {
   let lastBeatsRef: SpotilocalBeats | null = null
@@ -2235,7 +2444,19 @@ export const createBeatTracker = (): SpotilocalBeatTracker => {
     }
 
     if (!beat) {
-      lastBeatIndex = -1
+      const firstBeatStepMs =
+        beats.count > 1 && beats.timesMs.length > 1
+          ? Math.max(0, beats.timesMs[1] - beats.timesMs[0])
+          : 500
+      const isBeat0Jitter =
+        lastBeatIndex === 0 &&
+        beats.count > 0 &&
+        beats.timesMs.length > 0 &&
+        Number.isFinite(positionMs) &&
+        positionMs >= beats.timesMs[0] - firstBeatStepMs * 0.15
+      if (!isBeat0Jitter) {
+        lastBeatIndex = -1
+      }
       return { beat: null, triggered: false, isDownbeatTriggered: false, skippedBeats: 0 }
     }
 
@@ -2244,7 +2465,11 @@ export const createBeatTracker = (): SpotilocalBeatTracker => {
     }
 
     if (beat.index < lastBeatIndex) {
-      lastBeatIndex = beat.index
+      // Only rewind on a real backward seek; ignore tiny trailing-edge WS clock jitter
+      // right behind the beat boundary so the next frame does not double-fire the same beat.
+      if (beat.index < lastBeatIndex - 1 || beat.progress < 0.85) {
+        lastBeatIndex = beat.index
+      }
       return { beat, triggered: false, isDownbeatTriggered: false, skippedBeats: 0 }
     }
 

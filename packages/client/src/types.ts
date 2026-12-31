@@ -152,22 +152,51 @@ export type SpotilocalHistoryItem = SpotilocalCurrentPlayable & {
 }
 
 export type SpotilocalCurvePoint = {
+  /** Normalized `[0, 1]` transition progress (`0` = transition start, `1` = transition end). */
   x: number
+  /**
+   * Curve value at `x`: normalized `[0, 1]` for mixer/DSP parameters, or milliseconds for
+   * `*TimeMs` effect curves (`delayTimeMs`, `decayTimeMs`, `roll.timeMs`).
+   *
+   * @remarks Real Spotify Mix curves frequently contain exact or near-vertical step jumps
+   * (for example `0 -> 1` at `x = 0.0001` or an abrupt DJ bass-swap around `x ≈ 0.498`).
+   */
   y: number
 }
 
 export type SpotilocalTransitionCurveChannel = {
+  /** Automation polyline for the outgoing track (`from`), or `null` if absent. */
   from: SpotilocalCurvePoint[] | null
+  /** Automation polyline for the incoming track (`to`), or `null` if absent. */
   to: SpotilocalCurvePoint[] | null
 }
 
+/**
+ * Flattened normalized `[0, 1]` Spotify Mix automation curves grouped by mixer channel.
+ *
+ * **Unity / neutral scales differ by channel:**
+ * - `volume`: unity (full track gain) is **`1.0`** (`0` = silent, `1.0` = full volume).
+ * - `eqLow`, `eqMid`, `eqHigh`, `filter`, `filterResonance`, and `noise`: flat 0 dB / neutral
+ *   unity is **`0.5`** (`0` = full cut / low-pass sweep, `0.5` = neutral / open, `1` = boost /
+ *   high-pass sweep).
+ *
+ * **Step discontinuities:** Real Spotify Mix presets routinely include exact or near-vertical
+ * step jumps (such as `0 -> 1` at `x = 0.0001` or a bass-swap jump around `x ≈ 0.498`).
+ */
 export type SpotilocalTransitionCurves = {
+  /** Track gain (`0` = silent, `1.0` = unity / full volume). */
   volume?: SpotilocalTransitionCurveChannel
+  /** Low-band EQ gain (`0` = full cut, `0.5` = flat 0 dB neutral unity, `1` = boost). */
   eqLow?: SpotilocalTransitionCurveChannel
+  /** Mid-band EQ gain (`0` = full cut, `0.5` = flat 0 dB neutral unity, `1` = boost). */
   eqMid?: SpotilocalTransitionCurveChannel
+  /** High-band EQ gain (`0` = full cut, `0.5` = flat 0 dB neutral unity, `1` = boost). */
   eqHigh?: SpotilocalTransitionCurveChannel
+  /** Bipolar DJ filter cutoff (`0` = low-pass, `0.5` = neutral / open unity, `1` = high-pass). */
   filter?: SpotilocalTransitionCurveChannel
+  /** Filter resonance (`0` = minimum, `0.5` = neutral unity, `1` = maximum). */
   filterResonance?: SpotilocalTransitionCurveChannel
+  /** Bipolar noise sweep / color level (`0.5` = neutral unity, `[0, 1]`). */
   noise?: SpotilocalTransitionCurveChannel
 }
 
@@ -382,16 +411,46 @@ export type SpotilocalMetaScope = 'current' | 'next' | 'queue' | 'all'
 export type SpotilocalMetaFieldSpec =
   SpotilocalMetaField | `${SpotilocalMetaField}:${SpotilocalMetaScope}`
 
+/**
+ * Layered contrast-checked color palette extracted from artwork (Spotify Encore model).
+ *
+ * Every field may be either 6-digit `#rrggbb` or 8-digit `#rrggbbaa` when Spotify supplies an
+ * alpha channel `< 255`. `background` is the base surface; `backgroundTinted`, `text`,
+ * `textSubdued`, and `textAccent` are designed to composite over `background` (for example,
+ * `backgroundTinted` often uses low-alpha white/black like `#ffffff14`, and `textSubdued` often
+ * uses translucent white/black like `#ffffffb3`). CSS and Canvas 2D composite `#rrggbbaa`
+ * natively; opaque-only targets (`THREE.Color`, LEDs) should alpha-composite translucent tokens
+ * over `background` (`fg * alpha + bg * (1 - alpha)`) rather than stripping the alpha byte.
+ */
 export type SpotilocalContrastSet = {
+  /** Primary surface background hex color (`#rrggbb` or `#rrggbbaa`). */
   background: string
+  /** Tinted surface variant designed to composite over `background` (`#rrggbb` or `#rrggbbaa`). */
   backgroundTinted: string
+  /** Primary foreground text hex color paired with `background` (`#rrggbb` or `#rrggbbaa`). */
   text: string
+  /** Muted secondary text hex color paired with `background` (`#rrggbb` or `#rrggbbaa`). */
   textSubdued: string
+  /**
+   * Contrast-adjusted accent text hex color paired with `background` (`#rrggbb` or `#rrggbbaa`).
+   *
+   * @remarks On live Spotify tracks, `highContrast.textAccent` and `higherContrast.textAccent`
+   * frequently resolve to plain `#ffffff` to satisfy contrast targets on dark artwork, while
+   * `SpotilocalColorSet.accent` holds the vibrant album hue.
+   */
   textAccent: string
 }
 
+/**
+ * Extracted artwork color palette from Spotify.
+ *
+ * Color strings across `accent`, `minContrast`, `highContrast`, and `higherContrast` may be
+ * either 6-digit `#rrggbb` or 8-digit `#rrggbbaa` (when Spotify supplies alpha `< 255`).
+ * Prefer `accent` (or `*.background`) when you want a single vibrant/opaque album hue;
+ * `highContrast.textAccent` frequently resolves to `#ffffff` on live tracks.
+ */
 export type SpotilocalColorSet = {
-  /** Base accent text color (`#rrggbb` or `#rrggbbaa`), or `null`. */
+  /** Base vibrant album accent color (`#rrggbb` or `#rrggbbaa`), or `null`. */
   accent: string | null
   minContrast: SpotilocalContrastSet | null
   highContrast: SpotilocalContrastSet | null
@@ -697,6 +756,12 @@ export type SpotilocalHealthResponse = {
   ok: true
   version: string
   schemaVersion: typeof SPOTILOCAL_SCHEMA_VERSION
+  /**
+   * Spotilocal host wall-clock Unix epoch timestamp in ms (same clock domain as
+   * `state.lastUpdatedAt`). Useful for remote consumers/relays measuring clock skew against
+   * Spotilocal's host clock. Optional for compatibility with older Spotilocal servers.
+   */
+  serverTime?: number
   isLoggedIn: boolean | null
   isPlaying: boolean
   capabilities: SpotilocalHealthCapabilities

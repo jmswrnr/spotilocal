@@ -251,10 +251,11 @@ export interface SpotilocalOnFrameOptions {
    */
   intervalMs?: number
   /**
-   * Normalized `[0, 1]` point during an active transition at which `frame.item` and
-   * `frame.progress` switch from `from` to `to` (defaults to `0`, matching `state.current` 1:1).
+   * Point during an active transition at which `frame.item` and `frame.progress` switch from
+   * `from` to `to`: a normalized `[0, 1]` number (defaults to `0`, matching `state.current` 1:1)
+   * or `'handoff'` to switch automatically at `transition.handoffProgress`.
    */
-  switchAt?: number
+  switchAt?: number | 'handoff'
 }
 
 export interface SpotilocalClient {
@@ -1262,6 +1263,8 @@ export const fetchSpotilocalHealth = async (
     json.ok !== true ||
     typeof json.version !== 'string' ||
     typeof json.schemaVersion !== 'number' ||
+    (json.serverTime !== undefined &&
+      (typeof json.serverTime !== 'number' || !Number.isFinite(json.serverTime))) ||
     typeof json.isPlaying !== 'boolean' ||
     (json.isLoggedIn !== null && typeof json.isLoggedIn !== 'boolean') ||
     !isRecord(json.capabilities) ||
@@ -1281,6 +1284,7 @@ export const fetchSpotilocalHealth = async (
     ok: true,
     version: json.version,
     schemaVersion: json.schemaVersion as typeof SPOTILOCAL_SCHEMA_VERSION,
+    ...(typeof json.serverTime === 'number' ? { serverTime: json.serverTime } : {}),
     isLoggedIn: json.isLoggedIn,
     isPlaying: json.isPlaying,
     capabilities: {

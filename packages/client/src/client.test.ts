@@ -11,6 +11,7 @@ import {
   canQueueSpotifyUri,
   createBeatTracker,
   createSpotilocalClient,
+  decodeSpotilocalMeta,
   downsampleWaveform,
   evaluateCurve,
   fetchSpotilocalHealth,
@@ -46,6 +47,7 @@ import {
   type SpotilocalDevice,
   type SpotilocalLookupResponse,
   type SpotilocalMeta,
+  type SpotilocalMetaContainer,
   type SpotilocalPlayableItem,
   type SpotilocalPlaybackCapabilities,
   type SpotilocalPlaybackRestrictions,
@@ -4656,5 +4658,442 @@ describe('getArtistsMeta, canLookupSpotifyUri, and getPlaybackCapabilities', () 
     expect(helpers.getArtistsMeta).toBe(getArtistsMeta)
     expect(helpers.canLookupSpotifyUri).toBe(canLookupSpotifyUri)
     expect(helpers.getPlaybackCapabilities).toBe(getPlaybackCapabilities)
+  })
+})
+
+describe('health serverTime, WeakMap meta cache, upcoming gap, switchAt handoff, meta container overloads, and beat jitter hysteresis', () => {
+  it('validates and preserves optional serverTime in fetchSpotilocalHealth while staying backward compatible', async () => {
+    const mockHealth = (body: Record<string, unknown>) =>
+      fetchSpotilocalHealth({
+        fetch: (async () =>
+          new Response(JSON.stringify(body), {
+            status: 200
+          })) as unknown as typeof globalThis.fetch
+      })
+
+    const base = {
+      ok: true,
+      version: '1.0.0-beta.6',
+      schemaVersion: SPOTILOCAL_SCHEMA_VERSION,
+      isLoggedIn: true,
+      isPlaying: true,
+      capabilities: { extraMetadata: false, passiveLyrics: true }
+    }
+
+    const withServerTime = await mockHealth({ ...base, serverTime: 1_766_304_000_123 })
+    expect(withServerTime.serverTime).toBe(1_766_304_000_123)
+
+    const legacy = await mockHealth(base)
+    expect('serverTime' in legacy).toBe(false)
+    expect(legacy.serverTime).toBeUndefined()
+
+    await expect(mockHealth({ ...base, serverTime: '1766304000123' })).rejects.toMatchObject({
+      code: 'invalid_message'
+    })
+    await expect(mockHealth({ ...base, serverTime: null })).rejects.toMatchObject({
+      code: 'invalid_message'
+    })
+  })
+
+  it('caches decoded waveform, beats, vocals, and track entries in WeakMaps so mid-song meta updates keep === references', () => {
+    const bytesToBase64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64')
+    const float32ToBase64 = (values: number[]): string => {
+      const buf = new ArrayBuffer(values.length * 4)
+      const view = new DataView(buf)
+      values.forEach((v, i) => view.setFloat32(i * 4, v, true))
+      return Buffer.from(buf).toString('base64')
+    }
+    const uint16ToBase64 = (values: number[]): string => {
+      const buf = new ArrayBuffer(values.length * 2)
+      const view = new DataView(buf)
+      values.forEach((v, i) => view.setUint16(i * 2, v, true))
+      return Buffer.from(buf).toString('base64')
+    }
+
+    const uri = 'spotify:track:cacheTrack1'
+    const rawBeats = {
+      beatsPerBar: 4,
+      count: 4,
+      timesMs: float32ToBase64([500, 1000, 1500, 2000]),
+      beatInBar: bytesToBase64(new Uint8Array([1, 2, 3, 4])),
+      barIndices: uint16ToBase64([0, 0, 0, 0])
+    }
+    const rawWaveform = {
+      sampleRate: 44100,
+      sampleWindowSizeMs: 20,
+      sampleCount: 2,
+      durationMs: 40,
+      peaks: bytesToBase64(new Uint8Array([100, 200])),
+      lows: bytesToBase64(new Uint8Array([80, 160])),
+      mids: bytesToBase64(new Uint8Array([60, 120])),
+      highs: bytesToBase64(new Uint8Array([40, 80]))
+    }
+    const rawVocals = {
+      sampleRate: 22050,
+      sampleWindowSizeMs: 20,
+      sampleCount: 2,
+      durationMs: 40,
+      peak: 90,
+      activity: bytesToBase64(new Uint8Array([10, 90]))
+    }
+    const rawTrackEntry = { beats: rawBeats, waveform: rawWaveform, vocals: rawVocals }
+
+    const decoded1 = decodeSpotilocalMeta({
+      tracks: { [uri]: rawTrackEntry },
+      albums: {},
+      artists: {},
+      contexts: {}
+    })
+    const decoded2 = decodeSpotilocalMeta({
+      tracks: { [uri]: rawTrackEntry },
+      albums: {},
+      artists: {},
+      contexts: {}
+    })
+    const decodedFromAlreadyDecoded = decodeSpotilocalMeta(decoded1)
+
+    expect(decoded2.tracks[uri]).toBe(decoded1.tracks[uri])
+    expect(decoded2.tracks[uri].beats).toBe(decoded1.tracks[uri].beats)
+    expect(decoded2.tracks[uri].waveform).toBe(decoded1.tracks[uri].waveform)
+    expect(decoded2.tracks[uri].vocals).toBe(decoded1.tracks[uri].vocals)
+    expect(decodedFromAlreadyDecoded.tracks[uri]).toBe(decoded1.tracks[uri])
+    expect(decodedFromAlreadyDecoded.tracks[uri].beats).toBe(decoded1.tracks[uri].beats)
+
+    // Mid-song patch adding lyrics leaves beats === identical so createBeatTracker does not reset
+    const tracker = createBeatTracker()
+    const baseCurrent = makeTrackState().current as Extract<
+      SpotilocalCurrentPlayable,
+      { type: 'track' }
+    >
+    const baseState = makeTrackState({
+      current: { ...baseCurrent, uri },
+      meta: decoded1
+    })
+    expect(tracker.update(getTrackMeta(baseState)?.beats, 600).triggered).toBe(false)
+
+    const patched = applySpotilocalPatch(baseState, {
+      metaPatch: {
+        tracks: {
+          [uri]: {
+            colors: {
+              accent: '#1ed760',
+              minContrast: null,
+              highContrast: null,
+              higherContrast: null
+            }
+          }
+        }
+      }
+    })
+    expect(getTrackMeta(patched)?.beats).toBe(decoded1.tracks[uri].beats)
+    const nextTick = tracker.update(getTrackMeta(patched)?.beats, 1100)
+    expect(nextTick.triggered).toBe(true)
+    expect(nextTick.beat?.index).toBe(1)
+  })
+
+  it('extrapolates smoothly past transition.startsAtMs during upcoming -> active gaps without stalling', () => {
+    const trackA = makeTrackState().current as Extract<SpotilocalCurrentPlayable, { type: 'track' }>
+    const trackB: SpotilocalCurrentPlayable = {
+      ...trackA,
+      uri: 'spotify:track:upcomingB',
+      name: 'Upcoming B',
+      durationMs: 210_000,
+      uid: 'uid-b',
+      playbackId: 'pb-b'
+    }
+    const upcomingState = makeTrackState({
+      isPlaying: true,
+      lastUpdatedAt: 10_000,
+      positionMs: 84_500,
+      durationMs: 85_000, // cropped to startsAtMs
+      playbackSpeed: 1,
+      current: { ...trackA, durationMs: 100_000 },
+      transition: {
+        status: 'upcoming',
+        kind: 'mix',
+        startsAtMs: 85_000,
+        durationMs: 12_000,
+        fromFadeDurationMs: 12_000,
+        handoffMs: 6_000,
+        from: { ...trackA, durationMs: 100_000 },
+        to: trackB,
+        curves: null,
+        effects: null
+      }
+    })
+
+    // Extrapolates past cropped 85_000ms up to startsAtMs + fromFadeDurationMs (97_000ms),
+    // while progress stays clamped to 1
+    expect(getPositionMs(upcomingState, 11_200)).toBe(85_700)
+    expect(getProgress(upcomingState, 11_200)).toBe(1)
+    const gapFrame = getPlaybackFrame(upcomingState, 11_200)
+    expect(gapFrame.positionMs).toBe(85_700)
+    expect(gapFrame.durationMs).toBe(85_000)
+    expect(gapFrame.progress).toBe(1)
+    expect(gapFrame.transition).toBeNull()
+
+    // Caps at startsAtMs + fromFadeDurationMs (97_000ms <= uncropped 100_000ms)
+    expect(getPositionMs(upcomingState, 30_000)).toBe(97_000)
+
+    // Caps at uncropped track duration when startsAtMs + fade exceeds track length
+    const shortTail = {
+      ...upcomingState,
+      current: { ...trackA, durationMs: 90_000 },
+      transition: { ...upcomingState.transition!, from: { ...trackA, durationMs: 90_000 } }
+    }
+    expect(getPositionMs(shortTail, 30_000)).toBe(90_000)
+
+    // Paused freezes cleanly at base positionMs
+    expect(getPositionMs({ ...upcomingState, isPlaying: false }, 15_000)).toBe(84_500)
+  })
+
+  it('supports switchAt: "handoff" on getPlaybackFrame, client.getFrame, and client.onFrame (including handoffMs === 0)', () => {
+    const trackA = makeTrackState().current as Extract<SpotilocalCurrentPlayable, { type: 'track' }>
+    const trackB: SpotilocalCurrentPlayable = {
+      ...trackA,
+      uri: 'spotify:track:handoffB',
+      name: 'Handoff B',
+      durationMs: 220_000,
+      uid: 'uid-hb',
+      playbackId: 'pb-hb'
+    }
+    const activeState = makeTrackState({
+      isPlaying: true,
+      lastUpdatedAt: 100_000,
+      positionMs: 5_000,
+      durationMs: 220_000,
+      playbackSpeed: 1,
+      current: trackB,
+      transition: {
+        status: 'active',
+        kind: 'mix',
+        elapsedMs: 0,
+        durationMs: 10_000,
+        handoffMs: 7_000,
+        from: trackA,
+        to: trackB,
+        fromTiming: { positionMs: 90_000, durationMs: 100_000, playbackSpeed: 1 },
+        toTiming: { positionMs: 5_000, durationMs: 220_000, playbackSpeed: 1 },
+        curves: null,
+        effects: null
+      }
+    })
+
+    const before = getPlaybackFrame(activeState, { switchAt: 'handoff', now: 106_999 })
+    expect(before.item?.uri).toBe(trackA.uri)
+    expect(before.positionMs).toBe(96_999)
+    expect(before.transition?.handoffProgress).toBeCloseTo(0.7, 6)
+
+    const atHandoff = getPlaybackFrame(activeState, { switchAt: 'handoff', now: 107_000 })
+    expect(atHandoff.item?.uri).toBe(trackB.uri)
+    expect(atHandoff.positionMs).toBe(12_000)
+
+    // handoffMs === 0 switches immediately to track B
+    const zeroHandoff = {
+      ...activeState,
+      transition: { ...activeState.transition!, handoffMs: 0 }
+    }
+    expect(getPlaybackFrame(zeroHandoff, { switchAt: 'handoff', now: 100_000 }).item?.uri).toBe(
+      trackB.uri
+    )
+
+    // Works through createSpotilocalClient().getFrame and .onFrame
+    const listeners = new Map<string, FakeWsListener[]>()
+    class MockWs implements SpotilocalWebSocketLike {
+      readyState = 1
+      close() {
+        this.readyState = 3
+      }
+      addEventListener(type: string, listener: FakeWsListener) {
+        listeners.set(type, [...(listeners.get(type) ?? []), listener])
+      }
+    }
+    const client = createSpotilocalClient({
+      WebSocket: MockWs as unknown as SpotilocalWebSocketConstructor,
+      reconnect: false
+    })
+    const seenUris: Array<string | undefined> = []
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(102_000)
+      client.connect()
+      const unsub = client.onFrame(
+        (frame) => {
+          seenUris.push(frame.item?.uri)
+        },
+        { switchAt: 'handoff' }
+      )
+      for (const l of listeners.get('open') ?? []) (l as () => void)()
+      for (const l of listeners.get('message') ?? []) {
+        ;(l as (e: { data: string }) => void)({
+          data: JSON.stringify({ command: 'state', value: activeState })
+        })
+      }
+      expect(seenUris).toEqual([trackA.uri])
+      expect(client.getFrame({ switchAt: 'handoff', now: 107_500 })?.item?.uri).toBe(trackB.uri)
+      unsub()
+      client.disconnect()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('accepts { meta } containers on metadata helpers when an explicit target is passed', () => {
+    const track = {
+      ...(makeTrackState().current as SpotilocalTrack),
+      canvas: 'https://canvaz.scdn.co/passive.mp4',
+      artists: [
+        { uri: 'spotify:artist:ar1', name: 'Artist 1' },
+        { uri: 'spotify:artist:ar2', name: 'Artist 2' }
+      ]
+    }
+    const meta: SpotilocalMeta = {
+      tracks: {
+        [track.uri]: {
+          audio: {
+            bpm: 124,
+            key: 'C',
+            mode: 'minor',
+            keyLabel: 'C minor',
+            camelot: '5A',
+            camelotColor: '#38bdf8'
+          },
+          canvas: {
+            url: 'https://canvaz.scdn.co/active.mp4',
+            poster: null,
+            type: 'video_looping',
+            artist: null,
+            uploadedBy: null
+          }
+        }
+      },
+      albums: {
+        [track.album.uri!]: {
+          releaseType: 'album',
+          releaseDate: '2026-01-01',
+          releaseDatePrecision: 'day',
+          label: 'Test Label',
+          upc: null,
+          copyrights: [],
+          trackCount: 10,
+          totalDurationMs: 2_400_000,
+          discCount: 1,
+          originalTitle: null,
+          versionTitle: null
+        }
+      },
+      artists: {
+        'spotify:artist:ar1': {
+          name: 'Artist 1',
+          description: null,
+          images: null,
+          colors: null,
+          banner: null,
+          followers: 1000,
+          monthlyListeners: 5000,
+          isVerified: true,
+          aiPersona: null
+        },
+        'spotify:artist:ar2': {
+          name: 'Artist 2',
+          description: null,
+          images: null,
+          colors: null,
+          banner: null,
+          followers: 2000,
+          monthlyListeners: 8000,
+          isVerified: false,
+          aiPersona: null
+        }
+      },
+      contexts: {
+        'spotify:playlist:pl1': {
+          type: 'playlist',
+          name: 'Mix Playlist',
+          description: 'Mix playlist',
+          owner: { name: 'DJ', uri: null },
+          contributors: [],
+          images: null,
+          colors: null,
+          banner: null,
+          followers: 42,
+          trackCount: 20,
+          format: null,
+          isMixed: true
+        }
+      }
+    }
+
+    const container: SpotilocalMetaContainer = { meta }
+    expect(getTrackMeta(container, track)?.audio?.bpm).toBe(124)
+    expect(getTrackMeta(container, track.uri)?.audio?.bpm).toBe(124)
+    expect(getAlbumMeta(container, track)?.label).toBe('Test Label')
+    expect(getArtistMeta(container, track)?.followers).toBe(1000)
+    expect(getArtistsMeta(container, track).map((a) => a.followers)).toEqual([1000, 2000])
+    expect(getContextMeta(container, 'spotify:playlist:pl1')?.isMixed).toBe(true)
+    expect(getCanvasMeta(container, track)?.url).toBe('https://canvaz.scdn.co/active.mp4')
+    expect(getCanvasUrl(container, track)).toBe('https://canvaz.scdn.co/active.mp4')
+    expect(getCanvasUrl({ meta: null }, track)).toBe('https://canvaz.scdn.co/passive.mp4')
+    expect(getCanvasUrl({ meta: null }, track.uri)).toBeNull()
+
+    // Passing undefined as target against a bare { meta } container safely returns null / []
+    expect(getTrackMeta(container, undefined)).toBeNull()
+    expect(getAlbumMeta(container, undefined)).toBeNull()
+    expect(getArtistMeta(container, undefined)).toBeNull()
+    expect(getArtistsMeta(container, undefined)).toEqual([])
+    expect(getContextMeta(container, undefined)).toBeNull()
+    expect(getCanvasMeta(container, undefined)).toBeNull()
+    expect(getCanvasUrl(container, undefined)).toBeNull()
+  })
+
+  it('prevents createBeatTracker from double-firing on small backward WS clock jitter while preserving real backward seeks', () => {
+    const beats = {
+      beatsPerBar: 4,
+      count: 6,
+      timesMs: new Float32Array([500, 1000, 1500, 2000, 2500, 3000]),
+      beatInBar: new Uint8Array([1, 2, 3, 4, 1, 2]),
+      barIndices: new Uint16Array([0, 0, 0, 0, 1, 1])
+    }
+    const tracker = createBeatTracker()
+
+    // Join in lead-in and cross beat 0
+    expect(tracker.update(beats, 200).triggered).toBe(false)
+    expect(tracker.update(beats, 505)).toMatchObject({
+      triggered: true,
+      isDownbeatTriggered: true,
+      beat: { index: 0 }
+    })
+
+    // Small backward jitter across beat 0 boundary (15ms before 500ms) does NOT double-fire beat 0
+    expect(tracker.update(beats, 485).triggered).toBe(false)
+    expect(tracker.update(beats, 505).triggered).toBe(false)
+
+    // Real seek deep into lead-in rewinds and DOES re-trigger beat 0
+    expect(tracker.update(beats, 100).triggered).toBe(false)
+    expect(tracker.update(beats, 510)).toMatchObject({
+      triggered: true,
+      isDownbeatTriggered: true,
+      beat: { index: 0 }
+    })
+
+    // Cross beat 1 (1000ms)
+    expect(tracker.update(beats, 1005)).toMatchObject({ triggered: true, beat: { index: 1 } })
+
+    // Tiny backward WS jitter to 985ms (beat 0, progress = 0.97 >= 0.85) does NOT double-fire beat 1
+    const jitter = tracker.update(beats, 985)
+    expect(jitter.triggered).toBe(false)
+    expect(jitter.beat?.index).toBe(0)
+    expect(tracker.update(beats, 1010).triggered).toBe(false)
+
+    // Normal advance to beat 2 still fires cleanly
+    expect(tracker.update(beats, 1505)).toMatchObject({ triggered: true, beat: { index: 2 } })
+
+    // Real backward seek within preceding beat (progress = 0.5 < 0.85) DOES rewind and re-trigger beat 2
+    expect(tracker.update(beats, 1250).triggered).toBe(false)
+    expect(tracker.update(beats, 1510)).toMatchObject({ triggered: true, beat: { index: 2 } })
+
+    // Real backward seek > 1 beat back (beat 2 -> beat 0 even at high progress 0.96) DOES rewind
+    expect(tracker.update(beats, 980).triggered).toBe(false)
+    expect(tracker.update(beats, 1010)).toMatchObject({ triggered: true, beat: { index: 1 } })
   })
 })
