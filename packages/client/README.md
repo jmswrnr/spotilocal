@@ -44,7 +44,7 @@ client.connect()
 
 `client.onFrame((frame, state) => ...)` runs on `requestAnimationFrame` in browsers (pass `{ intervalMs: 250 }` in Node.js) and sleeps at 0% CPU when paused or disconnected.
 
-For single-card overlays, skip the `frame.transition` branch and render `frame.item` and `frame.progress`. By default `switchAt` is `0` (matches `state.current`). Pass `{ switchAt: 0.5 }` to keep the outgoing track on screen until halfway through a transition.
+For single-card overlays, skip the `frame.transition` branch and render `frame.item` and `frame.progress`. By default `switchAt` is `0` (matches `state.current`). Pass `{ switchAt: 'handoff' }` to switch at the computed musical handoff (`transition.handoffProgress`), or `{ switchAt: 0.5 }` for a fixed midpoint.
 
 ## Playback control, queue, search, and lookup
 
@@ -172,7 +172,7 @@ if (uri && canLookupSpotifyUri(uri) && health.capabilities.lookup) {
 }
 ```
 
-For the underlying HTTP and WebSocket protocol:
+For the underlying HTTP and WebSocket protocol (including `health.serverTime` for measuring host clock skew from remote relays/devices and passing the host-aligned timestamp to `getPositionMs(state, now)` / `getPlaybackFrame(state, now)`):
 
 - [Origins and rate limits](https://github.com/jmswrnr/spotilocal/blob/main/docs/api.md#security-origins-and-rate-limits): allowed local origins (`file://` pages are read-only) and debouncing continuous volume or seek drags.
 - [Error responses](https://github.com/jmswrnr/spotilocal/blob/main/docs/api.md#error-responses): HTTP status codes and `SpotilocalApiErrorCode` values.
@@ -231,6 +231,8 @@ client.onFrame((frame, state) => {
 client.connect()
 ```
 
+Color fields inside `meta.tracks[uri].colors` (and artist/context/widescreen palettes) may be either 6-digit `#rrggbb` or 8-digit `#rrggbbaa` when Spotify supplies alpha `< 255`. Each `SpotilocalContrastSet` is layered: `background` is the base surface, while `backgroundTinted`, `text`, `textSubdued`, and `textAccent` are designed to composite over `background` (CSS and Canvas 2D handle `#rrggbbaa` natively; opaque-only targets like `THREE.Color` or LEDs should alpha-composite translucent tokens over `background` rather than stripping alpha). Prefer `colors.accent` for the vibrant album hue — `colors.highContrast.textAccent` and `colors.higherContrast.textAccent` frequently resolve to `#ffffff` on live tracks.
+
 For the full field reference and waveform recipes:
 
 - [Extended Metadata Reference](https://github.com/jmswrnr/spotilocal/blob/main/docs/metadata.md): all 14 fields, scopes, passive vs active behavior, sample payloads, and field descriptions.
@@ -269,6 +271,12 @@ function readTransition(transition: SpotilocalActiveTransitionFrame) {
 
 In some Spotify Mix presets (like Blends), both `volume.from` and `volume.to` stay at `1` while `eqLow` and `filter` carry the audible blend. Mix Editor previews also emit live transitions with `isTransitionPreview: true`.
 
+**Unity scales & step jumps:**
+
+- `volume`: **`1.0`** is unity (full volume), `0` is silent.
+- `eqLow`, `eqMid`, `eqHigh`, `filter`, `filterResonance`, and `noise`: **`0.5`** is flat 0 dB / neutral unity (`0` = full cut / low-pass sweep, `1` = boost / high-pass sweep).
+- Real Spotify Mix curves often contain exact or near-vertical step jumps (for example `0 -> 1` at `x = 0.0001` or an abrupt DJ bass-swap near `x ≈ 0.498`). `evaluateCurve()` evaluates exact step discontinuities right-to-left; smooth output visually if driving continuous animations.
+
 ## The `frame` object
 
 Returned by `client.onFrame`, `client.getFrame()`, and `getPlaybackFrame(state)`:
@@ -279,10 +287,10 @@ type SpotilocalPlaybackFrame = {
   isPlaying: boolean
   isTransitionPreview: boolean
   item: SpotilocalCurrent | null // matches state.current when switchAt is 0
-  positionMs: number // live ms for item (frozen when paused)
+  positionMs: number // live ms for item (frozen when paused; may briefly exceed durationMs during upcoming -> active gaps)
   durationMs: number // total ms for item (0 if unknown)
   playbackSpeed: number // 0 when paused
-  progress: number // normalized 0..1
+  progress: number // normalized 0..1 (clamps to 1 if positionMs > durationMs)
   transition: {
     kind: 'mix' | 'crossfade'
     from: SpotilocalCurrentPlayable
@@ -314,11 +322,11 @@ Exported from both `@spotilocal/client` and `@spotilocal/client/helpers`:
 
 | Function                              | Description                                                                             |
 | ------------------------------------- | --------------------------------------------------------------------------------------- |
-| `getPlaybackFrame(state, nowOrOpts?)` | Computes a `SpotilocalPlaybackFrame` (`now` ms or `{ switchAt?: 0..1, now?: number }`). |
+| `getPlaybackFrame(state, nowOrOpts?)` | Computes a `SpotilocalPlaybackFrame` (`now` ms or `{ switchAt?: number \| 'handoff', now?: number }`; `now` clamps to `>= state.lastUpdatedAt`). |
 | `getPlaybackCapabilities(state)`      | Active-device command capabilities (`control`, `seek`, `volume`, `shuffle`, `repeat`, `queue`), cached for 60fps render loops. |
-| `getPositionMs(state, now?)`          | Extrapolates live playback position in ms (frozen when paused).                         |
+| `getPositionMs(state, now?)`          | Extrapolates live playback position in ms (frozen when paused; extrapolates past `startsAtMs` during `upcoming` gaps; `now` clamps to `>= state.lastUpdatedAt`). |
 | `getProgress(state, now?)`            | Normalized `[0, 1]` playback progress for `state.current`.                              |
-| `evaluateCurve(points, progress)`     | Samples a Spotify Mix polyline at `[0, 1]` (`null` if missing).                         |
+| `evaluateCurve(points, progress)`     | Samples a Spotify Mix polyline at `[0, 1]` (`null` if missing; step jumps evaluated right-to-left). |
 
 ### Artwork, display, and Spotify links
 
@@ -335,6 +343,8 @@ Exported from both `@spotilocal/client` and `@spotilocal/client/helpers`:
 | `getCollectionUrl(item, opts?)`   | Returns the `open.spotify.com` URL for an item's album, show, or audiobook.                                                |
 
 ### Extended metadata lookups
+
+All metadata lookup helpers also accept a lightweight `{ meta }` container whenever an explicit item or URI target is passed.
 
 | Function                                           | Description                                                                                                          |
 | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
@@ -354,15 +364,15 @@ Exported from both `@spotilocal/client` and `@spotilocal/client/helpers`:
 | `getWaveformWindow(waveform, centerMs, windowMs)` | Zero-copy `Uint8Array.subarray` scrolling window in unnormalized `0..255`.                                                   |
 | `downsampleWaveform(waveform, bins, mode?)`       | Downsamples client-side with `'max'` (default), `'mean'`, or `'rms'`.                                                        |
 | `sampleVocalsAt(vocals, positionMs)`              | Normalized `[0, 1]` vocal activity (or `null`).                                                                              |
-| `getBeatStateAt(beats, positionMs)`               | Current beat `{ index, timeMs, nextTimeMs, durationMs, progress, beatInBar, beatsPerBar, barIndex, isDownbeat }`.            |
+| `getBeatStateAt(beats, positionMs)`               | Current beat `{ index, timeMs, nextTimeMs, durationMs, progress, beatInBar, beatsPerBar, barIndex, isDownbeat }` (`durationMs` is track-time; returns `null` before `timesMs[0]`). |
 | `createBeatTracker()`                             | Edge detector (`{ update(beats, positionMs), reset() }`) returning `{ beat, triggered, isDownbeatTriggered, skippedBeats }`. |
 | `getLyricLineAt(lyrics, positionMs)`              | Active synced lyric `{ index, line, nextLine, progress }` (`null` for unsynced, capped, empty, or lead-in).                  |
 
 ### Wire decoding and patching
 
-| Function                                    | Description                                                                              |
-| ------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `decodeSpotilocalMeta(raw)`                 | Decodes wire Base64 timelines into TypedArrays without mutating inputs.                  |
+| Function                                    | Description                                                                                                       |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `decodeSpotilocalMeta(raw)`                 | Decodes wire Base64 timelines into TypedArrays without mutating inputs (WeakMap-cached for untouched references). |
 | `parseSpotilocalMessage(raw)`               | Validates a WebSocket payload and decodes any `meta` / `metaPatch` timelines.            |
 | `applySpotilocalMessage(state, message)`    | Applies a parsed `'state'` or `'patch'` message onto `SpotilocalState` or `null`.        |
 | `applySpotilocalPatch(state, patch)`        | Applies a `SpotilocalStatePatch` (including `metaPatch`) and keeps unchanged references. |

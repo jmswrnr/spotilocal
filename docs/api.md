@@ -19,13 +19,14 @@ For JavaScript and TypeScript apps, use [`@spotilocal/client`](../packages/clien
 
 ## `GET /health`
 
-Returns server status and which opt-in features are enabled in Preferences.
+Returns server status, host wall-clock time (`serverTime`, Unix epoch ms in the same clock domain as `state.lastUpdatedAt`), and which opt-in features are enabled in Preferences.
 
 ```json
 {
   "ok": true,
-  "version": "1.0.0-beta.5",
+  "version": "1.0.0-beta.6",
   "schemaVersion": 3,
+  "serverTime": 1766304000000,
   "isLoggedIn": true,
   "isPlaying": true,
   "capabilities": {
@@ -37,6 +38,8 @@ Returns server status and which opt-in features are enabled in Preferences.
   }
 }
 ```
+
+Consumers or relays running on another host can sample `GET /health` (`Cache-Control: no-store`) to measure clock skew against Spotilocal's host clock (e.g. minimum-RTT midpoint across a few probes) and pass the host-aligned timestamp as `now` into `getPositionMs(state, now)` or `getPlaybackFrame(state, now)`.
 
 ## `GET /api/state` and WebSocket `/`
 
@@ -161,6 +164,8 @@ Response from `GET /api/state?devices=true` (when `?devices=true` is omitted, `d
 | `meta`                | `SpotilocalMeta`                | Opt-in (`?meta=...`). Four URI-keyed buckets (`tracks`, `albums`, `artists`, `contexts`). See [Extended Metadata Reference](metadata.md). |
 
 Track `images` is usually `null`; fall back to `album.images` (or call `getArtworkUrl(item)` in `@spotilocal/client`).
+
+When `?curves=true` is enabled on Spotify Mix transitions, `transition.curves` channel values use two different unity scales: `volume` unity (full gain) is **`1.0`** (`0` = silent), whereas `eqLow`, `eqMid`, `eqHigh`, `filter`, `filterResonance`, and `noise` flat 0 dB / neutral unity is **`0.5`** (`0` = full cut / low-pass sweep, `1` = boost / high-pass sweep). Real Spotify Mix curves also frequently contain exact or near-vertical step jumps (for example `0 -> 1` at `x = 0.0001` or an abrupt bass-swap near `x ≈ 0.498`).
 
 ### Playback restrictions (`state.restrictions`)
 

@@ -118,17 +118,23 @@ Passive + active · `state.meta.tracks[uri].colors` · `getTrackMeta(state, item
 }
 ```
 
-| Field                | Type                            | Description                                             |
-| -------------------- | ------------------------------- | ------------------------------------------------------- |
-| `accent`             | `string \| null`                | Primary accent hex color (`#rrggbb` or `#rrggbbaa`).    |
-| `minContrast`        | `SpotilocalContrastSet \| null` | Subtle contrast color palette extracted from cover art. |
-| `highContrast`       | `SpotilocalContrastSet \| null` | Higher-contrast palette suited for dark UI cards.       |
-| `higherContrast`     | `SpotilocalContrastSet \| null` | Maximum-contrast palette for small text or overlays.    |
-| `*.background`       | `string`                        | Primary surface background hex color.                   |
-| `*.backgroundTinted` | `string`                        | Tinted surface background variant.                      |
-| `*.text`             | `string`                        | Primary foreground text color.                          |
-| `*.textSubdued`      | `string`                        | Muted secondary text color.                             |
-| `*.textAccent`       | `string`                        | Accent text color paired with `background`.             |
+| Field                | Type                            | Description                                                                                                                    |
+| -------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `accent`             | `string \| null`                | Primary vibrant album accent hex color (`#rrggbb` or `#rrggbbaa`).                                                             |
+| `minContrast`        | `SpotilocalContrastSet \| null` | Subtle contrast color palette extracted from cover art.                                                                        |
+| `highContrast`       | `SpotilocalContrastSet \| null` | Higher-contrast palette suited for dark UI cards.                                                                              |
+| `higherContrast`     | `SpotilocalContrastSet \| null` | Maximum-contrast palette for small text or overlays.                                                                           |
+| `*.background`       | `string`                        | Primary surface background hex color (`#rrggbb` or `#rrggbbaa`).                                                               |
+| `*.backgroundTinted` | `string`                        | Tinted surface variant designed to composite over `background` (`#rrggbb` or `#rrggbbaa`).                                     |
+| `*.text`             | `string`                        | Primary foreground text color paired with `background` (`#rrggbb` or `#rrggbbaa`).                                             |
+| `*.textSubdued`      | `string`                        | Muted secondary text color paired with `background` (`#rrggbb` or `#rrggbbaa`).                                                |
+| `*.textAccent`       | `string`                        | Contrast-adjusted accent text color paired with `background` (`#rrggbb` or `#rrggbbaa`; often `#ffffff` under `highContrast`). |
+
+Color format and layering notes:
+
+- Every color field across `accent` and `SpotilocalContrastSet` may be either 6-digit `#rrggbb` or 8-digit `#rrggbbaa` when Spotify supplies an alpha channel `< 255`.
+- Each `SpotilocalContrastSet` follows Spotify's layered Encore model: `background` is the base surface, while `backgroundTinted`, `text`, `textSubdued`, and `textAccent` are designed to render **over `background`** (for example, `backgroundTinted` often uses low-alpha white/black like `#ffffff14` and `textSubdued` often uses translucent white/black like `#ffffffb3`). CSS and Canvas 2D composite `#rrggbbaa` natively; opaque-only targets (`THREE.Color`, LEDs) should alpha-composite translucent tokens over `background` (`fg * alpha + bg * (1 - alpha)`) rather than stripping the alpha byte (stripping `#ffffff14` turns a subtle tint into solid `#ffffff`).
+- On live Spotify tracks, `colors.highContrast.textAccent` and `colors.higherContrast.textAccent` frequently resolve to plain `#ffffff` to meet contrast thresholds on dark backgrounds, while `colors.accent` holds the vibrant album hue.
 
 ### `widescreen`
 
