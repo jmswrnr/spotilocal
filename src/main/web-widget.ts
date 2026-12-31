@@ -1482,6 +1482,7 @@ app.get('/health', (req, res) => {
     ok: true,
     version: __VERSION__,
     schemaVersion: SPOTILOCAL_SCHEMA_VERSION,
+    serverTime: Date.now(),
     isLoggedIn: state.isLoggedIn,
     isPlaying: state.isPlaying,
     capabilities: {

@@ -195,17 +195,23 @@ describe('web-widget HTTP & WebSocket server', () => {
     const app = getWebWidgetApp()
     const wss = getWebWidgetWss()
 
-    // /health returns schemaVersion 3, capabilities, and security headers (no X-Powered-By)
+    // /health returns schemaVersion 3, serverTime, capabilities, and security headers (no X-Powered-By)
+    const beforeHealth = Date.now()
     const health = await invokeExpress(app, '/health')
+    const afterHealth = Date.now()
     expect(health.status).toBe(200)
     expect(health.headers['x-powered-by']).toBeUndefined()
     expect(health.headers['x-content-type-options']).toBe('nosniff')
     expect(health.headers['cache-control']).toBe('no-store')
-    expect(JSON.parse(health.body)).toMatchObject({
+    const healthJson = JSON.parse(health.body)
+    expect(healthJson).toMatchObject({
       ok: true,
       schemaVersion: 3,
       capabilities: { extraMetadata: false, passiveLyrics: true }
     })
+    expect(typeof healthJson.serverTime).toBe('number')
+    expect(healthJson.serverTime).toBeGreaterThanOrEqual(beforeHealth)
+    expect(healthJson.serverTime).toBeLessThanOrEqual(afterHealth)
 
     // DNS rebinding Host header is rejected with 403
     const rebind = await invokeExpress(app, '/api/state', { host: 'attacker.example:24872' })

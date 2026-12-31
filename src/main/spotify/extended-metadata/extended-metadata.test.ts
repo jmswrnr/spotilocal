@@ -350,6 +350,18 @@ describe('Extended metadata protobuf & lyrics decoders', () => {
     // Field 7 (curated_color) fallback when square has no extracted colors
     const curatedOnly = decodeVisualIdentity(pbMessage(7, pbBytes(4, rgba(10, 20, 30))))
     expect(curatedOnly?.colors?.accent).toBe('#0a141e')
+
+    // Spotify's 179 widescreen ab6742d3 thumbnails invert size=2 (53b7, 1280x720) vs size=3 (52b7, 640x360)
+    const hdUrl = 'https://i.scdn.co/image/ab6742d3000053b7f4a9ea2f20e596465de0ccec'
+    const sdUrl = 'https://i.scdn.co/image/ab6742d3000052b7f4a9ea2f20e596465de0ccec'
+    const invertedWide = decodeVisualIdentity(
+      pbMessage(2, makeImgInst(hdUrl, 2), makeImgInst(sdUrl, 3))
+    )
+    expect(invertedWide?.widescreen?.images).toEqual({
+      small: sdUrl,
+      medium: hdUrl,
+      large: hdUrl
+    })
   })
 
   it('decodes 16 CANVAS_V1 accepting video/looping/random, rejecting image/gif and non-mp4 URLs, and selecting largest poster', () => {

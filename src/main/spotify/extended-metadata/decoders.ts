@@ -471,6 +471,16 @@ const decodeFlatFileUrl = (reader: ProtoReader): string | null => {
   return url
 }
 
+// Spotify's 179 VISUAL_IDENTITY_TRAIT has no width/height fields and tags its `ab6742d3`
+// widescreen/video thumbnails inverted: `ab6742d3000053b7` (1280x720 / 640x480) arrives as
+// size=2, while `ab6742d3000052b7` (640x360 / 480x360) arrives as size=3. Normalize those two
+// known CDN size hashes so `{ small, medium, large }` stay ascending (small=52b7, medium/large=53b7).
+const normalizeVisualIdentitySize = (size: number, url: string): number => {
+  if (/\/ab6742d3000052b7/i.test(url)) return 1
+  if (/\/ab6742d3000053b7/i.test(url)) return 3
+  return size
+}
+
 const decodeVisualIdentityImage = (
   reader: ProtoReader
 ): { images: SpotilocalImages | null; colors: SpotilocalColorSet | null } => {
@@ -496,7 +506,7 @@ const decodeVisualIdentityImage = (
         }
       }
       if (url) {
-        instances.push({ size, url })
+        instances.push({ size: normalizeVisualIdentitySize(size, url), url })
       }
     } else if (tag.fieldNumber === 2 && tag.wireType === 2) {
       colors = decodeExtractedColorSet(reader.readSubReader())
